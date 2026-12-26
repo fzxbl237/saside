@@ -12,7 +12,9 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{
     ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem,
 };
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{
+    ScrollableElement as _, Scrollbar, ScrollbarMode,
+};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
@@ -27,7 +29,10 @@ use crate::projects::{
     load_settings, normalize_path, now_unix, path_key, projects_file, resolve_path, save_projects,
     save_settings, scan_projects, settings_file,
 };
-use crate::sas::engine::{DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo};
+use crate::sas::eg_config::{self, EgIomProfile};
+use crate::sas::engine::{
+    ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
+};
 use crate::sas::log::{LogKind, LogLine, LogSummary, parse_log};
 use crate::syntax::sas_highlighter_factory;
 
@@ -960,6 +965,7 @@ pub struct IdeApp {
     tab_drag_source: Option<(u64, usize)>,
     split_drag_active: Option<u64>,
     log_lines: Vec<LogLine>,
+    log_scroll: UniformListScrollHandle,
     summary: LogSummary,
     listing_lines: Vec<String>,
     datasets: Vec<DatasetInfo>,
@@ -997,6 +1003,20 @@ pub struct IdeApp {
     picker_new_window: bool,
     picker_input: Entity<InputState>,
     _picker_sub: Subscription,
+    iom_open: bool,
+    iom_connecting: bool,
+    iom_error: Option<String>,
+    iom_error_from_engine: bool,
+    iom_eg_profiles: Vec<EgIomProfile>,
+    iom_eg_notice: Option<String>,
+    iom_host_input: Entity<InputState>,
+    iom_port_input: Entity<InputState>,
+    iom_user_input: Entity<InputState>,
+    iom_password_input: Entity<InputState>,
+    _iom_host_sub: Subscription,
+    _iom_port_sub: Subscription,
+    _iom_user_sub: Subscription,
+    _iom_password_sub: Subscription,
 }
 
 fn file_title(path: &Path) -> String {
@@ -1164,6 +1184,88 @@ impl IdeApp {
             },
         );
 
+        let initial_conn = ConnectionConfig::from_env();
+        let initial_host = if initial_conn.is_local_default() {
+            String::new()
+        } else {
+            initial_conn.host.clone()
+        };
+        let initial_port = if initial_conn.port > 0 {
+            initial_conn.port.to_string()
+        } else {
+            String::new()
+        };
+        let iom_host_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 192.168.1.100 或 sas-server.example.com")
+        });
+        let iom_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 8591"));
+        let iom_user_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("SAS 用户名（可选）"));
+        let iom_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SAS 密码（可选）")
+                .masked(true)
+        });
+        iom_host_input.update(cx, |input, cx| input.set_value(initial_host, window, cx));
+        iom_port_input.update(cx, |input, cx| input.set_value(initial_port, window, cx));
+        iom_user_input.update(cx, |input, cx| input.set_value(initial_conn.user, window, cx));
+        iom_password_input.update(cx, |input, cx| {
+            input.set_value(initial_conn.password, window, cx)
+        });
+        let iom_host_sub = cx.subscribe_in(
+            &iom_host_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+        let iom_port_sub = cx.subscribe_in(
+            &iom_port_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+        let iom_user_sub = cx.subscribe_in(
+            &iom_user_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+        let iom_password_sub = cx.subscribe_in(
+            &iom_password_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+
         let mut this = Self {
             engine: EngineHandle::spawn(),
             status: EngineStatus::Connecting,
@@ -1182,6 +1284,7 @@ impl IdeApp {
             tab_drag_source: None,
             split_drag_active: None,
             log_lines: Vec::new(),
+            log_scroll: UniformListScrollHandle::new(),
             summary: LogSummary::default(),
             listing_lines: Vec::new(),
             datasets: Vec::new(),
@@ -1219,9 +1322,23 @@ impl IdeApp {
             picker_new_window: false,
             picker_input,
             _picker_sub: picker_sub,
+            iom_open: false,
+            iom_connecting: false,
+            iom_error: None,
+            iom_error_from_engine: false,
+            iom_eg_profiles: Vec::new(),
+            iom_eg_notice: None,
+            iom_host_input,
+            iom_port_input,
+            iom_user_input,
+            iom_password_input,
+            _iom_host_sub: iom_host_sub,
+            _iom_port_sub: iom_port_sub,
+            _iom_user_sub: iom_user_sub,
+            _iom_password_sub: iom_password_sub,
         };
         this.engine.start();
-        this.spawn_engine_listener(cx);
+        this.spawn_engine_listener(window, cx);
 
         if let Some(first) = this.files.first().cloned() {
             this.open_path(first, window, cx);
@@ -1231,13 +1348,15 @@ impl IdeApp {
         this
     }
 
-    fn spawn_engine_listener(&mut self, cx: &mut Context<Self>) {
+    fn spawn_engine_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let events = self.engine.events();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let stopped = matches!(event, EngineEvent::Stopped);
                 if this
-                    .update(cx, |this, cx| this.on_engine_event(event, cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.on_engine_event(event, window, cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -1250,29 +1369,67 @@ impl IdeApp {
         .detach();
     }
 
-    fn on_engine_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
+    fn on_engine_event(
+        &mut self,
+        event: EngineEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             EngineEvent::WorkspaceReady { info, libraries } => {
-                if !libraries.is_empty() {
+                let manual_connect = self.iom_connecting;
+                if manual_connect {
+                    self.iom_connecting = false;
+                    self.iom_error = None;
+                    self.iom_error_from_engine = false;
+                    self.iom_eg_profiles.clear();
+                    self.iom_eg_notice = None;
+                    if self.iom_open {
+                        self.iom_open = false;
+                        self.focus_active_editor(window, cx);
+                    }
                     self.libraries = libraries;
-                }
-                if self.status != EngineStatus::Running && self.status != EngineStatus::Ready {
+                    self.expanded_libs.clear();
+                    self.library_members.clear();
+                    self.datasets.clear();
                     self.status = EngineStatus::Ready;
                     self.status_detail = info;
-                } else if self.status == EngineStatus::Connecting {
-                    self.status = EngineStatus::Ready;
-                    self.status_detail = info;
+                } else {
+                    if !libraries.is_empty() {
+                        self.libraries = libraries;
+                    }
+                    if self.status != EngineStatus::Running && self.status != EngineStatus::Ready {
+                        self.status = EngineStatus::Ready;
+                        self.status_detail = info;
+                    } else if self.status == EngineStatus::Connecting {
+                        self.status = EngineStatus::Ready;
+                        self.status_detail = info;
+                    }
                 }
             }
             EngineEvent::WorkspaceFailed(e) => {
                 self.status = EngineStatus::Failed(e.clone());
                 self.status_detail = "SAS 工作区连接失败".to_string();
-                self.log_lines.push(LogLine {
-                    kind: LogKind::Error,
-                    text: format!("[SASIDE] SAS 工作区连接失败: {e}"),
-                });
-                self.bottom_tab = BottomTab::Log;
-                self.panel_visible = true;
+                self.push_error(format!("SAS 工作区连接失败: {e}"));
+            }
+            EngineEvent::ConnectFailed {
+                error,
+                still_connected,
+            } => {
+                self.iom_connecting = false;
+                self.iom_error = Some(error.clone());
+                self.iom_error_from_engine = true;
+                if let Some(info) = still_connected {
+                    self.status = EngineStatus::Ready;
+                    self.status_detail = info;
+                } else {
+                    self.status = EngineStatus::Failed(error.clone());
+                    self.status_detail = "SAS 工作区连接失败".to_string();
+                }
+                self.push_error(format!("SAS 工作区连接失败: {error}"));
+                if !self.iom_open {
+                    self.focus_active_editor(window, cx);
+                }
             }
             EngineEvent::RunStarted => {
                 self.status = EngineStatus::Running;
@@ -1309,6 +1466,7 @@ impl IdeApp {
                 } else {
                     self.log_lines.extend(lines);
                 }
+                self.log_scroll.scroll_to_bottom();
                 if !listing.trim().is_empty() {
                     self.listing_lines = listing
                         .lines()
@@ -1338,12 +1496,7 @@ impl IdeApp {
             EngineEvent::RunFailed(e) => {
                 self.status = EngineStatus::Ready;
                 self.status_detail = "运行时出错".to_string();
-                self.log_lines.push(LogLine {
-                    kind: LogKind::Error,
-                    text: format!("[SASIDE] {e}"),
-                });
-                self.bottom_tab = BottomTab::Log;
-                self.panel_visible = true;
+                self.push_error(e);
                 self.running_file = None;
                 self.start_next_pending_run(cx);
             }
@@ -1893,12 +2046,7 @@ impl IdeApp {
         let text = match std::fs::read(&path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) => {
-                self.log_lines.push(LogLine {
-                    kind: LogKind::Error,
-                    text: format!("[SASIDE] 无法读取 {}: {e}", path.display()),
-                });
-                self.bottom_tab = BottomTab::Log;
-                self.panel_visible = true;
+                self.push_error(format!("无法读取 {}: {e}", path.display()));
                 cx.notify();
                 return;
             }
@@ -2031,12 +2179,7 @@ impl IdeApp {
                 self.maybe_reload_config_after_save(&path);
             }
             Err(e) => {
-                self.log_lines.push(LogLine {
-                    kind: LogKind::Error,
-                    text: format!("[SASIDE] 保存失败: {e}"),
-                });
-                self.bottom_tab = BottomTab::Log;
-                self.panel_visible = true;
+                self.push_error(format!("保存失败: {e}"));
             }
         }
         cx.notify();
@@ -2157,10 +2300,10 @@ impl IdeApp {
         while let Some(path) = self.pending_runs.pop_front() {
             match std::fs::read_to_string(&path) {
                 Ok(code) => {
-                    self.log_lines.push(LogLine {
-                        kind: LogKind::Separator,
-                        text: format!("──── 运行 {} ────", file_title(&path)),
-                    });
+                    self.push_log_lines(
+                        LogKind::Separator,
+                        &format!("──── 运行 {} ────", file_title(&path)),
+                    );
                     self.submit_code(code, Some(path), cx);
                     return;
                 }
@@ -2182,11 +2325,19 @@ impl IdeApp {
     }
 
     // ---------- Project Manager ----------
+    fn push_log_lines(&mut self, kind: LogKind, text: &str) {
+        for line in text.lines() {
+            self.log_lines.push(LogLine {
+                kind,
+                text: line.to_string(),
+            });
+        }
+        self.log_scroll.scroll_to_bottom();
+    }
+
     fn push_error(&mut self, message: String) {
-        self.log_lines.push(LogLine {
-            kind: LogKind::Error,
-            text: format!("[SASIDE] {message}"),
-        });
+        let text = format!("[SASIDE] {message}");
+        self.push_log_lines(LogKind::Error, &text);
         self.bottom_tab = BottomTab::Log;
         self.panel_visible = true;
     }
@@ -2477,6 +2628,179 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn open_iom_connect_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.iom_open = true;
+        self.iom_error = None;
+        self.iom_error_from_engine = false;
+        self.iom_eg_profiles.clear();
+        self.iom_eg_notice = None;
+        self.save_project_open = false;
+        self.picker_open = false;
+        self.goto_open = false;
+
+        let scan = eg_config::scan();
+        self.iom_eg_profiles = scan.iom_servers;
+        let host_empty = self.iom_host_input.read(cx).value().trim().is_empty();
+        let prefilled = if self.iom_eg_profiles.len() == 1 && host_empty {
+            let profile = self.iom_eg_profiles[0].clone();
+            self.fill_iom_profile(&profile, window, cx);
+            self.iom_eg_notice = Some(format!(
+                "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
+                profile.name, profile.host, profile.port
+            ));
+            true
+        } else {
+            match self.iom_eg_profiles.len() {
+                0 => {}
+                1 => {
+                    self.iom_eg_notice = Some(
+                        "发现 1 个 SAS EG 工作区服务器配置，点击下方条目填入。".to_string(),
+                    );
+                }
+                n => {
+                    self.iom_eg_notice = Some(format!(
+                        "发现 {n} 个 SAS EG 工作区服务器配置，点击下方条目填入。"
+                    ));
+                }
+            }
+            false
+        };
+        if prefilled {
+            self.iom_password_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.iom_host_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_iom_connect_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.iom_open {
+            return;
+        }
+        self.iom_open = false;
+        self.iom_error = None;
+        self.iom_error_from_engine = false;
+        self.iom_eg_profiles.clear();
+        self.iom_eg_notice = None;
+        self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    fn fill_iom_profile(
+        &mut self,
+        profile: &EgIomProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.iom_host_input.update(cx, |input, cx| {
+            input.set_value(profile.host.clone(), window, cx)
+        });
+        self.iom_port_input.update(cx, |input, cx| {
+            input.set_value(profile.port.to_string(), window, cx)
+        });
+        self.iom_user_input.update(cx, |input, cx| {
+            input.set_value(profile.user.clone(), window, cx)
+        });
+        self.iom_error = None;
+        self.iom_error_from_engine = false;
+    }
+
+    fn reload_eg_iom_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.iom_open || self.iom_connecting {
+            return;
+        }
+        let scan = eg_config::scan();
+        let empty_notice = scan.empty_notice();
+        self.iom_eg_profiles = scan.iom_servers;
+        self.iom_error = None;
+        self.iom_error_from_engine = false;
+        if self.iom_eg_profiles.is_empty() {
+            self.iom_eg_notice = Some(empty_notice);
+        } else if self.iom_eg_profiles.len() == 1 {
+            let profile = self.iom_eg_profiles[0].clone();
+            self.fill_iom_profile(&profile, window, cx);
+            self.iom_eg_notice = Some(format!(
+                "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
+                profile.name, profile.host, profile.port
+            ));
+            self.iom_password_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.iom_eg_notice = Some(format!(
+                "发现 {} 个 SAS EG 工作区服务器配置，点击下方条目填入。",
+                self.iom_eg_profiles.len()
+            ));
+        }
+        cx.notify();
+    }
+
+    fn pick_eg_iom_profile(
+        &mut self,
+        profile: &EgIomProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.iom_open || self.iom_connecting {
+            return;
+        }
+        self.fill_iom_profile(profile, window, cx);
+        self.iom_eg_notice = Some(format!(
+            "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
+            profile.name, profile.host, profile.port
+        ));
+        self.iom_password_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn apply_iom_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.iom_open || self.iom_connecting {
+            return;
+        }
+        let host = self.iom_host_input.read(cx).value().trim().to_string();
+        let port_raw = self.iom_port_input.read(cx).value().trim().to_string();
+        let user = self.iom_user_input.read(cx).value().trim().to_string();
+        let password = self.iom_password_input.read(cx).value().to_string();
+        if host.is_empty() {
+            self.iom_error = Some("请输入服务器地址（主机名或 IP）".to_string());
+            self.iom_error_from_engine = false;
+            self.iom_host_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        if host.chars().any(char::is_whitespace) {
+            self.iom_error = Some("服务器地址不能包含空格".to_string());
+            self.iom_error_from_engine = false;
+            self.iom_host_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        let port = match port_raw.parse::<i32>() {
+            Ok(port) if (1..=65535).contains(&port) => port,
+            _ => {
+                self.iom_error = Some("请输入有效端口（1-65535）".to_string());
+                self.iom_error_from_engine = false;
+                self.iom_port_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+                return;
+            }
+        };
+        self.iom_error = None;
+        self.iom_error_from_engine = false;
+        self.iom_eg_notice = None;
+        self.iom_connecting = true;
+        self.status = EngineStatus::Connecting;
+        self.status_detail = format!("正在连接 SAS IOM 工作区 {host}:{port}...");
+        self.engine
+            .connect(ConnectionConfig::iom(host, port, user, password));
+        cx.notify();
+    }
+
     fn open_save_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current_key = path_key(&self.workspace_dir.to_string_lossy());
         let existing = self
@@ -2500,6 +2824,7 @@ impl IdeApp {
         self.save_project_open = true;
         self.picker_open = false;
         self.goto_open = false;
+        self.iom_open = false;
         self.save_name_input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
             input.focus(window, cx);
@@ -2590,6 +2915,7 @@ impl IdeApp {
         self.picker_new_window = new_window;
         self.save_project_open = false;
         self.goto_open = false;
+        self.iom_open = false;
         self.picker_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -2758,7 +3084,9 @@ impl IdeApp {
     }
 
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_project_open {
+        if self.iom_open {
+            self.close_iom_connect_modal(window, cx);
+        } else if self.save_project_open {
             self.close_save_project_modal(window, cx);
         } else if self.picker_open {
             self.close_project_picker(window, cx);
@@ -3006,10 +3334,10 @@ impl IdeApp {
         self.summary = LogSummary::default();
         self.last_elapsed_ms = None;
         let line_count = code.lines().count();
-        self.log_lines.push(LogLine {
-            kind: LogKind::Separator,
-            text: format!("──── 提交 {line_count} 行 SAS 代码 ────"),
-        });
+        self.push_log_lines(
+            LogKind::Separator,
+            &format!("──── 提交 {line_count} 行 SAS 代码 ────"),
+        );
         self.engine.submit(code);
         cx.notify();
     }
@@ -3209,6 +3537,9 @@ impl IdeApp {
             .item(menu_item(&e, "编辑项目设置 (settings.json)", |this, w, cx| {
                 this.open_project_settings(w, cx)
             }))
+            .item(menu_item(&e, "SAS IOM 连接配置…", |this, w, cx| {
+                this.open_iom_connect_modal(w, cx)
+            }))
             .separator()
             .item(
                 menu_item(&e, "关闭当前标签页", |this, w, cx| {
@@ -3299,6 +3630,10 @@ impl IdeApp {
                 })
                 .disabled(!has_editor),
             )
+            .separator()
+            .item(menu_item(&e, "SAS IOM 连接配置…", |this, w, cx| {
+                this.open_iom_connect_modal(w, cx)
+            }))
             .separator()
             .item(
                 menu_item(&e, "停止运行", |this, w, cx| this.cancel_run(w, cx))
@@ -4805,6 +5140,296 @@ impl IdeApp {
             .into_any_element()
     }
 
+    fn render_iom_connect_modal(
+        &self,
+        entity: &Entity<IdeApp>,
+        cx: &Context<IdeApp>,
+    ) -> AnyElement {
+        let cancel_app = entity.clone();
+        let connect_app = entity.clone();
+        let close_app = entity.clone();
+        let reload_app = entity.clone();
+        let connecting = self.iom_connecting;
+        let error_from_engine = self.iom_error_from_engine;
+        let label = |text: &'static str| -> AnyElement {
+            div()
+                .text_size(px(11.5))
+                .text_color(hsla(MUTED))
+                .child(text)
+                .into_any_element()
+        };
+        let notice_box: Option<AnyElement> = self.iom_eg_notice.as_ref().map(|notice| {
+            v_flex()
+                .gap_0p5()
+                .p(px(8.))
+                .rounded(px(5.))
+                .bg(hsla(0x1b2b3a))
+                .border_1()
+                .border_color(hsla(0x2b4b66))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(hsla(0x9cdcfe))
+                        .child(notice.clone()),
+                )
+                .into_any_element()
+        });
+        let profiles_list: Option<AnyElement> = if self.iom_eg_profiles.is_empty() {
+            None
+        } else {
+            let rows = self
+                .iom_eg_profiles
+                .iter()
+                .enumerate()
+                .map(|(idx, profile)| {
+                    let profile_for_click = profile.clone();
+                    let pick_app = entity.clone();
+                    let user_part = if profile.user.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ·  {}", profile.user)
+                    };
+                    h_flex()
+                        .id(("iom-eg-profile", idx))
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(HOVER_BG)))
+                        .on_click(move |_, window, cx| {
+                            pick_app.update(cx, |this, cx| {
+                                this.pick_eg_iom_profile(&profile_for_click, window, cx)
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(hsla(FG))
+                                .child(profile.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(hsla(MUTED))
+                                .child(format!("{}:{}{}", profile.host, profile.port, user_part)),
+                        )
+                });
+            Some(
+                v_flex()
+                    .id("iom-eg-profiles")
+                    .w_full()
+                    .max_h(px(104.))
+                    .gap_0p5()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .into_any_element(),
+            )
+        };
+        let error_box: Option<AnyElement> = self.iom_error.as_ref().map(|e| {
+            let first = e
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(e);
+            let short = if first.chars().count() > 180 {
+                let mut s: String = first.chars().take(180).collect();
+                s.push('…');
+                s
+            } else {
+                first.to_string()
+            };
+            v_flex()
+                .gap_0p5()
+                .p(px(8.))
+                .rounded(px(5.))
+                .bg(hsla(0x5a1d1d))
+                .border_1()
+                .border_color(hsla(0xbe1100))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(hsla(0xf48771))
+                        .child(short),
+                )
+                .when(error_from_engine, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(hsla(0xd16969))
+                            .child("详细错误已写入底部 SAS 日志"),
+                    )
+                })
+                .into_any_element()
+        });
+        div()
+            .id("iom-connect-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(hsla(0x000000).opacity(0.45))
+            .child(
+                v_flex()
+                    .id("iom-connect-dialog")
+                    .absolute()
+                    .top(px(96.))
+                    .left(relative(0.5))
+                    .ml(px(-250.))
+                    .w(px(500.))
+                    .gap_2()
+                    .p(px(16.))
+                    .rounded(px(10.))
+                    .bg(hsla(0x252526))
+                    .border_1()
+                    .border_color(hsla(0x454545))
+                    .on_action(cx.listener(Self::on_escape))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(svg_icon(ICON_SETTINGS, 16., hsla(0x4fc1ff)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(FG_BRIGHT))
+                            .child("SAS IOM 连接配置"),
+                    )
+                    .child(
+                        Button::new("iom-eg-refresh")
+                            .ghost()
+                            .label("读取 SAS EG 配置")
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(4.))
+                            .text_size(px(11.5))
+                            .on_click(move |_, window, cx| {
+                                reload_app.update(cx, |this, cx| {
+                                    this.reload_eg_iom_profiles(window, cx)
+                                });
+                            }),
+                    )
+                    .child(icon_action(
+                        "iom-connect-close",
+                        svg_icon(ICON_CLOSE, 14., hsla(MUTED)),
+                        24.,
+                        14.,
+                        hsla(MUTED),
+                        hsla(HOVER_BG),
+                        move |_, window, cx| {
+                            close_app.update(cx, |this, cx| {
+                                this.close_iom_connect_modal(window, cx)
+                            });
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(hsla(MUTED))
+                    .child("输入远程工作区服务器的地址、端口和凭据，通过 IOM Bridge（协议 2）连接。"),
+            )
+            .children(notice_box)
+            .children(profiles_list)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(label("服务器地址"))
+                            .child(Input::new(&self.iom_host_input).small().w_full()),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(112.))
+                            .flex_none()
+                            .gap_1()
+                            .child(label("端口"))
+                            .child(Input::new(&self.iom_port_input).small().w_full()),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("用户名（可选）"))
+                    .child(
+                        Input::new(&self.iom_user_input)
+                            .small()
+                            .w_full()
+                            .content_type(input::InputContentType::Username),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("密码（可选）"))
+                    .child(
+                        Input::new(&self.iom_password_input)
+                            .small()
+                            .w_full()
+                            .mask_toggle()
+                            .content_type(input::InputContentType::Password),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(hsla(MUTED_DIM))
+                    .child("凭据仅保存在当前会话内存中，不会写入磁盘。"),
+            )
+            .children(error_box)
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        Button::new("iom-connect-cancel")
+                            .ghost()
+                            .label("取消")
+                            .h(px(28.))
+                            .px_3()
+                            .rounded(px(5.))
+                            .text_size(px(12.5))
+                            .on_click(move |_, window, cx| {
+                                cancel_app.update(cx, |this, cx| {
+                                    this.close_iom_connect_modal(window, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("iom-connect-confirm")
+                            .primary()
+                            .loading(connecting)
+                            .label(if connecting { "连接中" } else { "连接" })
+                            .h(px(28.))
+                            .px_3()
+                            .rounded(px(5.))
+                            .text_size(px(12.5))
+                            .on_click(move |_, window, cx| {
+                                connect_app.update(cx, |this, cx| {
+                                    this.apply_iom_connect(window, cx)
+                                });
+                            }),
+                    ),
+            ),
+            )
+            .into_any_element()
+    }
+
     fn render_save_project_modal(
         &self,
         entity: &Entity<IdeApp>,
@@ -5894,7 +6519,9 @@ impl IdeApp {
                 } else {
                     let log_count = self.log_lines.len();
                     div()
+                        .relative()
                         .size_full()
+                        .overflow_hidden()
                         .child(
                             uniform_list(
                                 "log-lines",
@@ -5923,9 +6550,11 @@ impl IdeApp {
                                             };
                                             items.push(
                                                 h_flex()
+                                                    .w_full()
                                                     .h(px(18.))
                                                     .px(px(12.))
                                                     .items_center()
+                                                    .overflow_hidden()
                                                     .child(
                                                         div()
                                                             .font_family(mono.clone())
@@ -5941,7 +6570,21 @@ impl IdeApp {
                                     },
                                 ),
                             )
+                            .track_scroll(&self.log_scroll)
                             .h_full(),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(Scrollbar::width())
+                                .child(
+                                    Scrollbar::vertical(&self.log_scroll)
+                                        .viewport_from_layout()
+                                        .mode(ScrollbarMode::Always),
+                                ),
                         )
                         .into_any_element()
                 }
@@ -6232,6 +6875,8 @@ impl IdeApp {
         } else {
             None
         };
+        let status_app = entity.clone();
+        let iom_app = entity.clone();
         h_flex()
             .h(px(22.))
             .flex_none()
@@ -6246,10 +6891,38 @@ impl IdeApp {
             .text_color(hsla(FG))
             .child(
                 h_flex()
+                    .id("status-connection")
                     .gap_1p5()
                     .items_center()
+                    .px(px(4.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(HOVER_BG)))
+                    .on_click(move |_, window, cx| {
+                        status_app.update(cx, |this, cx| {
+                            this.open_iom_connect_modal(window, cx)
+                        });
+                    })
                     .child(div().size(px(8.)).rounded_full().bg(status_color))
                     .child(div().child(self.status_detail.clone())),
+            )
+            .child(
+                h_flex()
+                    .id("status-iom-config")
+                    .flex_none()
+                    .gap_1()
+                    .items_center()
+                    .px(px(5.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(HOVER_BG)))
+                    .on_click(move |_, window, cx| {
+                        iom_app.update(cx, |this, cx| {
+                            this.open_iom_connect_modal(window, cx)
+                        });
+                    })
+                    .child(svg_icon(ICON_SETTINGS, 12., hsla(MUTED)))
+                    .child(div().text_color(hsla(MUTED)).child("IOM 连接")),
             )
             .children(project_badge)
             .child(div().flex_1())
@@ -6521,6 +7194,9 @@ impl Render for IdeApp {
         }
         if self.picker_open {
             root = root.child(self.render_project_picker_modal(&entity, cx));
+        }
+        if self.iom_open {
+            root = root.child(self.render_iom_connect_modal(&entity, cx));
         }
         root
     }

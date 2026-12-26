@@ -33,9 +33,49 @@ pub struct DatasetPayload {
 }
 
 #[derive(Clone, Debug)]
+pub struct ConnectionConfig {
+    pub host: String,
+    pub protocol: i32,
+    pub port: i32,
+    pub user: String,
+    pub password: String,
+}
+
+impl ConnectionConfig {
+    pub fn from_env() -> Self {
+        let env_var = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            host: env_var("SASIDE_SAS_HOST").unwrap_or_else(|| "localhost".to_string()),
+            protocol: env_var("SASIDE_SAS_PROTOCOL")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            port: env_var("SASIDE_SAS_PORT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            user: env_var("SASIDE_SAS_USER").unwrap_or_default(),
+            password: env_var("SASIDE_SAS_PASSWORD").unwrap_or_default(),
+        }
+    }
+
+    pub fn iom(host: String, port: i32, user: String, password: String) -> Self {
+        Self { host: host.trim().to_string(), protocol: 2, port, user, password }
+    }
+
+    pub fn is_local_default(&self) -> bool {
+        self.host == "localhost" && self.protocol == 0 && self.port == 0
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum EngineEvent {
     WorkspaceReady { info: String, libraries: Vec<LibraryInfo> },
     WorkspaceFailed(String),
+    ConnectFailed { error: String, still_connected: Option<String> },
     RunStarted,
     RunFinished {
         log: String,
@@ -52,6 +92,7 @@ pub enum EngineEvent {
 
 enum Command {
     Start,
+    Connect { config: ConnectionConfig },
     Submit { code: String },
     LoadDataset { lib: String, name: String, max_rows: u64 },
     LoadLibrary { lib: String },
@@ -77,6 +118,10 @@ impl EngineHandle {
 
     pub fn start(&self) {
         let _ = self.tx.send(Command::Start);
+    }
+
+    pub fn connect(&self, config: ConnectionConfig) {
+        let _ = self.tx.send(Command::Connect { config });
     }
 
     pub fn submit(&self, code: String) {
@@ -131,16 +176,17 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
     }
     {
         let mut ws: Option<Workspace> = None;
+        let mut config = ConnectionConfig::from_env();
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
-                Command::Start => match ensure_workspace(&mut ws) {
+                Command::Start => match ensure_workspace(&mut ws, &config) {
                     Ok(()) => {
                         let libraries = ws
                             .as_ref()
                             .and_then(|w| query_libraries(&w.language).ok())
                             .unwrap_or_default();
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
-                            info: workspace_info(),
+                            info: workspace_info(&config),
                             libraries,
                         });
                     }
@@ -148,16 +194,44 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceFailed(e));
                     }
                 },
+                Command::Connect { config: new_config } => {
+                    match create_workspace(&new_config) {
+                        Ok(created) => {
+                            clear_startup_output(&created.language);
+                            if let Some(old) = ws.take() {
+                                let _ = com::call_method(&old.workspace, "Close", &[]);
+                            }
+                            ws = Some(created);
+                            config = new_config;
+                            let libraries = ws
+                                .as_ref()
+                                .and_then(|w| query_libraries(&w.language).ok())
+                                .unwrap_or_default();
+                            let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
+                                info: workspace_info(&config),
+                                libraries,
+                            });
+                        }
+                        Err(error) => {
+                            let still_connected =
+                                ws.as_ref().map(|_| workspace_info(&config));
+                            let _ = ev_tx.send_blocking(EngineEvent::ConnectFailed {
+                                error,
+                                still_connected,
+                            });
+                        }
+                    }
+                }
                 Command::Submit { code } => {
                     if ws.is_none() {
-                        if let Err(e) = ensure_workspace(&mut ws) {
+                        if let Err(e) = ensure_workspace(&mut ws, &config) {
                             let _ = ev_tx.send_blocking(EngineEvent::RunFailed(format!(
                                 "SAS 工作区尚未就绪: {e}"
                             )));
                             continue;
                         }
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
-                            info: workspace_info(),
+                            info: workspace_info(&config),
                             libraries: ws
                                 .as_ref()
                                 .and_then(|w| query_libraries(&w.language).ok())
@@ -188,7 +262,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                 }
                 Command::LoadDataset { lib, name, max_rows } => {
                     if ws.is_none() {
-                        let failed = match ensure_workspace(&mut ws) {
+                        let failed = match ensure_workspace(&mut ws, &config) {
                             Ok(()) => None,
                             Err(e) => Some(format!("SAS 工作区尚未就绪: {e}")),
                         };
@@ -207,7 +281,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                 }
                 Command::LoadLibrary { lib } => {
                     if ws.is_none() {
-                        let failed = match ensure_workspace(&mut ws) {
+                        let failed = match ensure_workspace(&mut ws, &config) {
                             Ok(()) => None,
                             Err(e) => Some(format!("SAS 工作区尚未就绪: {e}")),
                         };
@@ -242,47 +316,39 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
     com::uninit_com();
 }
 
-fn ensure_workspace(ws: &mut Option<Workspace>) -> Result<(), String> {
+fn ensure_workspace(ws: &mut Option<Workspace>, config: &ConnectionConfig) -> Result<(), String> {
     if ws.is_some() {
         return Ok(());
     }
-    let created = create_workspace()?;
+    let created = create_workspace(config)?;
     clear_startup_output(&created.language);
     *ws = Some(created);
     Ok(())
 }
 
-fn workspace_info() -> String {
-    match std::env::var("SASIDE_SAS_HOST").ok().filter(|v| !v.trim().is_empty()) {
-        Some(host) => format!("SAS 9.4 工作区已连接（{}）", host.trim()),
-        None => "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string(),
+fn workspace_info(config: &ConnectionConfig) -> String {
+    if config.is_local_default() {
+        "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string()
+    } else if config.protocol == 2 {
+        format!("SAS 9.4 工作区已连接（IOM {}:{}）", config.host, config.port)
+    } else {
+        format!("SAS 9.4 工作区已连接（{}）", config.host)
     }
 }
 
-fn create_workspace() -> Result<Workspace, String> {
-    let env_var = |key: &str| {
-        std::env::var(key)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    let host = env_var("SASIDE_SAS_HOST").unwrap_or_else(|| "localhost".to_string());
-    let protocol: i32 = env_var("SASIDE_SAS_PROTOCOL")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let port: i32 = env_var("SASIDE_SAS_PORT")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let user = env_var("SASIDE_SAS_USER").unwrap_or_default();
-    let password = env_var("SASIDE_SAS_PASSWORD").unwrap_or_default();
+fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
+    let host = &config.host;
+    let protocol = config.protocol;
+    let port = config.port;
+    let user = &config.user;
+    let password = &config.password;
 
     let factory = com::create_dispatch("SASObjectManager.ObjectFactory")?;
     let server_def = com::create_dispatch("SASObjectManager.ServerDef")?;
-    com::put_property(&server_def, "MachineDNSName", Var::bstr(&host))?;
+    com::put_property(&server_def, "MachineDNSName", Var::bstr(host))?;
     com::put_property(&server_def, "Protocol", Var::i4(protocol))?;
     com::put_property(&server_def, "Port", Var::i4(port))?;
     let conn = format!("主机={host}, 协议={protocol}, 端口={port}");
-    let is_local_default = host == "localhost" && protocol == 0 && port == 0;
     let ws_var = com::call_method(
         &factory,
         "CreateObjectByServer",
@@ -290,16 +356,17 @@ fn create_workspace() -> Result<Workspace, String> {
             Var::bstr("SASIDE"),
             Var::boolean(true),
             Var::dispatch(&server_def),
-            Var::bstr(&user),
-            Var::bstr(&password),
+            Var::bstr(user),
+            Var::bstr(password),
         ],
     )
     .map_err(|e| {
-        if is_local_default {
+        if config.is_local_default() {
             format!(
                 "{e} [{conn}]。\n请确认本机已安装并授权与当前 64 位程序匹配的 SAS 9.4 本地工作区提供程序；\
-                 若 SAS EG 连接的是远程工作区服务器，可设置环境变量 \
-                 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
+                 若 SAS EG 连接的是远程工作区服务器，可打开“运行 → SAS IOM 连接配置…”填写地址、端口、用户名和密码，\
+                 或设置环境变量 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / \
+                 SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
             )
         } else {
             format!("{e} [{conn}]")
@@ -694,6 +761,10 @@ pub fn run_engine_cli(code: String) -> i32 {
             }
             Ok(EngineEvent::WorkspaceFailed(e)) => {
                 eprintln!("[engine] 工作区创建失败: {e}");
+                return 1;
+            }
+            Ok(EngineEvent::ConnectFailed { error, .. }) => {
+                eprintln!("[engine] 连接失败: {error}");
                 return 1;
             }
             Ok(EngineEvent::RunStarted) => println!("[engine] 提交 SAS 程序..."),
