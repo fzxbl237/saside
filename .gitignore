@@ -1,0 +1,26 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# Rust backup / temp files
+*.pdb
+*.tmp
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# WorkBuddy / local agent data
+.workbuddy-ai/
+
+# Local env / secrets
+.env
+.env.*

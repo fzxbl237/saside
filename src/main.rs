@@ -1,0 +1,63 @@
+mod projects;
+mod sas;
+mod syntax;
+mod ui;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::input;
+use gpui_kit::*;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--engine-test") {
+        let code = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "data class; set sashelp.class; run; proc print data=class(obs=5); run;".to_string());
+        std::process::exit(sas::engine::run_engine_cli(code));
+    }
+
+    let initial_dir = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            cx.bind_keys([
+                KeyBinding::new("f8", ui::RunAll, None),
+                KeyBinding::new("f3", ui::RunSelection, None),
+                KeyBinding::new("ctrl-s", ui::SaveFile, None),
+                KeyBinding::new("ctrl-n", ui::NewFile, None),
+                KeyBinding::new("ctrl-o", ui::OpenFile, None),
+                KeyBinding::new("ctrl-f", ui::EditorFind, None),
+                KeyBinding::new("ctrl-h", ui::EditorReplace, None),
+                KeyBinding::new("ctrl-g", ui::GoToLine, None),
+                KeyBinding::new("ctrl-z", input::Undo, None),
+                KeyBinding::new("ctrl-y", input::Redo, None),
+                KeyBinding::new("ctrl-x", input::Cut, None),
+                KeyBinding::new("ctrl-v", input::Paste, None),
+                KeyBinding::new("ctrl-a", input::SelectAll, None),
+            ]);
+            let bounds = Bounds::new(point(px(40.), px(40.)), size(px(1320.), px(800.)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(880.), px(560.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("SAS IDE — Rust + GPUI".into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| ui::IdeApp::new(window, cx, initial_dir))
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}
