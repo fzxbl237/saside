@@ -140,7 +140,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             .and_then(|w| query_libraries(&w.language).ok())
                             .unwrap_or_default();
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
-                            info: "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string(),
+                            info: workspace_info(),
                             libraries,
                         });
                     }
@@ -157,7 +157,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             continue;
                         }
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
-                            info: "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string(),
+                            info: workspace_info(),
                             libraries: ws
                                 .as_ref()
                                 .and_then(|w| query_libraries(&w.language).ok())
@@ -252,22 +252,59 @@ fn ensure_workspace(ws: &mut Option<Workspace>) -> Result<(), String> {
     Ok(())
 }
 
+fn workspace_info() -> String {
+    match std::env::var("SASIDE_SAS_HOST").ok().filter(|v| !v.trim().is_empty()) {
+        Some(host) => format!("SAS 9.4 工作区已连接（{}）", host.trim()),
+        None => "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string(),
+    }
+}
+
 fn create_workspace() -> Result<Workspace, String> {
+    let env_var = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let host = env_var("SASIDE_SAS_HOST").unwrap_or_else(|| "localhost".to_string());
+    let protocol: i32 = env_var("SASIDE_SAS_PROTOCOL")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let port: i32 = env_var("SASIDE_SAS_PORT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let user = env_var("SASIDE_SAS_USER").unwrap_or_default();
+    let password = env_var("SASIDE_SAS_PASSWORD").unwrap_or_default();
+
     let factory = com::create_dispatch("SASObjectManager.ObjectFactory")?;
     let server_def = com::create_dispatch("SASObjectManager.ServerDef")?;
-    com::put_property(&server_def, "MachineDNSName", Var::bstr("localhost"))?;
-    com::put_property(&server_def, "Protocol", Var::i4(0))?;
+    com::put_property(&server_def, "MachineDNSName", Var::bstr(&host))?;
+    com::put_property(&server_def, "Protocol", Var::i4(protocol))?;
+    com::put_property(&server_def, "Port", Var::i4(port))?;
+    let conn = format!("主机={host}, 协议={protocol}, 端口={port}");
+    let is_local_default = host == "localhost" && protocol == 0 && port == 0;
     let ws_var = com::call_method(
         &factory,
         "CreateObjectByServer",
         &[
-            Var::bstr("SASIDE-Local"),
+            Var::bstr("SASIDE"),
             Var::boolean(true),
             Var::dispatch(&server_def),
-            Var::bstr(""),
-            Var::bstr(""),
+            Var::bstr(&user),
+            Var::bstr(&password),
         ],
-    )?;
+    )
+    .map_err(|e| {
+        if is_local_default {
+            format!(
+                "{e} [{conn}]。\n请确认本机已安装并授权与当前 64 位程序匹配的 SAS 9.4 本地工作区提供程序；\
+                 若 SAS EG 连接的是远程工作区服务器，可设置环境变量 \
+                 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
+            )
+        } else {
+            format!("{e} [{conn}]")
+        }
+    })?;
     let workspace = ws_var.as_dispatch()?;
     let language = com::get_property(&workspace, "LanguageService")?.as_dispatch()?;
     Ok(Workspace { workspace, language, datasets: Vec::new() })

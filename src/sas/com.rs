@@ -171,6 +171,47 @@ fn dispid(obj: &IDispatch, name: &str) -> Result<i32, String> {
     Ok(id)
 }
 
+/// 取出 EXCEPINFO 中由 SAS 分配的 BSTR，读取后释放，避免泄漏。
+fn take_bstr(slot: &mut ManuallyDrop<BSTR>) -> String {
+    let old = std::mem::replace(slot, unsafe { std::mem::zeroed() });
+    let bstr = ManuallyDrop::into_inner(old);
+    let text = String::from_utf16_lossy(&bstr);
+    drop(bstr);
+    text
+}
+
+/// 解析 COM 异常信息。`DISP_E_EXCEPTION` 的真实原因在 EXCEPINFO 中，
+/// 而 HRESULT 本身只显示为笼统的 "Exception occurred."。
+fn take_excep_info(excep: &mut EXCEPINFO) -> String {
+    if let Some(fill) = excep.pfnDeferredFillIn {
+        unsafe { let _ = fill(excep); }
+    }
+    let source = take_bstr(&mut excep.bstrSource);
+    let description = take_bstr(&mut excep.bstrDescription);
+    let help_file = take_bstr(&mut excep.bstrHelpFile);
+    let wcode = excep.wCode;
+    let scode = excep.scode;
+    let help_ctx = excep.dwHelpContext;
+
+    let mut parts = Vec::new();
+    if !description.trim().is_empty() {
+        parts.push(description.trim().to_string());
+    }
+    if !source.trim().is_empty() {
+        parts.push(format!("来源: {}", source.trim()));
+    }
+    if wcode != 0 {
+        parts.push(format!("wCode: {wcode}"));
+    }
+    if scode != 0 {
+        parts.push(format!("scode: 0x{:08X}", scode as u32));
+    }
+    if !help_file.trim().is_empty() {
+        parts.push(format!("帮助: {}#{}", help_file.trim(), help_ctx));
+    }
+    parts.join("; ")
+}
+
 fn invoke_raw(
     obj: &IDispatch,
     name: &str,
@@ -209,8 +250,13 @@ fn invoke_raw(
     match hr {
         Ok(()) => Ok(result),
         Err(e) => {
+            let detail = take_excep_info(&mut excep);
             drop(result);
-            Err(format!("调用 SAS 成员 {name} 失败: {e}"))
+            if detail.is_empty() {
+                Err(format!("调用 SAS 成员 {name} 失败: {e}"))
+            } else {
+                Err(format!("调用 SAS 成员 {name} 失败: {detail} ({e})"))
+            }
         }
     }
 }
@@ -244,10 +290,17 @@ pub fn put_property(obj: &IDispatch, name: &str, value: Var) -> Result<(), Strin
             None,
         )
     };
-    if hr.is_ok() {
-        Ok(())
-    } else {
-        Err(format!("设置 SAS 属性 {name} 失败: {hr:?}"))
+    match hr {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let detail = take_excep_info(&mut excep);
+            drop(result);
+            if detail.is_empty() {
+                Err(format!("设置 SAS 属性 {name} 失败: {e}"))
+            } else {
+                Err(format!("设置 SAS 属性 {name} 失败: {detail} ({e})"))
+            }
+        }
     }
 }
 
