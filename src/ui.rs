@@ -12,6 +12,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{
     ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem,
 };
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
@@ -81,7 +82,6 @@ const ICON_PLAY: &[u8] = include_bytes!("../assets/icons/play.svg");
 const ICON_STOP: &[u8] = include_bytes!("../assets/icons/debug-stop.svg");
 const ICON_ELLIPSIS: &[u8] = include_bytes!("../assets/icons/ellipsis.svg");
 const ICON_TABLE: &[u8] = include_bytes!("../assets/icons/table.svg");
-const ICON_DATABASE: &[u8] = include_bytes!("../assets/icons/database.svg");
 const ICON_LIBRARY: &[u8] = include_bytes!("../assets/icons/library.svg");
 const ICON_FOLDER: &[u8] = include_bytes!("../assets/icons/folder.svg");
 const ICON_LIB_WORK: &[u8] = include_bytes!("../assets/icons/library-work.svg");
@@ -292,7 +292,6 @@ enum EngineStatus {
 enum ActivityView {
     Explorer,
     Projects,
-    Libraries,
     Search,
     SourceControl,
     Run,
@@ -304,7 +303,6 @@ impl ActivityView {
         match self {
             Self::Explorer => "资源管理器",
             Self::Projects => "项目 (Projects)",
-            Self::Libraries => "库 (Libraries)",
             Self::Search => "搜索",
             Self::SourceControl => "源代码管理",
             Self::Run => "运行和调试",
@@ -316,7 +314,6 @@ impl ActivityView {
         match self {
             Self::Explorer => ICON_FILES,
             Self::Projects => ICON_PROJECT,
-            Self::Libraries => ICON_DATABASE,
             Self::Search => ICON_SEARCH,
             Self::SourceControl => ICON_SOURCE_CONTROL,
             Self::Run => ICON_DEBUG,
@@ -3484,7 +3481,6 @@ impl IdeApp {
         for view in [
             ActivityView::Explorer,
             ActivityView::Projects,
-            ActivityView::Libraries,
             ActivityView::Search,
             ActivityView::SourceControl,
             ActivityView::Run,
@@ -3562,6 +3558,139 @@ impl IdeApp {
             .child(div().flex_1())
             .child(account)
             .child(settings)
+    }
+
+    fn render_library_tree(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
+        if self.libraries.is_empty() {
+            let msg = if self.status == EngineStatus::Connecting {
+                "正在连接 SAS 工作区，随后将列出逻辑库..."
+            } else {
+                "尚无 SAS 逻辑库。运行程序或连接工作区后将显示在这里。"
+            };
+            return v_flex()
+                .px(px(14.))
+                .py_2()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(hsla(MUTED))
+                        .child(msg),
+                )
+                .into_any_element();
+        }
+        let rows = std::rc::Rc::new(self.library_rows());
+        let count = rows.len();
+        let tree_app = entity.clone();
+        uniform_list(
+            "library-tree",
+            count,
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                let mut items: Vec<AnyElement> = Vec::with_capacity(range.len());
+                for ix in range {
+                    let Some(row) = rows.get(ix) else { continue };
+                    match row {
+                        LibraryRow::Library { name, expanded } => {
+                            let app = tree_app.clone();
+                            let lib_name = name.clone();
+                            items.push(
+                                h_flex()
+                                    .id(("library-row", ix))
+                                    .h(px(24.))
+                                    .pl(px(6.))
+                                    .pr(px(8.))
+                                    .gap_1()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(HOVER_BG)))
+                                    .on_click(move |_, _, cx| {
+                                        let lib_name = lib_name.clone();
+                                        app.update(cx, |this, cx| {
+                                            this.toggle_library(&lib_name, cx)
+                                        });
+                                    })
+                                    .child(svg_icon(
+                                        if *expanded {
+                                            ICON_CHEVRON_DOWN
+                                        } else {
+                                            ICON_CHEVRON_RIGHT
+                                        },
+                                        16.,
+                                        hsla(MUTED),
+                                    ))
+                                    .child(library_icon(name, 16.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(hsla(FG))
+                                            .child(name.clone()),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        LibraryRow::Dataset { info } => {
+                            let app = tree_app.clone();
+                            let ds = info.clone();
+                            let ds_click = info.clone();
+                            items.push(
+                                h_flex()
+                                    .id(("library-dataset-row", ix))
+                                    .h(px(22.))
+                                    .pl(px(34.))
+                                    .pr(px(8.))
+                                    .gap_1p5()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(HOVER_BG)))
+                                    .on_click(move |_, window, cx| {
+                                        let ds = ds_click.clone();
+                                        app.update(cx, |this, cx| {
+                                            this.open_dataset(ds, window, cx)
+                                        });
+                                    })
+                                    .child(dataset_icon(14.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(12.5))
+                                            .text_color(hsla(FG))
+                                            .child(ds.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .text_color(hsla(MUTED_DIM))
+                                            .child(format!("{}×{}", ds.nobs, ds.nvar)),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        LibraryRow::Hint { text } => {
+                            items.push(
+                                h_flex()
+                                    .h(px(22.))
+                                    .pl(px(34.))
+                                    .pr(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(hsla(MUTED_DIM))
+                                            .child(text.clone()),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                items
+            }),
+        )
+        .h_full()
+        .into_any_element()
     }
 
     // ---------- 侧边栏 ----------
@@ -3696,7 +3825,7 @@ impl IdeApp {
                 .collect();
 
             let mut tree = v_flex()
-                .size_full()
+                .w_full()
                 .pt_0p5()
                 .child(
                     h_flex()
@@ -3740,155 +3869,43 @@ impl IdeApp {
                         .children(file_rows),
                 );
             }
-            tree.into_any_element()
-        } else if self.active_view == ActivityView::Libraries {
-            if self.libraries.is_empty() {
-                let msg = if self.status == EngineStatus::Connecting {
-                    "正在连接 SAS 工作区，随后将列出逻辑库..."
-                } else {
-                    "尚无 SAS 逻辑库。运行程序或连接工作区后将显示在这里。"
-                };
-                v_flex()
-                    .size_full()
-                    .px(px(14.))
-                    .py_3()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(hsla(MUTED))
-                            .child(msg),
-                    )
-                    .into_any_element()
-            } else {
-                let rows = std::rc::Rc::new(self.library_rows());
-                let count = rows.len();
-                let tree_app = entity.clone();
-                v_flex()
-                    .size_full()
-                    .pt_0p5()
-                    .child(
-                        uniform_list(
-                            "library-tree",
-                            count,
-                            cx.processor(
-                                move |_this, range: std::ops::Range<usize>, _window, cx| {
-                                    let mut items: Vec<AnyElement> =
-                                        Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let Some(row) = rows.get(ix) else { continue };
-                                        match row {
-                                            LibraryRow::Library { name, expanded } => {
-                                                let app = tree_app.clone();
-                                                let lib_name = name.clone();
-                                                items.push(
-                                                    h_flex()
-                                                        .id(("library-row", ix))
-                                                        .h(px(24.))
-                                                        .pl(px(6.))
-                                                        .pr(px(8.))
-                                                        .gap_1()
-                                                        .items_center()
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(HOVER_BG)))
-                                                        .on_click(move |_, _, cx| {
-                                                            let lib_name = lib_name.clone();
-                                                            app.update(cx, |this, cx| {
-                                                                this.toggle_library(&lib_name, cx)
-                                                            });
-                                                        })
-                                                        .child(svg_icon(
-                                                            if *expanded {
-                                                                ICON_CHEVRON_DOWN
-                                                            } else {
-                                                                ICON_CHEVRON_RIGHT
-                                                            },
-                                                            16.,
-                                                            hsla(MUTED),
-                                                        ))
-                                                        .child(library_icon(name, 16.))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(13.))
-                                                                .text_color(hsla(FG))
-                                                                .child(name.clone()),
-                                                        )
-                                                        .into_any_element(),
-                                                );
-                                            }
-                                            LibraryRow::Dataset { info } => {
-                                                let app = tree_app.clone();
-                                                let ds = info.clone();
-                                                let ds_click = info.clone();
-                                                items.push(
-                                                    h_flex()
-                                                        .id(("library-dataset-row", ix))
-                                                        .h(px(22.))
-                                                        .pl(px(34.))
-                                                        .pr(px(8.))
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(hsla(HOVER_BG)))
-                                                        .on_click(move |_, window, cx| {
-                                                            let ds = ds_click.clone();
-                                                            app.update(cx, |this, cx| {
-                                                                this.open_dataset(ds, window, cx)
-                                                            });
-                                                        })
-                                                        .child(dataset_icon(14.))
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .flex_1()
-                                                                .truncate()
-                                                                .font_family(
-                                                                    cx.theme()
-                                                                        .mono_font_family
-                                                                        .clone(),
-                                                                )
-                                                                .text_size(px(12.5))
-                                                                .text_color(hsla(FG))
-                                                                .child(ds.name.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .text_size(px(11.))
-                                                                .text_color(hsla(MUTED_DIM))
-                                                                .child(format!(
-                                                                    "{}×{}",
-                                                                    ds.nobs, ds.nvar
-                                                                )),
-                                                        )
-                                                        .into_any_element(),
-                                                );
-                                            }
-                                            LibraryRow::Hint { text } => {
-                                                items.push(
-                                                    h_flex()
-                                                        .h(px(22.))
-                                                        .pl(px(34.))
-                                                        .pr(px(8.))
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.5))
-                                                                .text_color(hsla(MUTED_DIM))
-                                                                .child(text.clone()),
-                                                        )
-                                                        .into_any_element(),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    items
-                                },
-                            ),
-                        )
-                        .h_full(),
-                    )
-                    .into_any_element()
-            }
+            let libraries_section = v_flex()
+                .flex_none()
+                .h(px(226.))
+                .border_t_1()
+                .border_color(hsla(BORDER))
+                .child(
+                    h_flex()
+                        .h(px(28.))
+                        .px_2()
+                        .flex_none()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(FG))
+                                .child("库 (Libraries)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.render_library_tree(entity, cx)),
+                );
+            v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(tree),
+                )
+                .child(libraries_section)
+                .into_any_element()
         } else {
             v_flex()
                 .size_full()
@@ -3910,7 +3927,7 @@ impl IdeApp {
                 .into_any_element()
         };
 
-        let mut sidebar = v_flex()
+        let sidebar = v_flex()
             .relative()
             .w(px(self.sidebar_width))
             .h_full()
@@ -3926,32 +3943,6 @@ impl IdeApp {
                     .overflow_hidden()
                     .child(content),
             );
-        if self.active_view == ActivityView::Explorer {
-            let section = |label: &'static str| {
-                h_flex()
-                    .h(px(24.))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .child(svg_icon(ICON_CHEVRON_RIGHT, 16., hsla(MUTED)))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(FG))
-                            .child(label),
-                    )
-            };
-            sidebar = sidebar.child(
-                v_flex()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(hsla(BORDER))
-                    .pb_1()
-                    .child(section("大纲"))
-                    .child(section("时间线")),
-            );
-        }
         sidebar.child(
             resize_sash(
                 "sash-sidebar",

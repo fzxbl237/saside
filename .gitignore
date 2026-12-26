@@ -18,6 +18,9 @@
 Thumbs.db
 desktop.ini
 
+# Local packaging output
+/dist/
+
 # WorkBuddy / local agent data
 .workbuddy-ai/
 

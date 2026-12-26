@@ -1,3 +1,6 @@
+// Release 构建使用 Windows GUI 子系统，避免弹出控制台窗口；debug 构建保留控制台便于查看日志。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod projects;
 mod sas;
 mod syntax;
