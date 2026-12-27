@@ -19,7 +19,7 @@ use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, T
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
 };
-use gpui_kit::base::InteractiveElementExt as _;
+use gpui_kit::base::{InteractiveElementExt as _, SelectableText};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -966,6 +966,7 @@ pub struct IdeApp {
     split_drag_active: Option<u64>,
     log_lines: Vec<LogLine>,
     log_scroll: UniformListScrollHandle,
+    log_focus: FocusHandle,
     summary: LogSummary,
     listing_lines: Vec<String>,
     datasets: Vec<DatasetInfo>,
@@ -1184,17 +1185,40 @@ impl IdeApp {
             },
         );
 
-        let initial_conn = ConnectionConfig::from_env();
-        let initial_host = if initial_conn.is_local_default() {
-            String::new()
-        } else {
-            initial_conn.host.clone()
+        let env_conn = ConnectionConfig::from_env();
+        let (persisted_iom, iom_config_error) = match crate::iom_config::load() {
+            Ok(cfg) => (Some(cfg), None),
+            Err(e) => (None, Some(e)),
         };
-        let initial_port = if initial_conn.port > 0 {
-            initial_conn.port.to_string()
-        } else {
-            String::new()
-        };
+        let (initial_host, initial_port, initial_user, initial_password) =
+            if !env_conn.is_local_default() {
+                (
+                    env_conn.host.clone(),
+                    if env_conn.port > 0 {
+                        env_conn.port.to_string()
+                    } else {
+                        String::new()
+                    },
+                    env_conn.user.clone(),
+                    env_conn.password.clone(),
+                )
+            } else if let Some(cfg) = persisted_iom
+                .as_ref()
+                .filter(|cfg| !cfg.host.trim().is_empty())
+            {
+                (
+                    cfg.host.clone(),
+                    if cfg.port > 0 {
+                        cfg.port.to_string()
+                    } else {
+                        String::new()
+                    },
+                    cfg.user.clone(),
+                    cfg.password(),
+                )
+            } else {
+                (String::new(), String::new(), String::new(), String::new())
+            };
         let iom_host_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 192.168.1.100 或 sas-server.example.com")
         });
@@ -1209,9 +1233,9 @@ impl IdeApp {
         });
         iom_host_input.update(cx, |input, cx| input.set_value(initial_host, window, cx));
         iom_port_input.update(cx, |input, cx| input.set_value(initial_port, window, cx));
-        iom_user_input.update(cx, |input, cx| input.set_value(initial_conn.user, window, cx));
+        iom_user_input.update(cx, |input, cx| input.set_value(initial_user, window, cx));
         iom_password_input.update(cx, |input, cx| {
-            input.set_value(initial_conn.password, window, cx)
+            input.set_value(initial_password, window, cx)
         });
         let iom_host_sub = cx.subscribe_in(
             &iom_host_input,
@@ -1285,6 +1309,7 @@ impl IdeApp {
             split_drag_active: None,
             log_lines: Vec::new(),
             log_scroll: UniformListScrollHandle::new(),
+            log_focus: cx.focus_handle(),
             summary: LogSummary::default(),
             listing_lines: Vec::new(),
             datasets: Vec::new(),
@@ -1337,6 +1362,9 @@ impl IdeApp {
             _iom_user_sub: iom_user_sub,
             _iom_password_sub: iom_password_sub,
         };
+        if let Some(e) = iom_config_error {
+            this.push_log_lines(LogKind::Error, &format!("[SASIDE] {e}"));
+        }
         this.engine.start();
         this.spawn_engine_listener(window, cx);
 
@@ -2790,6 +2818,14 @@ impl IdeApp {
                 return;
             }
         };
+        let save_result = crate::iom_config::IomConfig::new(&host, port as u16, &user, &password)
+            .and_then(|cfg| crate::iom_config::save(&cfg));
+        if let Err(e) = save_result {
+            self.push_log_lines(
+                LogKind::Error,
+                &format!("[SASIDE] 保存 IOM 连接配置失败: {e}"),
+            );
+        }
         self.iom_error = None;
         self.iom_error_from_engine = false;
         self.iom_eg_notice = None;
@@ -5388,7 +5424,7 @@ impl IdeApp {
                 div()
                     .text_size(px(10.5))
                     .text_color(hsla(MUTED_DIM))
-                    .child("凭据仅保存在当前会话内存中，不会写入磁盘。"),
+                    .child("连接配置会保存为本地 iom.json；密码使用 Windows 当前用户加密存储。"),
             )
             .children(error_box)
             .child(
@@ -6561,7 +6597,13 @@ impl IdeApp {
                                                             .text_size(px(12.5))
                                                             .text_color(color)
                                                             .whitespace_nowrap()
-                                                            .child(text),
+                                                            .child(
+                                                                SelectableText::new(
+                                                                    ("log-line", ix),
+                                                                    text,
+                                                                )
+                                                                .in_paint_order(),
+                                                            ),
                                                     )
                                                     .into_any_element(),
                                             );
@@ -6635,7 +6677,13 @@ impl IdeApp {
                                                             .text_size(px(12.5))
                                                             .text_color(hsla(FG))
                                                             .whitespace_nowrap()
-                                                            .child(text),
+                                                            .child(
+                                                                SelectableText::new(
+                                                                    ("listing-line", ix),
+                                                                    text,
+                                                                )
+                                                                .in_paint_order(),
+                                                            ),
                                                     )
                                                     .into_any_element(),
                                             );
@@ -6817,6 +6865,7 @@ impl IdeApp {
             .top(px(0.))
             .left(px(0.)),
         };
+        let log_focus = self.log_focus.clone();
         root.child(panel_header)
             .child(
                 div()
@@ -6824,6 +6873,11 @@ impl IdeApp {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .track_focus(&self.log_focus)
+                    .key_context("LogPanel")
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        log_focus.focus(window, cx);
+                    })
                     .child(panel_content),
             )
             .child(sash)

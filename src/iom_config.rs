@@ -1,0 +1,216 @@
+//! IOM 连接配置持久化：地址、端口、用户名明文保存，密码用 Windows DPAPI 按当前用户加密保存。
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::projects::data_dir;
+
+fn config_file() -> PathBuf {
+    data_dir().join("iom.json")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IomConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_password: Option<String>,
+}
+
+impl IomConfig {
+    pub fn new(host: &str, port: u16, user: &str, password: &str) -> Result<Self, String> {
+        let protected_password = if password.is_empty() {
+            None
+        } else {
+            let encrypted = protect(password.as_bytes())?;
+            Some(hex_encode(&encrypted))
+        };
+        Ok(Self {
+            host: host.trim().to_string(),
+            port,
+            user: user.trim().to_string(),
+            protected_password,
+        })
+    }
+
+    pub fn password(&self) -> String {
+        self.protected_password
+            .as_deref()
+            .and_then(hex_decode)
+            .and_then(|bytes| unprotect(&bytes).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
+pub fn load() -> Result<IomConfig, String> {
+    let path = config_file();
+    if !path.exists() {
+        return Ok(IomConfig::default());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(IomConfig::default());
+    }
+    let mut config: IomConfig =
+        serde_json::from_str(&text).map_err(|e| format!("iom.json 格式错误: {e}"))?;
+    config.host = config.host.trim().to_string();
+    config.user = config.user.trim().to_string();
+    Ok(config)
+}
+
+pub fn save(config: &IomConfig) -> Result<(), String> {
+    let path = config_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(config).map_err(|e| format!("序列化失败: {e}"))?;
+    std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("写入 iom.json 失败: {e}"))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+#[cfg(windows)]
+mod secret {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    };
+
+    fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        let bytes = if blob.pbData.is_null() || blob.cbData == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec() }
+        };
+        if !blob.pbData.is_null() {
+            unsafe {
+                LocalFree(Some(HLOCAL(blob.pbData as *mut core::ffi::c_void)));
+            }
+        }
+        bytes
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: plain.len() as u32,
+            pbData: plain.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptProtectData(
+                &input,
+                PCWSTR::null(),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+        .map_err(|e| format!("Windows DPAPI 加密失败: {e}"))?;
+        Ok(take_blob(output))
+    }
+
+    pub fn unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: encrypted.len() as u32,
+            pbData: encrypted.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            CryptUnprotectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+        .map_err(|e| format!("Windows DPAPI 解密失败: {e}"))?;
+        Ok(take_blob(output))
+    }
+}
+
+#[cfg(windows)]
+use secret::{protect, unprotect};
+
+#[cfg(not(windows))]
+fn protect(_plain: &[u8]) -> Result<Vec<u8>, String> {
+    Err("当前平台不支持 Windows DPAPI 密码加密".to_string())
+}
+
+#[cfg(not(windows))]
+fn unprotect(_encrypted: &[u8]) -> Result<Vec<u8>, String> {
+    Err("当前平台不支持 Windows DPAPI 密码解密".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_roundtrip() {
+        let bytes = [0u8, 1, 15, 16, 127, 128, 255];
+        let hex = hex_encode(&bytes);
+        assert_eq!(hex, "00010f107f80ff");
+        assert_eq!(hex_decode(&hex).unwrap(), bytes);
+        assert!(hex_decode("abc").is_none());
+    }
+
+    #[test]
+    fn password_is_encrypted_and_roundtrips() {
+        let cfg = IomConfig::new("sas.example.com", 8591, "alice", "P@ss 密码!").unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("P@ss"));
+        assert!(!json.contains("密码"));
+        let parsed: IomConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.host, "sas.example.com");
+        assert_eq!(parsed.port, 8591);
+        assert_eq!(parsed.user, "alice");
+        assert_eq!(parsed.password(), "P@ss 密码!");
+    }
+
+    #[test]
+    fn empty_password_is_not_stored() {
+        let cfg = IomConfig::new("host", 8591, "user", "").unwrap();
+        assert!(cfg.protected_password.is_none());
+        assert_eq!(cfg.password(), "");
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("protectedPassword"));
+    }
+
+    #[test]
+    fn invalid_protected_password_decrypts_to_empty() {
+        let cfg = IomConfig {
+            host: "host".to_string(),
+            port: 8591,
+            user: "user".to_string(),
+            protected_password: Some("not-valid-hex".to_string()),
+        };
+        assert_eq!(cfg.password(), "");
+    }
+}

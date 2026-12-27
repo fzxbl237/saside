@@ -224,12 +224,59 @@ pub fn expand_path(raw: &str) -> String {
     s.to_string()
 }
 
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+fn has_unc_server_and_share(rest: &str) -> bool {
+    let mut parts = rest.split('\\').filter(|part| !part.is_empty());
+    parts.next().is_some() && parts.next().is_some()
+}
+
+/// 去掉 Windows `\\?\` 前缀：`\\?\UNC\server\share` 还原为 `\\server\share`，
+/// `\\?\C:\...` 还原为 `C:\...`；同时修复旧版本误存成 `UNC\server\share` 的路径。
+fn strip_windows_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = strip_prefix_ignore_case(s, r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_case(s, r"\\?\") {
+        return rest.to_string();
+    }
+    if let Some(rest) = strip_prefix_ignore_case(s, "UNC\\") {
+        if has_unc_server_and_share(rest) {
+            return format!(r"\\{rest}");
+        }
+    }
+    s.to_string()
+}
+
+fn trim_trailing_separators(s: &str) -> String {
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return if s.starts_with('\\') || s.starts_with('/') {
+            "\\".to_string()
+        } else {
+            String::new()
+        };
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{trimmed}\\");
+    }
+    trimmed.to_string()
+}
+
+fn clean_windows_path(s: &str) -> String {
+    let replaced = s.trim().replace('/', "\\");
+    let unprefixed = strip_windows_verbatim_prefix(&replaced);
+    trim_trailing_separators(&unprefixed)
+}
+
 /// 展开 `~` / `$home`，统一分隔符并去掉 `\\?\` 前缀与末尾分隔符。
 pub fn normalize_path(raw: &str) -> String {
-    let expanded = expand_path(raw);
-    let s = expanded.trim().trim_end_matches(['\\', '/']);
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
-    s.replace('/', "\\")
+    clean_windows_path(&expand_path(raw))
 }
 
 pub fn path_key(raw: &str) -> String {
@@ -237,14 +284,12 @@ pub fn path_key(raw: &str) -> String {
 }
 
 pub fn resolve_path(raw: &str) -> PathBuf {
-    PathBuf::from(expand_path(raw))
+    PathBuf::from(normalize_path(raw))
 }
 
 pub fn display_path_for_save(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = canon.to_string_lossy().into_owned();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    s.trim_end_matches(['\\', '/']).replace('/', "\\")
+    clean_windows_path(&canon.to_string_lossy())
 }
 
 pub fn fallback_name(raw_root: &str) -> String {
@@ -269,6 +314,7 @@ pub fn load_projects() -> Result<Vec<Project>, String> {
     let mut list: Vec<Project> = serde_json::from_str(&text)
         .map_err(|e| format!("projects.json 格式错误: {e}"))?;
     for p in &mut list {
+        p.root_path = normalize_path(&p.root_path);
         if p.name.trim().is_empty() {
             p.name = fallback_name(&p.root_path);
         }
@@ -303,7 +349,16 @@ pub fn load_settings() -> Result<ProjectSettings, String> {
     if text.trim().is_empty() {
         return Ok(ProjectSettings::default());
     }
-    serde_json::from_str(&text).map_err(|e| format!("settings.json 格式错误: {e}"))
+    let mut settings: ProjectSettings =
+        serde_json::from_str(&text).map_err(|e| format!("settings.json 格式错误: {e}"))?;
+    for folder in settings
+        .base_folders
+        .iter_mut()
+        .chain(settings.any_folders.iter_mut())
+    {
+        *folder = normalize_path(folder);
+    }
+    Ok(settings)
 }
 
 pub fn save_settings(settings: &ProjectSettings) -> Result<(), String> {
@@ -523,5 +578,75 @@ pub fn git_branch(root: &Path) -> Option<String> {
         Some(head.chars().take(7).collect())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_restores_unc_from_verbatim_and_legacy_prefixes() {
+        let expected = r"\\ieedc-vnasc01\BIOSdata\KUNTUO\RGT-419B\HAB00834_common\Biostatistics\Temporary\MAB61551";
+        assert_eq!(
+            normalize_path(r"\\?\UNC\ieedc-vnasc01\BIOSdata\KUNTUO\RGT-419B\HAB00834_common\Biostatistics\Temporary\MAB61551"),
+            expected
+        );
+        assert_eq!(
+            normalize_path(r"\\ieedc-vnasc01\BIOSdata\KUNTUO\RGT-419B\HAB00834_common\Biostatistics\Temporary\MAB61551"),
+            expected
+        );
+        assert_eq!(
+            normalize_path("//ieedc-vnasc01/BIOSdata/KUNTUO/RGT-419B/HAB00834_common/Biostatistics/Temporary/MAB61551"),
+            expected
+        );
+        assert_eq!(
+            normalize_path(r"UNC\ieedc-vnasc01\BIOSdata\KUNTUO\RGT-419B\HAB00834_common\Biostatistics\Temporary\MAB61551"),
+            expected
+        );
+        assert_eq!(
+            normalize_path(r"\\?\unc\ieedc-vnasc01\BIOSdata\share"),
+            r"\\ieedc-vnasc01\BIOSdata\share"
+        );
+    }
+
+    #[test]
+    fn normalize_path_handles_verbatim_drive_and_roots() {
+        assert_eq!(normalize_path(r"\\?\C:\Users\zhi\project"), r"C:\Users\zhi\project");
+        assert_eq!(normalize_path("C:/Users/zhi/project/"), r"C:\Users\zhi\project");
+        assert_eq!(normalize_path(r"C:\"), r"C:\");
+        assert_eq!(normalize_path(r"\\server\share\"), r"\\server\share");
+        assert_eq!(normalize_path(r"UNC\folder"), r"UNC\folder");
+    }
+
+    #[test]
+    fn path_key_matches_corrupted_and_clean_unc_paths() {
+        let broken = r"UNC\ieedc-vnasc01\BIOSdata\KUNTUO\proj";
+        let clean = r"\\ieedc-vnasc01\BIOSdata\KUNTUO\proj";
+        assert_eq!(path_key(broken), path_key(clean));
+    }
+
+    #[test]
+    fn resolve_path_uses_clean_unc_path() {
+        let broken = r"UNC\ieedc-vnasc01\BIOSdata\KUNTUO\proj";
+        let resolved = resolve_path(broken);
+        assert_eq!(
+            resolved.to_string_lossy(),
+            r"\\ieedc-vnasc01\BIOSdata\KUNTUO\proj"
+        );
+    }
+
+    #[test]
+    fn display_path_for_save_does_not_leak_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "saside-projects-display-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let display = display_path_for_save(&dir);
+        assert!(!display.starts_with(r"\\?\"), "unexpected prefix: {display}");
+        assert!(!display.starts_with("UNC\\"), "unexpected UNC prefix: {display}");
+        assert!(!display.contains('/'), "unexpected separator: {display}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
