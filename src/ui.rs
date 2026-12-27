@@ -33,7 +33,7 @@ use crate::sas::eg_config::{self, EgIomProfile};
 use crate::sas::engine::{
     ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
 };
-use crate::sas::log::{LogKind, LogLine, LogSummary, parse_log};
+use crate::sas::log::{LogKind, LogLine, LogSummary, export_log_bytes, parse_log};
 use crate::syntax::sas_highlighter_factory;
 
 gpui_kit::actions!(
@@ -1109,6 +1109,71 @@ fn search_preview(text: &str, hit: &search::Hit) -> StyledText {
     })])
 }
 
+const LOG_ROW_HEIGHT: f32 = 18.;
+const LOG_PADDING: f32 = 12.;
+const LOG_FONT_SIZE: f32 = 12.5;
+
+// 选区属于整份日志，不依赖 uniform_list 当前挂载的行。列是 UTF-8 字节偏移。
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct LogPoint {
+    row: usize,
+    byte: usize,
+}
+
+#[derive(Default)]
+struct LogSelection {
+    anchor: LogPoint,
+    head: LogPoint,
+    drag: Option<Point<Pixels>>,
+    edge_since: Option<std::time::Instant>,
+}
+
+impl LogSelection {
+    fn ordered(&self) -> (LogPoint, LogPoint) {
+        (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    // 换行单独处理：绘制时占一格，复制时保留真正的换行（包括空行）。
+    fn row_range(&self, row: usize, len: usize) -> Option<(std::ops::Range<usize>, bool)> {
+        let (start, end) = self.ordered();
+        if row < start.row || row > end.row || start == end {
+            return None;
+        }
+        let left = if row == start.row { start.byte } else { 0 };
+        let right = if row == end.row { end.byte } else { len };
+        Some((left..right, row < end.row))
+    }
+
+    fn styled_line(&self, row: usize, line: &str, color: Hsla) -> StyledText {
+        let mut text = line.to_owned();
+        let Some((mut range, newline)) = self.row_range(row, text.len()) else {
+            return StyledText::new(text);
+        };
+        if newline {
+            text.push(' ');
+            range.end += 1;
+        }
+        StyledText::new(text).with_highlights([(range, HighlightStyle {
+            background_color: Some(color),
+            ..Default::default()
+        })])
+    }
+
+    fn text(&self, lines: &[LogLine]) -> String {
+        let (start, end) = self.ordered();
+        let mut text = String::new();
+        for (row, line) in lines.iter().enumerate().take(end.row + 1).skip(start.row) {
+            if let Some((range, newline)) = self.row_range(row, line.text.len()) {
+                text.push_str(&line.text[range]);
+                if newline {
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+}
+
 pub struct IdeApp {
     engine: EngineHandle,
     status: EngineStatus,
@@ -1129,6 +1194,7 @@ pub struct IdeApp {
     log_lines: Vec<LogLine>,
     log_scroll: UniformListScrollHandle,
     log_focus: FocusHandle,
+    log_selection: LogSelection,
     summary: LogSummary,
     listing_lines: Vec<String>,
     datasets: Vec<DatasetInfo>,
@@ -1628,6 +1694,7 @@ impl IdeApp {
             log_lines: Vec::new(),
             log_scroll: UniformListScrollHandle::new(),
             log_focus: cx.focus_handle(),
+            log_selection: LogSelection::default(),
             summary: LogSummary::default(),
             listing_lines: Vec::new(),
             datasets: Vec::new(),
@@ -1793,7 +1860,7 @@ impl IdeApp {
                 } else {
                     self.log_lines.extend(lines);
                 }
-                self.log_scroll.scroll_to_bottom();
+                self.follow_log();
                 self.apply_libraries(libraries);
                 match datasets {
                     Ok(datasets) => {
@@ -2577,6 +2644,43 @@ impl IdeApp {
         .detach();
     }
 
+    fn export_log_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.log_lines.is_empty() {
+            return;
+        }
+        let bytes = export_log_bytes(&self.log_lines);
+        let dir = self.workspace_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .set_title("导出 SAS 日志")
+                .add_filter("文本文件", &["txt"])
+                .set_directory(&dir)
+                .set_file_name("sas-log.txt")
+                .save_file()
+                .await
+            else {
+                return;
+            };
+            let mut path = file.path().to_path_buf();
+            if path.extension().is_none() {
+                path.set_extension("txt");
+            }
+            let result = std::fs::write(&path, bytes);
+            let _ = this.update_in(cx, move |this, _window, cx| {
+                match result {
+                    Ok(()) => {
+                        this.status_detail = format!("已导出 SAS 日志 {}", path.display());
+                    }
+                    Err(e) => {
+                        this.push_error(format!("导出 SAS 日志失败: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.replacing {
             return;
@@ -2792,7 +2896,13 @@ impl IdeApp {
                 text: line.to_string(),
             });
         }
-        self.log_scroll.scroll_to_bottom();
+        self.follow_log();
+    }
+
+    fn follow_log(&self) {
+        if self.log_selection.drag.is_none() {
+            self.log_scroll.scroll_to_bottom();
+        }
     }
 
     fn push_error(&mut self, message: String) {
@@ -4117,6 +4227,7 @@ impl IdeApp {
 
     fn clear_output(&mut self, cx: &mut Context<Self>) {
         self.log_lines.clear();
+        self.log_selection = LogSelection::default();
         self.listing_lines.clear();
         self.summary = LogSummary::default();
         self.last_elapsed_ms = None;
@@ -7362,6 +7473,137 @@ impl IdeApp {
             .into_any_element()
     }
 
+    // ---------- 日志选区 ----------
+    fn log_point(&self, pos: Point<Pixels>, window: &Window, cx: &App) -> LogPoint {
+        let scroll = &self.log_scroll.0.borrow().base_handle;
+        let bounds = scroll.bounds();
+        // 滚轮已修改 offset，但列表要到下一次布局才会限制滚动范围。
+        let top = (-scroll.offset().y).clamp(px(0.), scroll.max_offset().y);
+        let y = (pos.y - bounds.top()).clamp(px(0.), (bounds.size.height - px(0.1)).max(px(0.)));
+        let row = (f32::from(top + y) / LOG_ROW_HEIGHT).floor() as usize;
+        let Some(line) = self.log_lines.get(row) else {
+            return self.log_end();
+        };
+        let x = pos.x - bounds.left() - px(LOG_PADDING);
+        let byte = if pos.y < bounds.top() || x <= px(0.) {
+            0
+        } else if pos.y >= bounds.bottom() || pos.x >= bounds.right() {
+            line.text.len()
+        } else {
+            // 与可见行使用同一字体排版，不能用固定列宽推算中文的字节偏移。
+            let run = TextRun {
+                len: line.text.len(),
+                font: font(cx.theme().mono_font_family.clone()),
+                ..Default::default()
+            };
+            let layout = window.text_system().shape_line(
+                line.text.clone().into(), px(LOG_FONT_SIZE), &[run], None,
+            );
+            line.text.floor_char_boundary(layout.closest_index_for_x(x))
+        };
+        LogPoint { row, byte }
+    }
+
+    fn log_end(&self) -> LogPoint {
+        LogPoint {
+            row: self.log_lines.len().saturating_sub(1),
+            byte: self.log_lines.last().map_or(0, |line| line.text.len()),
+        }
+    }
+
+    fn start_log_selection(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.log_scroll.0.borrow().base_handle.bounds();
+        if self.log_lines.is_empty() || event.position.x >= bounds.right() - Scrollbar::width() {
+            return;
+        }
+        let point = self.log_point(event.position, window, cx);
+        let mut selection = LogSelection {
+            anchor: point,
+            head: point,
+            ..Default::default()
+        };
+        if event.click_count >= 2 {
+            let text = &self.log_lines[point.row].text;
+            if event.click_count >= 3 {
+                selection.anchor.byte = 0;
+                selection.head.byte = text.len();
+            } else if !text.is_empty() {
+                let at = point.byte.min(text.floor_char_boundary(text.len() - 1));
+                let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+                let ch = text[at..].chars().next().unwrap();
+                let same = |c: char| if word(ch) { word(c) } else { c == ch };
+                selection.anchor.byte = text[..at].trim_end_matches(same).len();
+                selection.head.byte = text.len() - text[at..].trim_start_matches(same).len();
+            }
+        } else {
+            if event.modifiers.shift && self.log_focus.is_focused(window) {
+                selection.anchor = self.log_selection.anchor;
+            }
+            selection.drag = Some(event.position);
+        }
+        self.log_focus.focus(window, cx);
+        self.log_selection = selection;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // 滚轮也会触发重绘。即使指针没有移动，仍要用滚动后的偏移重算终点。
+    fn update_log_drag(&mut self, window: &Window, cx: &App) {
+        let Some(pos) = self.log_selection.drag else { return };
+        if !self.panel_visible || self.bottom_tab != BottomTab::Log || !self.log_focus.is_focused(window) {
+            self.log_selection.drag = None;
+            self.log_selection.edge_since = None;
+            return;
+        }
+        let scroll = &self.log_scroll.0.borrow().base_handle;
+        let bounds = scroll.bounds();
+        let distance = pos.y - pos.y.clamp(bounds.top(), bounds.bottom());
+        if distance != px(0.) {
+            // 拖出上下边缘时按帧滚动，离视口越远越快，到达文档边界后停止。
+            let now = std::time::Instant::now();
+            let last = self.log_selection.edge_since.replace(now).unwrap_or(now);
+            let dt = (now - last).as_secs_f32().min(0.05);
+            let speed = (f32::from(distance).abs() * 12.).clamp(240., 2400.);
+            let mut offset = scroll.offset();
+            let limit = if distance > px(0.) { -scroll.max_offset().y } else { px(0.) };
+            if offset.y != limit {
+                offset.y = (offset.y - px(speed * dt * f32::from(distance).signum()))
+                    .clamp(-scroll.max_offset().y, px(0.));
+                scroll.set_offset(offset);
+                window.request_animation_frame();
+            }
+        } else {
+            self.log_selection.edge_since = None;
+        }
+        self.log_selection.head = self.log_point(pos, window, cx);
+    }
+
+    // 捕获阶段也能收到面板外的移动和松键；没有从日志开始拖选时不介入。
+    fn log_drag_listener(&self, entity: &Entity<Self>) -> impl IntoElement {
+        let view = entity.clone();
+        canvas(|_, _, _| (), move |_, _, window, _| {
+            let app = view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase.capture() && app.read(cx).log_selection.drag.is_some() {
+                    app.update(cx, |this, cx| {
+                        this.log_selection.drag = event.dragging().then_some(event.position);
+                        cx.notify();
+                    });
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase.capture() && event.button == MouseButton::Left && view.read(cx).log_selection.drag.is_some() {
+                    view.update(cx, |this, cx| {
+                        this.log_selection.head = this.log_point(event.position, window, cx);
+                        this.log_selection.drag = None;
+                        this.log_selection.edge_since = None;
+                        cx.notify();
+                    });
+                }
+            });
+        }).absolute().size_full()
+    }
+
     // ---------- 底部面板 ----------
     fn render_bottom_panel(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
         let panel_tab = |id: &'static str, label: String, selected: bool, target: BottomTab| {
@@ -7435,6 +7677,22 @@ impl IdeApp {
                     .into_any_element(),
             );
         }
+        let export_log_btn = {
+            let app = entity.clone();
+            Button::new("btn-export-log")
+                .ghost()
+                .label("导出")
+                .h(px(24.))
+                .px_2()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(hsla(MUTED))
+                .disabled(self.log_lines.is_empty())
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| this.export_log_dialog(window, cx));
+                })
+        };
+
         let clear_btn = {
             let app = entity.clone();
             Button::new("btn-clear-output")
@@ -7512,6 +7770,9 @@ impl IdeApp {
             if self.panel_dock == DockTarget::Bottom {
                 panel_header = panel_header.children(header_right);
             }
+            if self.bottom_tab == BottomTab::Log {
+                panel_header = panel_header.child(export_log_btn);
+            }
             panel_header = panel_header.child(clear_btn);
         }
 
@@ -7556,31 +7817,23 @@ impl IdeApp {
                                                 LogKind::Separator => hsla(0x6e7681),
                                                 LogKind::Normal => hsla(FG),
                                             };
-                                            let text = if line.text.is_empty() {
-                                                " ".to_string()
-                                            } else {
-                                                line.text.clone()
-                                            };
+                                            let text = this.log_selection.styled_line(
+                                                ix, &line.text, cx.theme().selection,
+                                            );
                                             items.push(
                                                 h_flex()
                                                     .w_full()
-                                                    .h(px(18.))
-                                                    .px(px(12.))
+                                                    .h(px(LOG_ROW_HEIGHT))
+                                                    .px(px(LOG_PADDING))
                                                     .items_center()
                                                     .overflow_hidden()
                                                     .child(
                                                         div()
                                                             .font_family(mono.clone())
-                                                            .text_size(px(12.5))
+                                                            .text_size(px(LOG_FONT_SIZE))
                                                             .text_color(color)
                                                             .whitespace_nowrap()
-                                                            .child(
-                                                                SelectableText::new(
-                                                                    ("log-line", ix),
-                                                                    text,
-                                                                )
-                                                                .in_paint_order(),
-                                                            ),
+                                                            .child(text),
                                                     )
                                                     .into_any_element(),
                                             );
@@ -7590,8 +7843,11 @@ impl IdeApp {
                                 ),
                             )
                             .track_scroll(&self.log_scroll)
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_log_selection))
+                            .cursor(CursorStyle::IBeam)
                             .h_full(),
                         )
+                        .child(self.log_drag_listener(entity))
                         .child(
                             div()
                                 .absolute()
@@ -7852,6 +8108,22 @@ impl IdeApp {
                     .overflow_hidden()
                     .track_focus(&self.log_focus)
                     .key_context("LogPanel")
+                    .when(self.bottom_tab == BottomTab::Log && !self.log_lines.is_empty(), |panel| {
+                        panel
+                            .on_action(cx.listener(|this, _: &input::SelectAll, _, cx| {
+                                this.log_selection = LogSelection {
+                                    head: this.log_end(),
+                                    ..Default::default()
+                                };
+                                cx.notify();
+                            }))
+                            .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
+                                let text = this.log_selection.text(&this.log_lines);
+                                if !text.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            }))
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         log_focus.focus(window, cx);
                     })
@@ -7978,7 +8250,8 @@ impl IdeApp {
 }
 
 impl Render for IdeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_log_drag(window, cx);
         let entity = cx.entity();
 
         let (status_color, _) = match &self.status {
@@ -8270,8 +8543,8 @@ mod search_tests {
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent, Modifiers, Pixels,
-        Point, TestAppContext, VisualTestContext, point, px,
+        AppContext, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton,
+        Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
     };
     use std::{fs, path::Path};
 
@@ -8298,6 +8571,54 @@ mod search_tests {
             w.render_frame(cx);
             w.find(id).bounds()
         })
+    }
+
+    fn log_fixture(view: &Entity<IdeApp>, cx: &mut VisualTestContext) -> (Bounds<Pixels>, Vec<String>) {
+        let lines: Vec<_> = (0..100)
+            .map(|i| if i % 10 == 5 { String::new() } else { format!("日志 {i:03}") })
+            .collect();
+        let bounds = cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.log_lines = super::parse_log(&lines.join("\n")).0;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            view.read(cx).log_scroll.0.borrow().base_handle.bounds()
+        });
+        assert!(bounds.size.height > px(54.) && bounds.size.height < px(432.));
+        (bounds, lines)
+    }
+
+    fn scroll_log(cx: &mut VisualTestContext, position: Point<Pixels>, delta: ScrollDelta) {
+        cx.simulate_event(ScrollEvent { position, delta, ..Default::default() });
+        cx.update(|w, cx| w.render_frame(cx));
+    }
+
+    fn copy_text(cx: &mut VisualTestContext) -> Option<String> {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.press("ctrl-c", cx);
+            cx.read_from_clipboard().and_then(|item| item.text())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn log_selection_follows_wheel_without_mouse_motion(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (bounds, lines) = log_fixture(&view, cx);
+        let start = bounds.origin + point(px(12.), px(9.));
+        let end = bounds.origin + point(px(220.), px(45.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        for _ in 0..4 {
+            scroll_log(cx, end, ScrollDelta::Pixels(point(px(0.), px(-108.))));
+        }
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).log_scroll.0.borrow().base_handle.offset().y, px(-432.));
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(copy_text(cx), Some(lines[..=26].join("\n")));
     }
 
     fn drop_files(cx: &mut VisualTestContext, position: Point<Pixels>, files: &[&Path]) {

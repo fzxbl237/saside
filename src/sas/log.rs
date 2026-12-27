@@ -88,3 +88,50 @@ pub fn parse_log(text: &str) -> (Vec<LogLine>, LogSummary) {
     }
     (lines, summary)
 }
+
+/// 将日志行编码为带 UTF-8 BOM 的 Windows 文本（CRLF 换行）。
+pub fn export_log_bytes(lines: &[LogLine]) -> Vec<u8> {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&line.text);
+        text.push_str("\r\n");
+    }
+    let mut bytes = Vec::with_capacity(3 + text.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_log_has_utf8_bom_and_crlf() {
+        let lines = vec![
+            LogLine {
+                kind: LogKind::Note,
+                text: "NOTE: 中文日志".to_string(),
+            },
+            LogLine {
+                kind: LogKind::Normal,
+                text: String::new(),
+            },
+            LogLine {
+                kind: LogKind::Error,
+                text: "ERROR: boom".to_string(),
+            },
+        ];
+        let bytes = export_log_bytes(&lines);
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(
+            std::str::from_utf8(&bytes[3..]).unwrap(),
+            "NOTE: 中文日志\r\n\r\nERROR: boom\r\n"
+        );
+    }
+
+    #[test]
+    fn empty_export_is_bom_only() {
+        assert_eq!(export_log_bytes(&[]), vec![0xEF, 0xBB, 0xBF]);
+    }
+}
