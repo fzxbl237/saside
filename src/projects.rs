@@ -550,6 +550,293 @@ pub fn scan_projects(settings: &ProjectSettings) -> Vec<DetectedProject> {
     found
 }
 
+/// 工作区搜索保留命中文件的原文。替换只消费已勾选的快照，不再按模式重新枚举文件。
+pub mod search {
+    use super::{is_ignored, path_key};
+    use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+    use regex::{Regex, RegexBuilder};
+    use std::collections::{HashMap, HashSet};
+    use std::fs;
+    use std::io::{self, Write};
+    use std::ops::Range;
+    use std::path::{Path, PathBuf};
+    use walkdir::WalkDir;
+
+    const MAX_FILE: usize = 8 * 1024 * 1024;
+    const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
+    const MAX_HITS: usize = 50_000;
+
+    #[derive(Default)]
+    pub struct Query {
+        pub text: String,
+        pub match_case: bool,
+        pub whole_word: bool,
+        pub regex: bool,
+        pub include: String,
+        pub exclude: String,
+        pub only: Option<HashSet<PathBuf>>,
+    }
+
+    pub struct Buffer {
+        pub text: String,
+        pub dirty: bool,
+    }
+
+    pub struct Hit {
+        pub line: usize,
+        pub range: Range<usize>,
+    }
+
+    pub struct FileMatches {
+        pub path: PathBuf,
+        pub text: String,
+        pub hits: Vec<Hit>,
+    }
+
+    pub struct Results {
+        pub files: Vec<FileMatches>,
+        pub skipped: usize,
+        pub limited: bool,
+        pattern: Regex,
+        regex: bool,
+        root: PathBuf,
+    }
+
+    pub struct Change {
+        pub index: usize,
+        pub text: String,
+        pub buffer_only: bool,
+    }
+
+    #[derive(Default)]
+    pub struct Report {
+        pub changes: Vec<Change>,
+        pub errors: Vec<String>,
+    }
+
+    fn globs(value: &str) -> Result<GlobSet, String> {
+        let mut set = GlobSetBuilder::new();
+        for part in value.split([',', '，']).map(str::trim).filter(|s| !s.is_empty()) {
+            let mut pattern = part.replace('\\', "/");
+            if !pattern.contains('/') {
+                pattern = format!("**/{pattern}");
+            }
+            let glob = GlobBuilder::new(&pattern)
+                .case_insensitive(true)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| format!("文件匹配规则错误：{e}"))?;
+            set.add(glob);
+        }
+        set.build().map_err(|e| e.to_string())
+    }
+
+    fn body(text: &str) -> &str {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    }
+
+    pub fn run(
+        root: &Path,
+        ignored: &[String],
+        query: Query,
+        mut buffers: HashMap<String, Buffer>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Results, String> {
+        if query.text.is_empty() {
+            return Err("请输入搜索内容".into());
+        }
+        let mut expr = if query.regex { query.text } else { regex::escape(&query.text) };
+        if query.whole_word {
+            expr = format!(r"\b(?:{expr})\b");
+        }
+        let pattern = RegexBuilder::new(&expr)
+            .case_insensitive(!query.match_case)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .map_err(|e| format!("正则错误：{}", e.to_string().lines().last().unwrap_or_default()))?;
+        let mut results = Results {
+            root: fs::canonicalize(root).map_err(|e| format!("无法访问工作区：{e}"))?,
+            pattern,
+            regex: query.regex,
+            files: Vec::new(),
+            skipped: 0,
+            limited: false,
+        };
+        let (mut bytes, mut count) = (0, 0);
+        let paths: Box<dyn Iterator<Item = Result<PathBuf, walkdir::Error>> + '_> = if let Some(only) = query.only {
+            // 精确范围不遍历其余目录，也不应用界面上已隐藏的通配符。
+            let mut paths = HashSet::new();
+            for path in only {
+                if cancelled() {
+                    return Ok(results);
+                }
+                let path = root.join(path);
+                if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                    results.skipped += 1;
+                    continue;
+                }
+                let real = fs::canonicalize(&path).map_err(|e| format!("{}：{e}", path.display()))?;
+                let relative = real.strip_prefix(&results.root)
+                    .map_err(|_| format!("文件不在当前工作区：{}", path.display()))?;
+                paths.insert(root.join(relative));
+            }
+            let mut paths: Vec<_> = paths.into_iter().collect();
+            paths.sort();
+            Box::new(paths.into_iter().map(Ok))
+        } else {
+            let include = globs(if query.include.trim().is_empty() { "*.sas" } else { &query.include })?;
+            let exclude = globs(&query.exclude)?;
+            let entries = WalkDir::new(root).into_iter().filter_entry(|entry| {
+                entry.depth() == 0 || !entry.file_type().is_dir()
+                    || !is_ignored(&entry.file_name().to_string_lossy(), ignored)
+            });
+            Box::new(entries.take_while(|_| !cancelled()).filter_map(move |entry| {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !entry.file_type().is_file() || entry.path_is_symlink() {
+                    return None;
+                }
+                let relative = entry.path().strip_prefix(root).ok()?;
+                (include.is_match(relative) && !exclude.is_match(relative))
+                    .then(|| Ok(entry.into_path()))
+            }))
+        };
+        'scan: for path in paths {
+            if cancelled() {
+                break;
+            }
+            let Ok(path) = path else {
+                results.skipped += 1;
+                continue;
+            };
+            let text = match buffers.remove(&path_key(&path.to_string_lossy())) {
+                Some(buf) if buf.dirty => Some(buf.text),
+                _ if fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_FILE as u64) => {
+                    fs::read_to_string(&path).ok()
+                }
+                _ => None,
+            };
+            let Some(text) = text.filter(|s| s.len() <= MAX_FILE && !s.contains('\0')) else {
+                results.skipped += 1;
+                continue;
+            };
+            let source = body(&text);
+            let offset = text.len() - source.len();
+            let (mut line, mut prev) = (1, 0);
+            let mut hits = Vec::new();
+            for m in results.pattern.find_iter(source).take(MAX_HITS - count + 1) {
+                if cancelled() {
+                    break 'scan;
+                }
+                line += source[prev..m.start()].bytes().filter(|b| *b == b'\n').count();
+                prev = m.start();
+                hits.push(Hit { line, range: offset + m.start()..offset + m.end() });
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            bytes += text.len();
+            count += hits.len();
+            // 只展示完整文件，不能把未展示的匹配一并替换。
+            if bytes > MAX_SNAPSHOT || count > MAX_HITS {
+                results.limited = true;
+                break;
+            }
+            results.files.push(FileMatches { path, text, hits });
+        }
+        results.files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(results)
+    }
+
+    impl Results {
+        fn replacement(&self, text: &str, replacement: &str) -> Result<String, String> {
+            let source = body(text);
+            let mut out = String::from(&text[..text.len() - source.len()]);
+            let mut end = 0;
+            for caps in self.pattern.captures_iter(source) {
+                let m = caps.get(0).unwrap();
+                out.push_str(&source[end..m.start()]);
+                if self.regex {
+                    caps.expand(replacement, &mut out);
+                } else {
+                    out.push_str(replacement);
+                }
+                if out.len() > MAX_FILE {
+                    return Err("替换后超过 8 MiB".into());
+                }
+                end = m.end();
+            }
+            out.push_str(&source[end..]);
+            if out.len() > MAX_FILE {
+                return Err("替换后超过 8 MiB".into());
+            }
+            Ok(out)
+        }
+
+        fn write_checked(&self, file: &FileMatches, text: &str) -> io::Result<()> {
+            let path = &file.path;
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() || !fs::canonicalize(path)?.starts_with(&self.root) {
+                return Err(io::Error::other("文件已移出工作区"));
+            }
+            if meta.permissions().readonly() {
+                return Err(io::Error::other("文件只读"));
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            tmp.write_all(text.as_bytes())?;
+            tmp.as_file().set_permissions(meta.permissions())?;
+            tmp.as_file().sync_all()?;
+            if meta.len() != file.text.len() as u64 || fs::read(path)? != file.text.as_bytes() {
+                return Err(io::Error::other("磁盘内容已变化，请重新搜索"));
+            }
+            tmp.persist(path)?;
+            Ok(())
+        }
+
+        pub fn replace(
+            &self,
+            checked: &HashSet<PathBuf>,
+            buffers: &HashMap<String, Buffer>,
+            replacement: &str,
+        ) -> Report {
+            let mut report = Report::default();
+            let mut bytes = 0;
+            for (index, file) in self.files.iter().enumerate() {
+                if !checked.contains(&file.path) {
+                    continue;
+                }
+                let buffer = buffers.get(&path_key(&file.path.to_string_lossy()));
+                let result = (|| -> Result<(), String> {
+                    if buffer.is_some_and(|b| b.text != file.text) {
+                        return Err("编辑器内容已变化，请重新搜索".into());
+                    }
+                    let text = self.replacement(&file.text, replacement)?;
+                    if text == file.text {
+                        return Ok(());
+                    }
+                    if bytes + text.len() > MAX_SNAPSHOT {
+                        return Err("替换内容过大，请缩小范围".into());
+                    }
+                    let buffer_only = buffer.is_some_and(|b| b.dirty);
+                    if !buffer_only {
+                        self.write_checked(file, &text).map_err(|e| e.to_string())?;
+                    }
+                    bytes += text.len();
+                    report.changes.push(Change { index, text, buffer_only });
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    report.errors.push(format!("{}：{e}", file.path.display()));
+                }
+            }
+            report
+        }
+    }
+}
+
 /// 读取 Git 当前分支名（不依赖 git 命令行，直接解析 .git/HEAD）。
 pub fn git_branch(root: &Path) -> Option<String> {
     let git_dir = root.join(".git");
@@ -584,6 +871,114 @@ pub fn git_branch(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_replaces_only_checked_paths_and_preserves_bom_and_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("子目录");
+        std::fs::create_dir(&nested).unwrap();
+        let a = root.join("a.sas");
+        let b = nested.join("a.sas");
+        let original = "\u{feff}中文\r\nDATA data dataset\r\n";
+        for path in [&a, &b] {
+            std::fs::write(path, original).unwrap();
+        }
+        std::fs::write(root.join("test.txt"), "data").unwrap();
+        std::fs::write(root.join("binary.sas"), b"data\0").unwrap();
+        std::fs::write(root.join("legacy.sas"), b"data\xff").unwrap();
+        let query = search::Query { text: "data".into(), whole_word: true, ..Default::default() };
+        let result = search::run(root, &[], query, HashMap::new(), || false).unwrap();
+        assert_eq!((result.files.len(), result.skipped), (2, 2));
+        let file = &result.files[0];
+        assert_eq!(file.hits.len(), 2);
+        assert_eq!(file.hits[0].line, 2);
+        assert_eq!(&file.text[file.hits[1].range.clone()], "data");
+        let empty = result.replace(&Default::default(), &HashMap::new(), "bad");
+        assert!(empty.changes.is_empty());
+        let report = result.replace(&[b.clone()].into(), &HashMap::new(), "$1");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(std::fs::read_to_string(a).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(b).unwrap(), "\u{feff}中文\r\n$1 $1 dataset\r\n");
+    }
+
+    #[test]
+    fn search_uses_exact_scope_and_protects_dirty_and_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = ["a.sas", "b.sas", "c.sas", "d.sas"].map(|name| root.join(name));
+        for path in &paths {
+            std::fs::write(path, "item1").unwrap();
+        }
+        let checked = paths[..3].iter().cloned().collect::<std::collections::HashSet<_>>();
+        let query = search::Query {
+            text: r"item(\d)".into(), regex: true, only: Some(checked.clone()), ..Default::default()
+        };
+        let buffer = |i: usize, text: &str| (
+            path_key(&paths[i].to_string_lossy()),
+            search::Buffer { dirty: true, text: text.into() },
+        );
+        let result = search::run(root, &[], query, [buffer(0, "item2")].into(), || false).unwrap();
+        assert_eq!(result.files.len(), 3);
+        std::fs::write(&paths[1], "item3").unwrap();
+        let buffers = [buffer(0, "item2"), buffer(2, "later")].into();
+        let report = result.replace(&checked, &buffers, "row$1");
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(report.changes.len(), 1);
+        assert!(report.changes[0].buffer_only);
+        assert_eq!(report.changes[0].text, "row2");
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), if i == 1 { "item3" } else { "item1" });
+        }
+    }
+
+    #[test]
+    fn search_exact_paths_ignore_hidden_filters_but_never_leave_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("one.txt");
+        let outside = dir.path().join("other.sas");
+        for file in [&path, &root.join("other.sas"), &outside] {
+            std::fs::write(file, "target").unwrap();
+        }
+        let run = |only| {
+            let query = search::Query {
+                text: "target".into(),
+                include: "[".into(),
+                exclude: "*".into(),
+                only: Some(only),
+                ..Default::default()
+            };
+            search::run(&root, &[], query, HashMap::new(), || false)
+        };
+        let relative = if cfg!(windows) { "ONE.TXT" } else { "one.txt" };
+        let result = run([path.clone(), relative.into(), "missing.sas".into()].into()).unwrap();
+        assert_eq!((result.files.len(), result.skipped), (1, 1));
+        assert_eq!(result.files[0].path, path);
+        assert!(run(Default::default()).unwrap().files.is_empty());
+        assert!(run(["../other.sas".into(), path].into()).is_err());
+        assert!(run([outside].into()).is_err());
+    }
+
+    #[test]
+    fn search_filters_paths_and_rejects_invalid_expressions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a.SAS", "a.log", "b.log", "a.txt"] {
+            std::fs::write(root.join(name), "a.b axb A.B").unwrap();
+        }
+        let run = |query| search::run(root, &[], query, HashMap::new(), || false);
+        let result = run(search::Query {
+            text: "a.b".into(), match_case: true, include: "*.sas, *.log".into(),
+            exclude: "b.*".into(), ..Default::default()
+        }).unwrap();
+        assert_eq!(result.files.len(), 2);
+        assert!(result.files.iter().all(|f| f.hits.len() == 1));
+        assert!(run(search::Query::default()).is_err());
+        assert!(run(search::Query { text: "(".into(), regex: true, ..Default::default() }).is_err());
+    }
 
     #[test]
     fn normalize_path_restores_unc_from_verbatim_and_legacy_prefixes() {

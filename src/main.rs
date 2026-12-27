@@ -11,6 +11,26 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::input;
 use gpui_kit::*;
 
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f8", ui::RunAll, None),
+        KeyBinding::new("f3", ui::RunSelection, None),
+        KeyBinding::new("ctrl-s", ui::SaveFile, None),
+        KeyBinding::new("ctrl-n", ui::NewFile, None),
+        KeyBinding::new("ctrl-o", ui::OpenFile, None),
+        KeyBinding::new("ctrl-f", ui::EditorFind, None),
+        KeyBinding::new("ctrl-h", ui::EditorReplace, None),
+        KeyBinding::new("ctrl-shift-f", ui::WorkspaceFind, None),
+        KeyBinding::new("ctrl-shift-h", ui::WorkspaceReplace, None),
+        KeyBinding::new("ctrl-g", ui::GoToLine, None),
+        KeyBinding::new("ctrl-z", input::Undo, None),
+        KeyBinding::new("ctrl-y", input::Redo, None),
+        KeyBinding::new("ctrl-x", input::Cut, None),
+        KeyBinding::new("ctrl-v", input::Paste, None),
+        KeyBinding::new("ctrl-a", input::SelectAll, None),
+    ]);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--engine-test") {
@@ -33,21 +53,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             gpui_kit::component::set_locale("zh-CN");
-            cx.bind_keys([
-                KeyBinding::new("f8", ui::RunAll, None),
-                KeyBinding::new("f3", ui::RunSelection, None),
-                KeyBinding::new("ctrl-s", ui::SaveFile, None),
-                KeyBinding::new("ctrl-n", ui::NewFile, None),
-                KeyBinding::new("ctrl-o", ui::OpenFile, None),
-                KeyBinding::new("ctrl-f", ui::EditorFind, None),
-                KeyBinding::new("ctrl-h", ui::EditorReplace, None),
-                KeyBinding::new("ctrl-g", ui::GoToLine, None),
-                KeyBinding::new("ctrl-z", input::Undo, None),
-                KeyBinding::new("ctrl-y", input::Redo, None),
-                KeyBinding::new("ctrl-x", input::Cut, None),
-                KeyBinding::new("ctrl-v", input::Paste, None),
-                KeyBinding::new("ctrl-a", input::SelectAll, None),
-            ]);
+            bind_keys(cx);
             let bounds = Bounds::new(point(px(40.), px(40.)), size(px(1320.), px(800.)));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -73,7 +73,8 @@ impl ConnectionConfig {
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
-    WorkspaceReady { info: String, libraries: Vec<LibraryInfo> },
+    WorkspaceReady { info: String, libraries: Result<Vec<LibraryInfo>, String> },
+    LibrariesRefreshed(Result<Vec<LibraryInfo>, String>),
     WorkspaceFailed(String),
     ConnectFailed { error: String, still_connected: Option<String> },
     RunStarted,
@@ -81,8 +82,8 @@ pub enum EngineEvent {
         log: String,
         listing: String,
         elapsed: Duration,
-        datasets: Vec<DatasetInfo>,
-        libraries: Vec<LibraryInfo>,
+        datasets: Result<Vec<DatasetInfo>, String>,
+        libraries: Result<Vec<LibraryInfo>, String>,
     },
     RunFailed(String),
     DatasetLoaded { lib: String, name: String, result: Result<DatasetPayload, String> },
@@ -90,11 +91,12 @@ pub enum EngineEvent {
     Stopped,
 }
 
-enum Command {
+pub(crate) enum Command {
     Start,
     Connect { config: ConnectionConfig },
     Submit { code: String },
     LoadDataset { lib: String, name: String, max_rows: u64 },
+    RefreshLibraries,
     LoadLibrary { lib: String },
     Cancel,
     Shutdown,
@@ -106,14 +108,24 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    pub(crate) fn channels() -> (Self, mpsc::Receiver<Command>, AsyncSender<EngineEvent>) {
+        let (tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, events) = async_channel::unbounded();
+        (Self { tx, events }, cmd_rx, ev_tx)
+    }
+
+    #[cfg(test)]
+    pub fn disconnected() -> Self {
+        Self::channels().0
+    }
+
     pub fn spawn() -> Self {
-        let (tx, cmd_rx) = mpsc::channel::<Command>();
-        let (ev_tx, ev_rx) = async_channel::unbounded::<EngineEvent>();
+        let (handle, cmd_rx, ev_tx) = Self::channels();
         thread::Builder::new()
             .name("sas-engine".to_string())
             .spawn(move || worker(cmd_rx, ev_tx))
             .expect("无法创建 SAS 引擎线程");
-        Self { tx, events: ev_rx }
+        handle
     }
 
     pub fn start(&self) {
@@ -136,8 +148,13 @@ impl EngineHandle {
         });
     }
 
-    pub fn load_library(&self, lib: &str) {
-        let _ = self.tx.send(Command::LoadLibrary { lib: lib.to_string() });
+    pub fn refresh_libraries(&self) -> Result<(), String> {
+        self.tx.send(Command::RefreshLibraries).map_err(|_| "SAS 引擎已停止".to_string())
+    }
+
+    pub fn load_library(&self, lib: &str) -> Result<(), String> {
+        self.tx.send(Command::LoadLibrary { lib: lib.to_string() })
+            .map_err(|_| "SAS 引擎已停止".to_string())
     }
 
     pub fn cancel(&self) {
@@ -181,13 +198,9 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
             match cmd {
                 Command::Start => match ensure_workspace(&mut ws, &config) {
                     Ok(()) => {
-                        let libraries = ws
-                            .as_ref()
-                            .and_then(|w| query_libraries(&w.language).ok())
-                            .unwrap_or_default();
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                             info: workspace_info(&config),
-                            libraries,
+                            libraries: query_libraries(ws.as_ref()),
                         });
                     }
                     Err(e) => {
@@ -203,13 +216,9 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             }
                             ws = Some(created);
                             config = new_config;
-                            let libraries = ws
-                                .as_ref()
-                                .and_then(|w| query_libraries(&w.language).ok())
-                                .unwrap_or_default();
                             let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                                 info: workspace_info(&config),
-                                libraries,
+                                libraries: query_libraries(ws.as_ref()),
                             });
                         }
                         Err(error) => {
@@ -232,10 +241,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         }
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                             info: workspace_info(&config),
-                            libraries: ws
-                                .as_ref()
-                                .and_then(|w| query_libraries(&w.language).ok())
-                                .unwrap_or_default(),
+                            libraries: query_libraries(ws.as_ref()),
                         });
                     }
                     let Some(w) = ws.as_mut() else { continue };
@@ -245,8 +251,8 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         Ok(_) => {
                             let elapsed = start.elapsed();
                             let (log, listing) = collect_output(&w.language);
+                            let libraries = query_libraries(Some(w));
                             let datasets = refresh_datasets(&w.language, &mut w.datasets);
-                            let libraries = query_libraries(&w.language).unwrap_or_default();
                             let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
                                 log,
                                 listing,
@@ -279,22 +285,15 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let result = export_dataset(&w.language, &lib, &name, max_rows);
                     let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded { lib, name, result });
                 }
+                Command::RefreshLibraries => {
+                    let result = query_libraries(ws.as_ref());
+                    let _ = ev_tx.send_blocking(EngineEvent::LibrariesRefreshed(result));
+                }
                 Command::LoadLibrary { lib } => {
-                    if ws.is_none() {
-                        let failed = match ensure_workspace(&mut ws, &config) {
-                            Ok(()) => None,
-                            Err(e) => Some(format!("SAS 工作区尚未就绪: {e}")),
-                        };
-                        if let Some(msg) = failed {
-                            let _ = ev_tx.send_blocking(EngineEvent::LibraryMembers {
-                                lib,
-                                result: Err(msg),
-                            });
-                            continue;
-                        }
-                    }
-                    let Some(w) = ws.as_ref() else { continue };
-                    let result = query_library_datasets(&w.language, &lib);
+                    let result = match ws.as_ref() {
+                        Some(w) => query_library_datasets(&w.language, &lib),
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
                     let _ = ev_tx.send_blocking(EngineEvent::LibraryMembers { lib, result });
                 }
                 Command::Cancel => {
@@ -467,131 +466,194 @@ fn valid_sas_name(s: &str) -> bool {
     s.chars().count() <= 64 && chars.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-fn parse_uint(s: &str) -> u64 {
+fn parse_uint(s: &str) -> Result<u64, String> {
+    // 部分远程库不提供观测数，SAS 用缺失值表示。
     let s = s.trim();
+    if s == "." {
+        return Ok(0);
+    }
     s.parse::<u64>()
         .ok()
-        .or_else(|| s.parse::<f64>().ok().map(|v| v.max(0.0) as u64))
-        .unwrap_or(0)
+        .or_else(|| s.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.max(0.0) as u64))
+        .ok_or_else(|| format!("无法解析数据集统计值：{s}"))
 }
 
-/// 读取 sashelp.vtable 中的用户数据集元数据（写入临时 CSV 再解析，避免依赖不稳定的 COM 集合遍历）。
-fn query_datasets(language: &IDispatch) -> Result<Vec<DatasetMeta>, String> {
-    let path = temp_file("meta");
-    let _ = std::fs::remove_file(&path);
+/// IOM 工作区可能在另一台机器上。只通过同一会话的 LanguageService 回传元数据，
+/// 不把客户端临时路径交给 SAS，也不将内部查询输出并入用户日志。
+fn metadata_log(language: &IDispatch, body: &str) -> Result<String, String> {
+    // SET 读到空表会立即结束当前 DATA 步，结束标记必须独立输出。
     let code = format!(
-        "data _null_; file '{p}' dsd lrecl=32767; if _n_ = 1 then put \"libname,memname,memlabel,nobs,nvar,crdate,modate\"; \
-         set sashelp.vtable end=last; where memtype=\"DATA\" and libname not in (\"SASHELP\",\"SASUSER\",\"SASMSG\",\"MAPS\",\"MAPSGFK\",\"MAPSSAS\"); \
-         put libname memname memlabel nobs nvar crdate :datetime19. modate :datetime19.; run;",
-        p = sas_quote(&path.to_string_lossy())
+        "data _null_;\nif _n_=1 then putlog '@SI:BEGIN';\n{body}\nrun;\n\
+         data _null_; putlog '@SI:END'; run;"
     );
-    com::call_method(language, "Submit", &[Var::bstr(&code)])
-        .map_err(|e| format!("查询数据集元数据失败: {e}"))?;
-    let _ = collect_output(language);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取数据集元数据失败: {e}"))?;
-    let _ = std::fs::remove_file(&path);
-    let rows = parse_csv(&text);
-    let mut out = Vec::new();
-    for row in rows.into_iter().skip(1) {
-        if row.len() < 7 {
-            continue;
+    let submitted = com::call_method(language, "Submit", &[Var::bstr(&code)]);
+    // Submit 抛出 COM 异常时也可能已经写入了内部日志。
+    let log = read_metadata_log(|| call_retry(language, "FlushLog", 2000));
+    submitted?;
+    log
+}
+
+fn read_metadata_log(mut flush: impl FnMut() -> Result<String, String>) -> Result<String, String> {
+    // 一次 FlushLog 可能在任意位置断开。超限后仍排空，避免串入下一次运行。
+    const MAX_METADATA: usize = 32 * 1024 * 1024;
+    let mut log = String::new();
+    let mut too_large = false;
+    loop {
+        let chunk = flush()?;
+        if chunk.is_empty() {
+            break;
         }
-        let lib = row[0].trim().to_string();
-        let name = row[1].trim().to_string();
-        if lib.is_empty() || name.is_empty() {
-            continue;
+        if chunk.len() > MAX_METADATA - log.len() {
+            too_large = true;
+        } else if !too_large {
+            log.push_str(&chunk);
+        }
+    }
+    if too_large {
+        return Err("SAS 元数据超过 32 MiB，请按库读取".into());
+    }
+    Ok(log)
+}
+
+fn metadata_rows(log: &str) -> Result<Vec<&str>, String> {
+    let mut rows = Vec::new();
+    let mut started = false;
+    let mut finished = false;
+    for line in log.split(['\r', '\n']) {
+        // $CHAR48. 只填充普通空格，制表符和全角空格可能属于标签。
+        let line = line.trim_start().trim_end_matches(' ');
+        // 仅匹配行首标记，忽略 SAS 语句回显、页眉和 NOTE。
+        match line.strip_prefix("@SI:") {
+            Some("BEGIN") if !started => started = true,
+            Some("END") if started && !finished => finished = true,
+            Some("BEGIN" | "END") => return Err("SAS 元数据起止标记异常".into()),
+            Some(row) if started && !finished => rows.push(row),
+            Some(_) => return Err("SAS 元数据记录超出标记范围".into()),
+            None if super::log::classify_line(line) == super::log::LogKind::Error => {
+                return Err(line.to_string());
+            }
+            None => {}
+        }
+    }
+    if !finished {
+        return Err("未收到完整的 SAS 元数据，请检查会话是否处于语法检查模式或日志已重定向".into());
+    }
+    Ok(rows)
+}
+
+fn query_libraries(ws: Option<&Workspace>) -> Result<Vec<LibraryInfo>, String> {
+    let ws = ws.ok_or("SAS 工作区尚未连接")?;
+    let log = metadata_log(
+        &ws.language,
+        "set sashelp.vlibnam(keep=libname);\nputlog '@SI:L|' libname;",
+    )?;
+    parse_libraries(&log)
+}
+
+fn parse_libraries(log: &str) -> Result<Vec<LibraryInfo>, String> {
+    let mut libs = Vec::new();
+    for row in metadata_rows(log)? {
+        let name = row.strip_prefix("L|").ok_or("无法解析 SAS 逻辑库记录")?.trim();
+        if !valid_sas_name(name) {
+            return Err(format!("无效的逻辑库名: {name}"));
+        }
+        libs.push(LibraryInfo { name: name.to_ascii_uppercase() });
+    }
+    if libs.is_empty() {
+        return Err("SASHELP.VLIBNAM 未返回逻辑库".into());
+    }
+    // 串联库的多个物理路径会返回相同的 libref，别名则应分别显示。
+    libs.sort_by(|a, b| a.name.cmp(&b.name));
+    libs.dedup_by(|a, b| a.name == b.name);
+    Ok(libs)
+}
+
+/// 自动刷新和按需展开共用一套元数据查询。按字符拆分长标签，避免日志折行截断中文。
+fn query_datasets(language: &IDispatch, lib: Option<&str>) -> Result<Vec<DatasetMeta>, String> {
+    let filter = match lib {
+        Some(name) if valid_sas_name(name) => format!("libname='{}'", name.to_ascii_uppercase()),
+        Some(name) => return Err(format!("无效的逻辑库名: {name}")),
+        None => "libname not in ('SASHELP','SASUSER','SASMSG','MAPS','MAPSGFK','MAPSSAS')".into(),
+    };
+    let body = format!(r#"
+        length _si_part $48;
+        set sashelp.vtable(keep=libname memname memtype nobs nvar modate memlabel);
+        where memtype='DATA' and {filter};
+        putlog '@SI:D|' libname '|' memname;
+        if missing(nobs) then nobs=0;
+        if missing(nvar) then nvar=0;
+        if missing(modate) then modate=0;
+        putlog '@SI:N|' nobs :best32. '|' nvar :best32. '|' modate :best32.;
+        if not missing(memlabel) then do;
+            memlabel=translate(memlabel,'  ','0D0A'x);
+            _si_len=klength(memlabel);
+            do _si_i=1 to _si_len by 12;
+                _si_part=ksubstr(memlabel,_si_i,min(12,_si_len-_si_i+1));
+                putlog '@SI:A|' _si_part $char48.;
+            end;
+        end;"#);
+    parse_datasets(&metadata_log(language, &body)?)
+}
+
+fn parse_datasets(log: &str) -> Result<Vec<DatasetMeta>, String> {
+    let mut rows = metadata_rows(log)?.into_iter().peekable();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next() {
+        let (lib, name) = row.strip_prefix("D|").and_then(|r| r.split_once('|'))
+            .ok_or("无法解析数据集名称")?;
+        if !valid_sas_name(lib.trim()) || name.trim().is_empty() {
+            return Err("无法解析数据集名称".into());
+        }
+        let numbers = rows.next().and_then(|r| r.strip_prefix("N|"))
+            .ok_or("缺少数据集统计信息")?;
+        let mut fields = numbers.split('|');
+        let nobs = parse_uint(fields.next().ok_or("缺少观测数")?)?;
+        let nvar = parse_uint(fields.next().ok_or("缺少变量数")?)? as usize;
+        let modate = fields.next().ok_or("缺少数据集修改时间")?.trim();
+        if fields.next().is_some() || modate.is_empty() {
+            return Err("无法解析数据集统计信息".into());
+        }
+        let mut label = String::new();
+        while let Some(part) = rows.peek().and_then(|r| r.strip_prefix("A|")) {
+            // FlushLog 可能移除片段末尾的空格，非末段固定为 12 个字符。
+            label.push_str(part);
+            rows.next();
+            if rows.peek().is_some_and(|r| r.starts_with("A|")) {
+                label.extend(std::iter::repeat_n(' ', 12usize.saturating_sub(part.chars().count())));
+            }
         }
         out.push(DatasetMeta {
-            lib,
-            name,
-            label: row[2].trim().to_string(),
-            nobs: parse_uint(&row[3]),
-            nvar: parse_uint(&row[4]) as usize,
-            modate: row[6].trim().to_string(),
+            lib: lib.trim().to_ascii_uppercase(),
+            name: name.trim().to_string(),
+            label,
+            nobs,
+            nvar,
+            modate: modate.to_string(),
         });
     }
     Ok(out)
 }
 
-/// 列出当前 SAS 会话中的全部逻辑库（来自 sashelp.vslib）。
-fn query_libraries(language: &IDispatch) -> Result<Vec<LibraryInfo>, String> {
-    let path = temp_file("libs");
-    let _ = std::fs::remove_file(&path);
-    let code = format!(
-        "data _null_; file '{p}' dsd lrecl=32767; if _n_ = 1 then put \"libname\"; \
-         set sashelp.vslib; put libname; run;",
-        p = sas_quote(&path.to_string_lossy())
-    );
-    com::call_method(language, "Submit", &[Var::bstr(&code)])
-        .map_err(|e| format!("查询逻辑库失败: {e}"))?;
-    let _ = collect_output(language);
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取逻辑库失败: {e}"))?;
-    let _ = std::fs::remove_file(&path);
-    let mut libs: Vec<LibraryInfo> = parse_csv(&text)
-        .into_iter()
-        .skip(1)
-        .filter_map(|row| {
-            let name = row.first()?.trim().to_string();
-            if name.is_empty() {
-                None
-            } else {
-                Some(LibraryInfo { name })
-            }
-        })
-        .collect();
-    libs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-    Ok(libs)
-}
-
-/// 查询指定逻辑库下的数据集成员（来自 sashelp.vtable），按名称排序。
 fn query_library_datasets(language: &IDispatch, lib: &str) -> Result<Vec<DatasetInfo>, String> {
-    if !valid_sas_name(lib) {
-        return Err(format!("无效的逻辑库名: {lib}"));
-    }
-    let lib_up = lib.to_ascii_uppercase();
-    let path = temp_file("libmembers");
-    let _ = std::fs::remove_file(&path);
-    let code = format!(
-        "data _null_; file '{p}' dsd lrecl=32767; if _n_ = 1 then put \"memname,memlabel,nobs,nvar\"; \
-         set sashelp.vtable end=last; where memtype=\"DATA\" and libname=\"{lib}\"; \
-         put memname memlabel nobs nvar; run;",
-        p = sas_quote(&path.to_string_lossy()),
-        lib = sas_quote(&lib_up)
-    );
-    com::call_method(language, "Submit", &[Var::bstr(&code)])
-        .map_err(|e| format!("查询逻辑库 {lib_up} 失败: {e}"))?;
-    let _ = collect_output(language);
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| format!("读取逻辑库 {lib_up} 失败: {e}"))?;
-    let _ = std::fs::remove_file(&path);
-    let mut out: Vec<DatasetInfo> = Vec::new();
-    for row in parse_csv(&text).into_iter().skip(1) {
-        if row.len() < 4 {
-            continue;
-        }
-        let name = row[0].trim().to_string();
-        if name.is_empty() {
-            continue;
-        }
-        out.push(DatasetInfo {
-            lib: lib_up.clone(),
-            name,
-            label: row[1].trim().to_string(),
-            nobs: parse_uint(&row[2]),
-            nvar: parse_uint(&row[3]) as usize,
+    let mut out: Vec<_> = query_datasets(language, Some(lib))?.into_iter()
+        .map(|m| DatasetInfo {
+            lib: m.lib,
+            name: m.name,
+            label: m.label,
+            nobs: m.nobs,
+            nvar: m.nvar,
             updated: false,
-        });
-    }
+        }).collect();
     out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     Ok(out)
 }
 
 /// 与上次运行时的元数据快照比较，标出本次新建或更新的数据集。
-fn refresh_datasets(language: &IDispatch, snapshot: &mut Vec<DatasetMeta>) -> Vec<DatasetInfo> {
-    let meta = match query_datasets(language) {
-        Ok(m) => m,
-        Err(_) => snapshot.clone(),
-    };
+fn refresh_datasets(
+    language: &IDispatch,
+    snapshot: &mut Vec<DatasetMeta>,
+) -> Result<Vec<DatasetInfo>, String> {
+    let meta = query_datasets(language, None)?;
     let mut out: Vec<DatasetInfo> = meta
         .iter()
         .map(|m| {
@@ -623,7 +685,7 @@ fn refresh_datasets(language: &IDispatch, snapshot: &mut Vec<DatasetMeta>) -> Ve
             .then_with(|| a.lib.to_ascii_lowercase().cmp(&b.lib.to_ascii_lowercase()))
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    out
+    Ok(out)
 }
 
 fn first_error_line(log: &str) -> String {
@@ -753,8 +815,11 @@ pub fn run_engine_cli(code: String) -> i32 {
     let mut pending = Some(code);
     loop {
         match events.recv_blocking() {
-            Ok(EngineEvent::WorkspaceReady { info, .. }) => {
+            Ok(EngineEvent::WorkspaceReady { info, libraries }) => {
                 println!("[engine] {info}");
+                if let Err(e) = libraries {
+                    eprintln!("[engine] 读取逻辑库失败: {e}");
+                }
                 if let Some(code) = pending.take() {
                     handle.submit(code);
                 }
@@ -773,27 +838,36 @@ pub fn run_engine_cli(code: String) -> i32 {
                 listing,
                 elapsed,
                 datasets,
-                ..
+                libraries,
             }) => {
                 println!("===== SAS LOG =====\n{log}");
+                match libraries {
+                    Ok(libs) => println!("===== LIBRARIES =====\n{}", libs.iter()
+                        .map(|lib| lib.name.as_str()).collect::<Vec<_>>().join(", ")),
+                    Err(e) => eprintln!("[engine] 读取逻辑库失败: {e}"),
+                }
                 if !listing.is_empty() {
                     println!("===== LISTING =====\n{listing}");
                 }
-                if !datasets.is_empty() {
-                    println!("===== DATASETS =====");
-                    for d in &datasets {
-                        println!(
-                            "{}.{}  nobs={} nvar={} updated={} label={}",
-                            d.lib, d.name, d.nobs, d.nvar, d.updated, d.label
-                        );
+                match datasets {
+                    Ok(datasets) if !datasets.is_empty() => {
+                        println!("===== DATASETS =====");
+                        for d in &datasets {
+                            println!(
+                                "{}.{}  nobs={} nvar={} updated={} label={}",
+                                d.lib, d.name, d.nobs, d.nvar, d.updated, d.label
+                            );
+                        }
                     }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[engine] 读取数据集列表失败: {e}"),
                 }
                 println!("===== 完成，用时 {} ms =====", elapsed.as_millis());
                 handle.shutdown();
                 return 0;
             }
             Ok(EngineEvent::DatasetLoaded { .. }) => {}
-            Ok(EngineEvent::LibraryMembers { .. }) => {}
+            Ok(EngineEvent::LibrariesRefreshed(_) | EngineEvent::LibraryMembers { .. }) => {}
             Ok(EngineEvent::RunFailed(e)) => {
                 eprintln!("[engine] 运行失败: {e}");
                 return 1;
@@ -801,5 +875,94 @@ pub fn run_engine_cli(code: String) -> i32 {
             Ok(EngineEvent::Stopped) => return 0,
             Err(_) => return 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_datasets, parse_libraries, query_libraries, read_metadata_log};
+
+    #[test]
+    fn iom_reads_chunked_libraries_without_echoes_or_duplicate_paths() {
+        let mut chunks = [
+            "1  if _n_=1 then putlog '@SI:BEGIN';\r\n2  putlog '@SI:L|' libname;\r\n  @SI:BE",
+            "GIN\r\n @SI:L|work   \r\n@SI:L| RAW",
+            "DATA1\r\n@SI:L|SASHELP\r\n@SI:L|rawdata1\r",
+            "\n注意：已从 SASHELP.VLIBNAM 读取 4 个观测。\n3  putlog '@SI:END';\n@SI:END\n",
+            "NOTE: DATA statement used.\r\n",
+            "",
+        ].into_iter();
+        let log = read_metadata_log(|| Ok(chunks.next().unwrap().into())).unwrap();
+        let libs = parse_libraries(&log).unwrap();
+        let names: Vec<_> = libs.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["RAWDATA1", "SASHELP", "WORK"]);
+        assert_eq!(chunks.len(), 0);
+    }
+
+    #[test]
+    fn iom_preserves_sas_and_transport_errors() {
+        let error = "错误：无法访问 SASHELP.VLIBNAM。";
+        assert_eq!(parse_libraries(error).unwrap_err(), error);
+        let log = "@SI:BEGIN\n@SI:L|WORK\n  ERROR 22-322: Syntax error.\n@SI:END";
+        assert_eq!(parse_libraries(log).unwrap_err(), "ERROR 22-322: Syntax error.");
+        let log = "@SI:BEGIN\n@SI:END\nERROR: Access denied";
+        assert_eq!(parse_datasets(log).unwrap_err(), "ERROR: Access denied");
+        assert!(query_libraries(None).unwrap_err().contains("尚未连接"));
+        let err = read_metadata_log(|| Err("FlushLog failed".into())).unwrap_err();
+        assert_eq!(err, "FlushLog failed");
+    }
+
+    #[test]
+    fn iom_rejects_missing_or_malformed_library_records() {
+        for log in [
+            "", "3  putlog '@SI:BEGIN';\n4  putlog '@SI:END';",
+            "@SI:L|WORK\n@SI:END", "@SI:BEGIN\n@SI:L|WORK",
+            "@SI:BEGIN\n@SI:L|WORK\n@SI:BEGIN\n@SI:END",
+            "@SI:BEGIN\n@SI:L|WORK\n@SI:L|\n@SI:END",
+            "@SI:BEGIN\n@SI:L|WORK\n@SI:L|BAD|LIB\n@SI:END",
+            "@SI:BEGIN\n@SI:D|WORK|A\n@SI:END",
+            "@SI:BEGIN\n@SI:END",
+        ] {
+            assert!(parse_libraries(log).is_err(), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn iom_parses_member_counts_dates_and_split_multibyte_labels() {
+        let log = "@SI:BEGIN\r\n\
+                   @SI:D|rawdata1 |数据表\r\n@SI:N| 1.2E3 | 8 | 2030405060.25\r\n\
+                   @SI:A|中文|12345678  \r\n@SI:A| 标签,二\t\u{3000}   \r\n\
+                   @SI:D|WORK|SECOND\r\n@SI:N|. | 3 | .\r\n@SI:END";
+        let members = parse_datasets(log).unwrap();
+        assert_eq!(members.len(), 2);
+        let first = &members[0];
+        assert_eq!((&*first.lib, &*first.name), ("RAWDATA1", "数据表"));
+        assert_eq!((first.nobs, first.nvar), (1200, 8));
+        assert_eq!(first.modate, "2030405060.25");
+        assert_eq!(first.label, "中文|12345678  标签,二\t\u{3000}");
+        assert_eq!(members[1].name, "SECOND");
+        assert_eq!(members[1].nobs, 0);
+        assert!(members[1].label.is_empty());
+    }
+
+    #[test]
+    fn iom_distinguishes_empty_library_from_incomplete_member_records() {
+        assert!(parse_datasets("@SI:BEGIN\rNOTE: 0 rows\r@SI:END").unwrap().is_empty());
+        for rows in [
+            "@SI:D|WORK|A", "@SI:D|WORK|\n@SI:N|1|2|3", "@SI:A|orphan",
+            "@SI:D|WORK|A\n@SI:N|1|2", "@SI:D|WORK|A\n@SI:N|1|2|",
+            "@SI:D|WORK|A\n@SI:N|x|2|3", "@SI:D|WORK|A\n@SI:N|1||3",
+        ] {
+            let log = format!("@SI:BEGIN\n{rows}\n@SI:END");
+            assert!(parse_datasets(&log).is_err(), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn iom_drains_oversized_metadata_before_next_submit() {
+        let mut chunks = ["x".repeat(32 * 1024 * 1024 + 1), "@SI:END".into(), String::new()].into_iter();
+        let err = read_metadata_log(|| Ok(chunks.next().unwrap())).unwrap_err();
+        assert!(err.contains("32 MiB"));
+        assert_eq!(chunks.len(), 0);
     }
 }

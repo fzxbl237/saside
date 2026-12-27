@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, ButtonRounded};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     self, Editor, EditorState, Escape, GutterStyle, Input, InputEvent, InputState, Position,
 };
 use gpui_kit::component::menu::{
     ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem,
 };
-use gpui_kit::component::scroll::{
-    ScrollableElement as _, Scrollbar, ScrollbarMode,
-};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme,
+    ThemeMode, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::base::{InteractiveElementExt as _, SelectableText};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,7 +27,7 @@ use crate::projects::{
     DetectedKind, DetectedProject, Project, ProjectSettings, ProjectSort, display_path_for_save,
     ensure_projects_file, ensure_settings_file, git_branch, load_projects,
     load_settings, normalize_path, now_unix, path_key, projects_file, resolve_path, save_projects,
-    save_settings, scan_projects, settings_file,
+    save_settings, scan_projects, search, settings_file,
 };
 use crate::sas::eg_config::{self, EgIomProfile};
 use crate::sas::engine::{
@@ -47,6 +47,8 @@ gpui_kit::actions!(
         CancelRun,
         EditorFind,
         EditorReplace,
+        WorkspaceFind,
+        WorkspaceReplace,
         GoToLine
     ]
 );
@@ -333,6 +335,15 @@ enum LibMembers {
     Error(String),
 }
 
+impl LibMembers {
+    fn request(engine: &EngineHandle, lib: &str) -> Self {
+        match engine.load_library(lib) {
+            Ok(()) => Self::Loading,
+            Err(e) => Self::Error(e),
+        }
+    }
+}
+
 enum LibraryRow {
     Library { name: String, expanded: bool },
     Dataset { info: DatasetInfo },
@@ -480,6 +491,32 @@ enum TabDropTarget {
     TabBar { group_id: u64, index: usize },
     Split { group_id: u64, side: DropSide },
     Center { group_id: u64 },
+}
+
+impl TabDropTarget {
+    // 标签栏单独处理；编辑区中央和四边共用同一套落点与预览。
+    fn in_group(group_id: u64, bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<Self> {
+        let top = bounds.top() + px(35.);
+        let height = bounds.bottom() - top;
+        if bounds.size.width <= px(1.) || height <= px(1.) || position.y < top {
+            return None;
+        }
+        let rx = f32::from(position.x - bounds.left()) / f32::from(bounds.size.width);
+        let ry = f32::from(position.y - top) / f32::from(height);
+        let edge = 0.26;
+        let side = if rx < edge {
+            DropSide::Left
+        } else if rx > 1. - edge {
+            DropSide::Right
+        } else if ry < edge {
+            DropSide::Up
+        } else if ry > 1. - edge {
+            DropSide::Down
+        } else {
+            return Some(Self::Center { group_id });
+        };
+        Some(Self::Split { group_id, side })
+    }
 }
 
 #[derive(Clone)]
@@ -695,9 +732,10 @@ fn drop_zone(target: DockTarget, active: DockTarget) -> AnyElement {
         .into_any_element()
 }
 
-fn group_drop_preview(side: Option<DropSide>) -> AnyElement {
+fn group_drop_preview(side: Option<DropSide>, external: bool) -> AnyElement {
     let label = match side {
         Some(s) => s.label(),
+        None if external => "在此打开文件",
         None => "移动到此编辑器组",
     };
     let base = v_flex()
@@ -762,6 +800,10 @@ impl Tab {
 
     fn is_editor(&self) -> bool {
         matches!(self.content, TabContent::Editor(_))
+    }
+
+    fn is_sas(&self) -> bool {
+        self.is_editor() && self.path.as_deref().is_none_or(is_sas_path)
     }
 
     fn is_dataset(&self) -> bool {
@@ -947,14 +989,133 @@ struct ProjectEntry {
     branch: Option<String>,
 }
 
+struct WorkspaceSearch {
+    query: Entity<InputState>,
+    replacement: Entity<InputState>,
+    include: Entity<InputState>,
+    exclude: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+    replace_mode: bool,
+    match_case: bool,
+    whole_word: bool,
+    regex: bool,
+    only: Option<HashSet<PathBuf>>,
+    // None 表示默认全选；手动选择后只保留明确选中的路径，刷新不会扩大范围。
+    selection: Option<HashSet<PathBuf>>,
+    results: Option<Arc<search::Results>>,
+    collapsed: HashSet<usize>,
+    rows: Vec<(usize, Option<usize>)>,
+    ticket: Arc<()>,
+    searching: bool,
+    confirming: bool,
+    replacing: bool,
+    message: String,
+}
+
+impl WorkspaceSearch {
+    fn new(window: &mut Window, cx: &mut Context<IdeApp>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
+        let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换为（留空即删除）"));
+        let include = cx.new(|cx| InputState::new(window, cx).placeholder("包含文件：默认 *.sas"));
+        let exclude = cx.new(|cx| InputState::new(window, cx).placeholder("排除文件：如 **/old/**"));
+        let mut subscriptions = Vec::new();
+        for input in [&query, &include, &exclude] {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.run_workspace_search(true, cx),
+                InputEvent::PressEnter { .. } => this.run_workspace_search(false, cx),
+                _ => {}
+            }));
+        }
+        subscriptions.push(cx.subscribe(&replacement, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search.confirming = false;
+                cx.notify();
+            }
+        }));
+        Self {
+            query,
+            replacement,
+            include,
+            exclude,
+            _subscriptions: subscriptions,
+            replace_mode: false,
+            match_case: false,
+            whole_word: false,
+            regex: false,
+            only: None,
+            selection: None,
+            results: None,
+            collapsed: HashSet::new(),
+            rows: Vec::new(),
+            ticket: Arc::new(()),
+            searching: false,
+            confirming: false,
+            replacing: false,
+            message: String::new(),
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        if let Some(results) = &self.results {
+            for (i, file) in results.files.iter().enumerate() {
+                self.rows.push((i, None));
+                if !self.collapsed.contains(&i) {
+                    self.rows.extend((0..file.hits.len()).map(|j| (i, Some(j))));
+                }
+            }
+        }
+    }
+
+    fn is_checked(&self, path: &Path) -> bool {
+        self.selection.as_ref().is_none_or(|paths| paths.contains(path))
+    }
+
+    fn check_file(&mut self, path: &Path, checked: bool) {
+        let Some(results) = &self.results else { return };
+        let paths = self.selection.get_or_insert_with(|| {
+            results.files.iter().map(|f| f.path.clone()).collect()
+        });
+        if checked {
+            paths.insert(path.to_path_buf());
+        } else {
+            paths.remove(path);
+        }
+        self.confirming = false;
+    }
+}
+
+fn search_preview(text: &str, hit: &search::Hit) -> StyledText {
+    let start = hit.range.start;
+    let end = hit.range.end;
+    let before = text[..start].char_indices().rev().take(12)
+        .take_while(|(_, ch)| *ch != '\n').last().map_or(start, |(i, _)| i);
+    let mut snippet = text[before..start].trim_start().replace('\t', " ");
+    let left = snippet.len();
+    if start == end {
+        snippet.push('│');
+    } else {
+        snippet.extend(text[start..end].chars().take(80).map(|ch| match ch {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        }));
+    }
+    let right = snippet.len();
+    snippet.extend(text[end..].chars().take(60).take_while(|ch| !matches!(ch, '\r' | '\n')));
+    StyledText::new(snippet).with_highlights([(left..right, HighlightStyle {
+        background_color: Some(hsla(0x674b26)),
+        color: Some(hsla(FG_BRIGHT)),
+        ..Default::default()
+    })])
+}
+
 pub struct IdeApp {
     engine: EngineHandle,
     status: EngineStatus,
     status_detail: String,
     workspace_dir: PathBuf,
-    files: Vec<PathBuf>,
-    explorer_selected: Vec<PathBuf>,
-    explorer_anchor: Option<usize>,
+    explorer: FileTree,
+    search: WorkspaceSearch,
     pending_runs: VecDeque<PathBuf>,
     running_file: Option<PathBuf>,
     groups: Vec<EditorGroup>,
@@ -963,6 +1124,7 @@ pub struct IdeApp {
     next_id: u64,
     tab_drop_target: Option<TabDropTarget>,
     tab_drag_source: Option<(u64, usize)>,
+    pending_external_paths: Option<ExternalPaths>,
     split_drag_active: Option<u64>,
     log_lines: Vec<LogLine>,
     log_scroll: UniformListScrollHandle,
@@ -971,6 +1133,8 @@ pub struct IdeApp {
     listing_lines: Vec<String>,
     datasets: Vec<DatasetInfo>,
     libraries: Vec<LibraryInfo>,
+    library_error: Option<String>,
+    refreshing_libraries: bool,
     expanded_libs: Vec<String>,
     library_members: HashMap<String, LibMembers>,
     bottom_tab: BottomTab,
@@ -1026,22 +1190,163 @@ fn file_title(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn list_sas_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.eq_ignore_ascii_case("sas"))
-                            .unwrap_or(false)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort_by_key(|p| file_title(p).to_lowercase());
-    files
+// 与精确搜索使用相同的工作区相对路径，避免通过目录别名打开时漏掉未保存的编辑。
+fn workspace_file_path(root: &Path, path: PathBuf) -> PathBuf {
+    let (Ok(base), Ok(file)) = (std::fs::canonicalize(root), std::fs::canonicalize(&path)) else {
+        return path;
+    };
+    match file.strip_prefix(base) {
+        Ok(relative) => root.join(relative),
+        Err(_) => path,
+    }
+}
+
+fn is_sas_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sas"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Folder { expanded: bool },
+    File,
+    Special,
+    Hint(&'static str),
+}
+
+struct FileRow {
+    path: PathBuf,
+    depth: usize,
+    kind: FileKind,
+}
+
+impl FileRow {
+    fn file(&self) -> Option<&PathBuf> {
+        (self.kind == FileKind::File).then_some(&self.path)
+    }
+}
+
+struct FileTree {
+    rows: Vec<FileRow>,
+    collapsed: bool,
+    selected: HashSet<PathBuf>,
+    anchor: Option<PathBuf>,
+    scroll: UniformListScrollHandle,
+}
+
+impl FileTree {
+    fn new(root: &Path) -> Self {
+        Self {
+            rows: Self::children(root, 0),
+            collapsed: false,
+            selected: HashSet::new(),
+            anchor: None,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn first_program(&self) -> Option<PathBuf> {
+        self.rows.iter().filter(|row| row.depth == 0).filter_map(FileRow::file)
+            .find(|path| is_sas_path(path)).cloned()
+    }
+
+    // 仅枚举一层，不应用项目扫描或搜索的忽略规则。链接和联接点只展示，不跟随。
+    fn children(dir: &Path, depth: usize) -> Vec<FileRow> {
+        let hint = |text| FileRow { path: dir.to_owned(), depth, kind: FileKind::Hint(text) };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return vec![hint("无法读取此文件夹")];
+        };
+        let mut rows = Vec::new();
+        let mut incomplete = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                incomplete = true;
+                continue;
+            };
+            let kind = match entry.metadata() {
+                Ok(meta) if is_link(&meta) => FileKind::Special,
+                Ok(meta) if meta.is_dir() => FileKind::Folder { expanded: false },
+                Ok(meta) if meta.is_file() => FileKind::File,
+                _ => FileKind::Special,
+            };
+            rows.push(FileRow { path: entry.path(), depth, kind });
+        }
+        rows.sort_by_cached_key(|row| {
+            (!matches!(row.kind, FileKind::Folder { .. }), file_title(&row.path).to_lowercase())
+        });
+        if incomplete {
+            rows.push(hint("部分条目无法读取"));
+        } else if rows.is_empty() {
+            rows.push(hint("空文件夹"));
+        }
+        rows
+    }
+
+    fn toggle(&mut self, index: usize) {
+        let Some(row) = self.rows.get_mut(index) else { return };
+        let FileKind::Folder { expanded } = &mut row.kind else { return };
+        *expanded = !*expanded;
+        let start = index + 1;
+        let depth = row.depth;
+        if *expanded {
+            let children = Self::children(&row.path, depth + 1);
+            self.rows.splice(start..start, children);
+        } else {
+            let count = self.rows[start..].iter().take_while(|r| r.depth > depth).count();
+            for row in self.rows.drain(start..start + count) {
+                self.selected.remove(&row.path);
+                if self.anchor.as_ref() == Some(&row.path) {
+                    self.anchor = None;
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self, root: &Path) {
+        let expanded: HashSet<_> = self.rows.drain(..)
+            .filter(|row| matches!(row.kind, FileKind::Folder { expanded: true }))
+            .map(|row| row.path).collect();
+        let mut pending = Self::children(root, 0);
+        pending.reverse();
+        while let Some(mut row) = pending.pop() {
+            if let FileKind::Folder { expanded: open } = &mut row.kind {
+                if expanded.contains(&row.path) {
+                    *open = true;
+                    pending.extend(Self::children(&row.path, row.depth + 1).into_iter().rev());
+                }
+            }
+            self.rows.push(row);
+        }
+        let visible: HashSet<_> = self.rows.iter().filter_map(FileRow::file).collect();
+        self.selected.retain(|p| visible.contains(p));
+        self.anchor = self.anchor.take().filter(|p| visible.contains(p));
+    }
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn read_editor_text(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(Error::other("仅支持打开不超过 16 MiB 的文本文件"));
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT || bytes.contains(&0) {
+        return Err(Error::other("文件过大或包含二进制数据"));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::other("不是有效的 UTF-8 文本"))
 }
 
 fn menu_item(
@@ -1086,17 +1391,23 @@ impl IdeApp {
         apply_vscode_theme(cx);
 
         let workspace_dir = initial_dir
+            .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let files = list_sas_files(&workspace_dir);
+        let explorer = FileTree::new(&workspace_dir);
 
-        let _ = ensure_projects_file();
-        let _ = ensure_settings_file();
-        let (projects, projects_error) = match load_projects() {
-            Ok(list) => (list, None),
-            Err(e) => (Vec::new(), Some(e)),
+        // 无窗口测试只使用传入的临时工作区，不加载用户项目或连接 SAS。
+        let (projects, projects_error, project_settings) = if cfg!(test) {
+            (Vec::new(), None, ProjectSettings::default())
+        } else {
+            let _ = ensure_projects_file();
+            let _ = ensure_settings_file();
+            let (projects, error) = match load_projects() {
+                Ok(list) => (list, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            (projects, error, load_settings().unwrap_or_default())
         };
-        let project_settings = load_settings().unwrap_or_default();
         let detected_projects = scan_projects(&project_settings);
 
         let goto_input = cx.new(|cx| {
@@ -1186,12 +1497,16 @@ impl IdeApp {
         );
 
         let env_conn = ConnectionConfig::from_env();
-        let (persisted_iom, iom_config_error) = match crate::iom_config::load() {
-            Ok(cfg) => (Some(cfg), None),
-            Err(e) => (None, Some(e)),
+        let (persisted_iom, iom_config_error) = if cfg!(test) {
+            (None, None)
+        } else {
+            match crate::iom_config::load() {
+                Ok(cfg) => (Some(cfg), None),
+                Err(e) => (None, Some(e)),
+            }
         };
         let (initial_host, initial_port, initial_user, initial_password) =
-            if !env_conn.is_local_default() {
+            if !cfg!(test) && !env_conn.is_local_default() {
                 (
                     env_conn.host.clone(),
                     if env_conn.port > 0 {
@@ -1291,13 +1606,15 @@ impl IdeApp {
         );
 
         let mut this = Self {
+            #[cfg(not(test))]
             engine: EngineHandle::spawn(),
+            #[cfg(test)]
+            engine: EngineHandle::disconnected(),
             status: EngineStatus::Connecting,
             status_detail: "正在连接 SAS 9.4 工作区...".to_string(),
             workspace_dir,
-            files,
-            explorer_selected: Vec::new(),
-            explorer_anchor: None,
+            explorer,
+            search: WorkspaceSearch::new(window, cx),
             pending_runs: VecDeque::new(),
             running_file: None,
             groups: Vec::new(),
@@ -1306,6 +1623,7 @@ impl IdeApp {
             next_id: 1,
             tab_drop_target: None,
             tab_drag_source: None,
+            pending_external_paths: None,
             split_drag_active: None,
             log_lines: Vec::new(),
             log_scroll: UniformListScrollHandle::new(),
@@ -1314,6 +1632,8 @@ impl IdeApp {
             listing_lines: Vec::new(),
             datasets: Vec::new(),
             libraries: Vec::new(),
+            library_error: None,
+            refreshing_libraries: false,
             expanded_libs: Vec::new(),
             library_members: HashMap::new(),
             bottom_tab: BottomTab::Log,
@@ -1368,9 +1688,10 @@ impl IdeApp {
         this.engine.start();
         this.spawn_engine_listener(window, cx);
 
-        if let Some(first) = this.files.first().cloned() {
+        if let Some(first) = this.explorer.first_program() {
             this.open_path(first, window, cx);
-        } else {
+        }
+        if this.active_tab().is_none() {
             this.new_untitled(Some(SAMPLE_SAS), window, cx);
         }
         this
@@ -1405,8 +1726,9 @@ impl IdeApp {
     ) {
         match event {
             EngineEvent::WorkspaceReady { info, libraries } => {
-                let manual_connect = self.iom_connecting;
-                if manual_connect {
+                self.clear_workspace_data();
+                self.apply_libraries(libraries);
+                if self.iom_connecting {
                     self.iom_connecting = false;
                     self.iom_error = None;
                     self.iom_error_from_engine = false;
@@ -1416,26 +1738,14 @@ impl IdeApp {
                         self.iom_open = false;
                         self.focus_active_editor(window, cx);
                     }
-                    self.libraries = libraries;
-                    self.expanded_libs.clear();
-                    self.library_members.clear();
-                    self.datasets.clear();
+                }
+                if self.status != EngineStatus::Running {
                     self.status = EngineStatus::Ready;
                     self.status_detail = info;
-                } else {
-                    if !libraries.is_empty() {
-                        self.libraries = libraries;
-                    }
-                    if self.status != EngineStatus::Running && self.status != EngineStatus::Ready {
-                        self.status = EngineStatus::Ready;
-                        self.status_detail = info;
-                    } else if self.status == EngineStatus::Connecting {
-                        self.status = EngineStatus::Ready;
-                        self.status_detail = info;
-                    }
                 }
             }
             EngineEvent::WorkspaceFailed(e) => {
+                self.clear_workspace_data();
                 self.status = EngineStatus::Failed(e.clone());
                 self.status_detail = "SAS 工作区连接失败".to_string();
                 self.push_error(format!("SAS 工作区连接失败: {e}"));
@@ -1451,6 +1761,7 @@ impl IdeApp {
                     self.status = EngineStatus::Ready;
                     self.status_detail = info;
                 } else {
+                    self.clear_workspace_data();
                     self.status = EngineStatus::Failed(error.clone());
                     self.status_detail = "SAS 工作区连接失败".to_string();
                 }
@@ -1471,18 +1782,6 @@ impl IdeApp {
                 datasets,
                 libraries,
             } => {
-                self.datasets = datasets;
-                if !libraries.is_empty() {
-                    self.libraries = libraries;
-                }
-                // 运行会改变 WORK 等库的内容，重新加载当前展开的库成员。
-                for lib in self.expanded_libs.clone() {
-                    if !self.library_members.contains_key(&lib) {
-                        self.library_members.insert(lib.clone(), LibMembers::Loading);
-                    }
-                    self.engine.load_library(&lib);
-                }
-                self.refresh_open_dataset_tabs();
                 self.last_elapsed_ms = Some(elapsed.as_millis());
                 let (lines, summary) = parse_log(&log);
                 self.summary = summary;
@@ -1495,6 +1794,19 @@ impl IdeApp {
                     self.log_lines.extend(lines);
                 }
                 self.log_scroll.scroll_to_bottom();
+                self.apply_libraries(libraries);
+                match datasets {
+                    Ok(datasets) => {
+                        self.datasets = datasets;
+                        self.refresh_open_dataset_tabs();
+                    }
+                    Err(e) => {
+                        for d in &mut self.datasets {
+                            d.updated = false;
+                        }
+                        self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 刷新数据集列表失败：{e}"));
+                    }
+                }
                 if !listing.trim().is_empty() {
                     self.listing_lines = listing
                         .lines()
@@ -1559,18 +1871,29 @@ impl IdeApp {
                     }
                 }
             }
-            EngineEvent::LibraryMembers { lib, result } => {
-                let key = lib.to_ascii_uppercase();
-                match result {
-                    Ok(members) => {
-                        self.library_members.insert(key, LibMembers::Ready(members));
-                    }
-                    Err(e) => {
-                        self.library_members.insert(key, LibMembers::Error(e));
-                    }
+            EngineEvent::LibrariesRefreshed(result) => {
+                if self.refreshing_libraries {
+                    self.refreshing_libraries = false;
+                    self.apply_libraries(result);
                 }
             }
+            EngineEvent::LibraryMembers { lib, result } => {
+                let key = lib.to_ascii_uppercase();
+                // 切换工作区或取消分配后，旧请求不应重新填充成员缓存。
+                if !matches!(self.library_members.get(&key), Some(LibMembers::Loading)) {
+                    return;
+                }
+                let members = match result {
+                    Ok(members) => LibMembers::Ready(members),
+                    Err(e) => {
+                        self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 读取库 {key} 失败：{e}"));
+                        LibMembers::Error(e)
+                    }
+                };
+                self.library_members.insert(key, members);
+            }
             EngineEvent::Stopped => {
+                self.clear_workspace_data();
                 self.status = EngineStatus::Failed("已停止".to_string());
                 self.status_detail = "SAS 引擎已停止".to_string();
                 self.running_file = None;
@@ -1580,16 +1903,61 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn clear_workspace_data(&mut self) {
+        self.refreshing_libraries = false;
+        self.library_error = None;
+        self.libraries.clear();
+        self.expanded_libs.clear();
+        self.library_members.clear();
+        self.datasets.clear();
+        // 同名库（特别是 WORK）在新会话中可能完全不同。只移除数据集，保留编辑器及未保存内容。
+        let mut empty_groups = Vec::new();
+        for group in &mut self.groups {
+            if !group.tabs.iter().any(Tab::is_dataset) {
+                continue;
+            }
+            let active = group.tabs.iter().take(group.active_tab).filter(|t| t.is_editor()).count();
+            group.tabs.retain(Tab::is_editor);
+            group.active_tab = active.min(group.tabs.len().saturating_sub(1));
+            if group.tabs.is_empty() {
+                empty_groups.push(group.id);
+            }
+        }
+        for id in empty_groups {
+            self.remove_group(id);
+        }
+    }
+
+    fn apply_libraries(&mut self, result: Result<Vec<LibraryInfo>, String>) {
+        match result {
+            Ok(libraries) => {
+                self.library_error = None;
+                self.libraries = libraries;
+                self.expanded_libs.retain(|name| {
+                    self.libraries.iter().any(|lib| lib.name.eq_ignore_ascii_case(name))
+                });
+                // LIBNAME 可重新指向其他目录；折叠库下次展开时也需要重新读取。
+                self.library_members.clear();
+                for lib in &self.expanded_libs {
+                    self.library_members.insert(lib.clone(), LibMembers::request(&self.engine, lib));
+                }
+            }
+            Err(e) => {
+                self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 刷新逻辑库失败：{e}"));
+                self.library_error = Some(e);
+            }
+        }
+    }
+
     fn toggle_library(&mut self, name: &str, cx: &mut Context<Self>) {
         let key = name.to_ascii_uppercase();
         if let Some(pos) = self.expanded_libs.iter().position(|l| l == &key) {
             self.expanded_libs.remove(pos);
         } else {
             self.expanded_libs.push(key.clone());
-            let needs_load = !matches!(self.library_members.get(&key), Some(LibMembers::Ready(_)));
-            if needs_load {
-                self.library_members.insert(key.clone(), LibMembers::Loading);
-                self.engine.load_library(&key);
+            if matches!(self.library_members.get(&key), None | Some(LibMembers::Error(_))) {
+                let members = LibMembers::request(&self.engine, &key);
+                self.library_members.insert(key, members);
             }
         }
         cx.notify();
@@ -1700,6 +2068,7 @@ impl IdeApp {
         self.active_group_id = 0;
         self.tab_drop_target = None;
         self.tab_drag_source = None;
+        self.pending_external_paths = None;
         self.split_drag_active = None;
     }
 
@@ -1861,47 +2230,38 @@ impl IdeApp {
                 if self.group_index(group_id).is_none() {
                     return;
                 }
-                let new_id = self.alloc_id();
-                self.groups.push(EditorGroup {
-                    id: new_id,
-                    tabs: vec![tab],
-                    active_tab: 0,
-                });
-                let (dir, new_first) = match side {
-                    DropSide::Left => (SplitDir::Horizontal, true),
-                    DropSide::Right => (SplitDir::Horizontal, false),
-                    DropSide::Up => (SplitDir::Vertical, true),
-                    DropSide::Down => (SplitDir::Vertical, false),
-                };
-                let (first, second) = if new_first {
-                    (
-                        Box::new(LayoutNode::Group(new_id)),
-                        Box::new(LayoutNode::Group(group_id)),
-                    )
-                } else {
-                    (
-                        Box::new(LayoutNode::Group(group_id)),
-                        Box::new(LayoutNode::Group(new_id)),
-                    )
-                };
-                let node_id = self.alloc_id();
-                let replacement = LayoutNode::Split {
-                    node_id,
-                    dir,
-                    ratio: 0.5,
-                    first,
-                    second,
-                };
-                let mut replaced = false;
-                if let Some(root) = self.layout.as_mut() {
-                    replaced = layout_replace_group(root, group_id, replacement);
-                }
-                if !replaced {
-                    self.layout = Some(LayoutNode::Group(new_id));
-                }
-                self.active_group_id = new_id;
-                self.focus_tab_editor(new_id, 0, window, cx);
+                self.split_with_tab(group_id, side, tab);
+                self.focus_active_editor(window, cx);
             }
+        }
+    }
+
+    fn split_with_tab(&mut self, group_id: u64, side: DropSide, tab: Tab) {
+        let new_id = self.alloc_id();
+        let (dir, first, second) = match side {
+            DropSide::Left => (SplitDir::Horizontal, new_id, group_id),
+            DropSide::Right => (SplitDir::Horizontal, group_id, new_id),
+            DropSide::Up => (SplitDir::Vertical, new_id, group_id),
+            DropSide::Down => (SplitDir::Vertical, group_id, new_id),
+        };
+        let replacement = LayoutNode::Split {
+            node_id: self.alloc_id(),
+            dir,
+            ratio: 0.5,
+            first: Box::new(LayoutNode::Group(first)),
+            second: Box::new(LayoutNode::Group(second)),
+        };
+        if let Some(root) = self.layout.as_mut()
+            && layout_replace_group(root, group_id, replacement)
+        {
+            self.groups.push(EditorGroup { id: new_id, tabs: vec![tab], active_tab: 0 });
+            self.active_group_id = new_id;
+        } else {
+            // 落点已消失时保留原布局和标签。
+            let gi = self.ensure_active_group();
+            let group = &mut self.groups[gi];
+            group.tabs.push(tab);
+            group.active_tab = group.tabs.len() - 1;
         }
     }
 
@@ -1965,12 +2325,13 @@ impl IdeApp {
         }
     }
 
-    fn new_editor(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+    fn new_editor(text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
         cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
-                .default_value(text.to_string())
-                .language("sas");
-            state.set_highlighter_factory(sas_highlighter_factory(), cx);
+            let mut state = EditorState::new(window, cx).default_value(text.to_string());
+            if sas {
+                state = state.language("sas");
+                state.set_highlighter_factory(sas_highlighter_factory(), cx);
+            }
             state
         })
     }
@@ -1980,11 +2341,11 @@ impl IdeApp {
         path: Option<PathBuf>,
         title: String,
         text: &str,
-        dirty: bool,
+        target: Option<TabDropTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = Self::new_editor(text, window, cx);
+        let editor = Self::new_editor(text, path.as_deref().is_none_or(is_sas_path), window, cx);
         let sub = cx.subscribe(
             &editor,
             |this: &mut IdeApp,
@@ -2040,47 +2401,122 @@ impl IdeApp {
                 }
             },
         );
-        let gi = self.ensure_active_group();
-        let group = &mut self.groups[gi];
-        group.tabs.push(Tab {
+        let tab = Tab {
             path,
             title,
-            dirty,
+            dirty: false,
             content: TabContent::Editor(editor.clone()),
             cursor_line: 1,
             cursor_col: 1,
             _sub: Some(sub),
             _cursor_sub: Some(cursor_sub),
-        });
-        group.active_tab = group.tabs.len() - 1;
+        };
+        if let Some(TabDropTarget::Split { group_id, side }) = target {
+            self.split_with_tab(group_id, side, tab);
+        } else {
+            let (group_id, index) = match target {
+                Some(TabDropTarget::TabBar { group_id, index }) => (group_id, Some(index)),
+                Some(TabDropTarget::Center { group_id }) => (group_id, None),
+                _ => (self.active_group_id, None),
+            };
+            let gi = self.group_index(group_id).unwrap_or_else(|| self.ensure_active_group());
+            let group = &mut self.groups[gi];
+            self.active_group_id = group.id;
+            let end = group.tabs.len();
+            group.active_tab = index.unwrap_or(end).min(end);
+            group.tabs.insert(group.active_tab, tab);
+        }
         editor.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((gi, ti)) = self.groups.iter().enumerate().find_map(|(gi, g)| {
-            g.tabs
-                .iter()
-                .position(|t| t.path.as_deref() == Some(path.as_path()))
-                .map(|ti| (gi, ti))
-        }) {
-            self.groups[gi].active_tab = ti;
-            let gid = self.groups[gi].id;
-            self.active_group_id = gid;
-            self.focus_tab_editor(gid, ti, window, cx);
-            cx.notify();
+        self.open_paths(&[path], None, window, cx);
+    }
+
+    fn accepts_file_drop(&self) -> bool {
+        !self.search.replacing && !self.iom_open && !self.picker_open && !self.save_project_open
+    }
+
+    // GPUI 0.3 的 FileDrop 不会切换键盘输入模式。此时窗口内松开也会被判为
+    // 未悬停，跳过 on_drop；只补交本窗口已收到的外部文件拖动。
+    fn on_file_mouse_up_out(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(paths) = self.pending_external_paths.take() else { return };
+        let viewport = Bounds::new(Point::default(), window.viewport_size());
+        if window.last_input_was_keyboard()
+            && window.captured_hitbox().is_none()
+            && viewport.contains(&event.position)
+            && cx.has_active_drag()
+        {
+            self.on_file_drop(&paths, window, cx);
+            // 阻止同一次松开继续冒泡；GPUI 在 MouseUp 派发结束时清除拖动。
+            cx.stop_propagation();
+        } else {
+            self.set_tab_drag_state(None, None, cx);
+        }
+    }
+
+    fn on_file_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_external_paths = None;
+        let target = self.tab_drop_target.take();
+        if !self.accepts_file_drop() || window.has_active_prompt() {
             return;
         }
-        let text = match std::fs::read(&path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) => {
-                self.push_error(format!("无法读取 {}: {e}", path.display()));
-                cx.notify();
-                return;
+        // 侧栏、面板和标题栏上的文件也打开在当前组，不导入文件或切换项目。
+        let target = target.unwrap_or(TabDropTarget::Center { group_id: self.active_group_id });
+        self.open_paths(paths.paths(), Some(target), window, cx);
+    }
+
+    fn open_paths(
+        &mut self,
+        paths: &[PathBuf],
+        mut target: Option<TabDropTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            let path = workspace_file_path(&self.workspace_dir, path);
+            let key = path_key(&path.to_string_lossy());
+            if let Some((gid, ti)) = self.groups.iter().find_map(|g| {
+                g.tabs
+                    .iter()
+                    .position(|t| t.path.as_ref().is_some_and(|p| path_key(&p.to_string_lossy()) == key))
+                    .map(|ti| (g.id, ti))
+            }) {
+                self.activate_tab(gid, ti, window, cx);
+                continue;
             }
-        };
-        let title = file_title(&path);
-        self.push_tab(Some(path), title, &text, false, window, cx);
+            if path.is_dir() {
+                self.push_error(format!("已跳过文件夹 {}，请使用“打开文件夹”", path.display()));
+                cx.notify();
+                continue;
+            }
+            let text = match read_editor_text(&path) {
+                Ok(text) => text,
+                Err(e) => {
+                    self.push_error(format!("无法读取 {}: {e}", path.display()));
+                    cx.notify();
+                    continue;
+                }
+            };
+            let title = file_title(&path);
+            self.push_tab(Some(path), title, &text, target, window, cx);
+            // 首个可读的新文件才创建分屏；其余文件沿用落点，不受中途激活旧标签影响。
+            let group_id = self.active_group_id;
+            target = Some(match target {
+                Some(TabDropTarget::TabBar { index, .. }) => TabDropTarget::TabBar {
+                    group_id,
+                    index: index + 1,
+                },
+                _ => TabDropTarget::Center { group_id },
+            });
+        }
     }
 
     fn new_untitled(
@@ -2102,7 +2538,7 @@ impl IdeApp {
         } else {
             format!("未命名{n}.sas")
         };
-        self.push_tab(None, title, text, false, window, cx);
+        self.push_tab(None, title, text, None, window, cx);
     }
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2110,6 +2546,7 @@ impl IdeApp {
         cx.spawn_in(window, async move |this, cx| {
             let Some(file) = rfd::AsyncFileDialog::new()
                 .add_filter("SAS 程序", &["sas"])
+                .add_filter("所有文件", &["*"])
                 .set_directory(&dir)
                 .pick_file()
                 .await
@@ -2141,6 +2578,9 @@ impl IdeApp {
     }
 
     fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.replacing {
+            return;
+        }
         let Some(group) = self.active_group() else {
             return;
         };
@@ -2190,6 +2630,11 @@ impl IdeApp {
         idx: usize,
         cx: &mut Context<Self>,
     ) {
+        if self.search.replacing {
+            self.push_error("正在替换，请稍后再保存".into());
+            cx.notify();
+            return;
+        }
         match std::fs::write(&path, text.as_bytes()) {
             Ok(()) => {
                 if let Some(tab) = self
@@ -2199,7 +2644,7 @@ impl IdeApp {
                     .and_then(|g| g.tabs.get_mut(idx))
                 {
                     tab.dirty = false;
-                    tab.path = Some(path.clone());
+                    tab.path = Some(workspace_file_path(&self.workspace_dir, path.clone()));
                     tab.title = file_title(&path);
                 }
                 self.refresh_files();
@@ -2223,7 +2668,7 @@ impl IdeApp {
         let Some(gi) = self.group_index(group_id) else {
             return;
         };
-        if idx >= self.groups[gi].tabs.len() {
+        if self.search.replacing || idx >= self.groups[gi].tabs.len() {
             return;
         }
         self.groups[gi].tabs.remove(idx);
@@ -2252,9 +2697,7 @@ impl IdeApp {
     }
 
     fn refresh_files(&mut self) {
-        self.files = list_sas_files(&self.workspace_dir);
-        self.explorer_selected.retain(|p| self.files.contains(p));
-        self.explorer_anchor = None;
+        self.explorer.refresh(&self.workspace_dir);
     }
 
     fn on_explorer_click(
@@ -2264,55 +2707,40 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.files.get(index).cloned() else {
-            return;
-        };
+        let tree = &mut self.explorer;
+        let Some(path) = tree.rows.get(index).and_then(FileRow::file).cloned() else { return };
         if mods.shift {
-            let anchor = self
-                .explorer_anchor
-                .unwrap_or(index)
-                .min(self.files.len().saturating_sub(1));
-            let (lo, hi) = if anchor <= index {
-                (anchor, index)
-            } else {
-                (index, anchor)
-            };
-            self.explorer_selected = self.files[lo..=hi].to_vec();
-            self.explorer_anchor = Some(anchor);
-            cx.notify();
-            return;
-        }
-        if mods.control {
-            if let Some(pos) = self.explorer_selected.iter().position(|p| p == &path) {
-                self.explorer_selected.remove(pos);
-            } else {
-                self.explorer_selected.push(path);
+            let anchor = tree.anchor.as_ref()
+                .and_then(|p| tree.rows.iter().position(|r| r.file() == Some(p)))
+                .unwrap_or(index);
+            tree.selected = tree.rows[anchor.min(index)..=anchor.max(index)]
+                .iter().filter_map(FileRow::file).cloned().collect();
+            tree.anchor = Some(tree.rows[anchor].path.clone());
+        } else if mods.control {
+            if !tree.selected.remove(&path) {
+                tree.selected.insert(path.clone());
             }
-            self.explorer_anchor = Some(index);
-            cx.notify();
-            return;
-        }
-        self.explorer_selected = vec![path.clone()];
-        self.explorer_anchor = Some(index);
-        self.open_path(path, window, cx);
-    }
-
-    fn on_explorer_right_click(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(path) = self.files.get(index).cloned() else {
-            return;
-        };
-        if !self.explorer_selected.contains(&path) {
-            self.explorer_selected = vec![path];
-            self.explorer_anchor = Some(index);
+            tree.anchor = Some(path);
+        } else {
+            tree.selected = [path.clone()].into();
+            tree.anchor = Some(path.clone());
+            self.open_path(path, window, cx);
         }
         cx.notify();
     }
 
+    fn on_explorer_right_click(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.explorer.selected.contains(path) {
+            self.explorer.selected = [path.to_owned()].into();
+            self.explorer.anchor = Some(path.to_owned());
+            cx.notify();
+        }
+    }
+
     fn run_explorer_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let paths: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter(|p| self.explorer_selected.contains(p))
+        let paths: Vec<PathBuf> = self.explorer.rows.iter()
+            .filter_map(FileRow::file)
+            .filter(|p| is_sas_path(p) && self.explorer.selected.contains(*p))
             .cloned()
             .collect();
         if paths.is_empty() {
@@ -2326,7 +2754,8 @@ impl IdeApp {
 
     fn start_next_pending_run(&mut self, cx: &mut Context<Self>) {
         while let Some(path) = self.pending_runs.pop_front() {
-            match std::fs::read_to_string(&path) {
+            match read_editor_text(&path) {
+                Ok(code) if code.trim().is_empty() => continue,
                 Ok(code) => {
                     self.push_log_lines(
                         LogKind::Separator,
@@ -2342,9 +2771,12 @@ impl IdeApp {
         }
     }
 
-    fn activate_view(&mut self, view: ActivityView, cx: &mut Context<Self>) {
+    fn activate_view(&mut self, view: ActivityView, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_visible && self.active_view == view {
             self.sidebar_visible = false;
+            self.focus_active_editor(window, cx);
+        } else if view == ActivityView::Search {
+            self.open_workspace_search(self.search.replace_mode, window, cx);
         } else {
             self.sidebar_visible = true;
             self.active_view = view;
@@ -2569,8 +3001,17 @@ impl IdeApp {
             cx.notify();
             return;
         }
+        if self.search.replacing {
+            self.status_detail = "正在替换，请稍后切换项目".into();
+            cx.notify();
+            return;
+        }
         let target_key = path_key(&root);
+        self.sidebar_visible = true;
+        self.active_view = ActivityView::Explorer;
         if target_key == path_key(&self.workspace_dir.to_string_lossy()) {
+            self.explorer.collapsed = false;
+            self.refresh_files();
             let name = self.current_project_name();
             self.status_detail = format!("当前项目：{name}");
             self.focus_active_editor(window, cx);
@@ -2578,8 +3019,9 @@ impl IdeApp {
             return;
         }
         self.reset_editors();
-        self.workspace_dir = path.clone();
-        self.refresh_files();
+        self.search = WorkspaceSearch::new(window, cx);
+        self.workspace_dir = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+        self.explorer = FileTree::new(&self.workspace_dir);
 
         let display = display_path_for_save(&path);
         let display_key = path_key(&display);
@@ -2600,9 +3042,10 @@ impl IdeApp {
 
         let name = self.current_project_name();
         self.status_detail = format!("已打开项目：{name}");
-        if let Some(first) = self.files.first().cloned() {
+        if let Some(first) = self.explorer.first_program() {
             self.open_path(first, window, cx);
-        } else {
+        }
+        if self.active_tab().is_none() {
             self.new_untitled(None, window, cx);
         }
         cx.notify();
@@ -3126,6 +3569,9 @@ impl IdeApp {
             self.close_save_project_modal(window, cx);
         } else if self.picker_open {
             self.close_project_picker(window, cx);
+        } else if self.search.confirming {
+            self.search.confirming = false;
+            cx.notify();
         } else {
             self.close_goto(window, cx);
         }
@@ -3276,6 +3722,265 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn open_workspace_search(
+        &mut self,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.replacing {
+            return;
+        }
+        self.goto_open = false;
+        self.sidebar_visible = true;
+        self.active_view = ActivityView::Search;
+        self.search.replace_mode = replace;
+        let selected = self.active_tab().and_then(Tab::editor)
+            .filter(|editor| editor.read(cx).focus_handle(cx).is_focused(window))
+            .map(|editor| editor.read(cx).selected_text().to_string())
+            .filter(|s| !s.is_empty() && !s.contains(['\r', '\n', '\t']));
+        self.search.query.update(cx, |input, cx| {
+            if let Some(text) = selected {
+                input.set_value(text, window, cx);
+            }
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.run_workspace_search(false, cx);
+    }
+
+    fn pick_search_files(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.workspace_dir.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(files) = rfd::AsyncFileDialog::new()
+                .set_directory(&root)
+                .set_title("选择工作区中的文件")
+                .add_filter("SAS 程序", &["sas"])
+                .add_filter("所有文件", &["*"])
+                .pick_files().await
+            else { return };
+            let dir = root.clone();
+            let paths: HashSet<_> = executor.spawn(async move {
+                files.into_iter().map(|file| {
+                    let path = file.path().to_path_buf();
+                    // 保留符号链接本身，让搜索跳过它，不要把目标加入替换范围。
+                    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                        workspace_file_path(&dir, path)
+                    } else {
+                        path
+                    }
+                }).collect()
+            }).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if root != this.workspace_dir || this.search.replacing || paths.is_empty() {
+                    return;
+                }
+                // 范围校验交给后台搜索；无效路径也不能退回到原来的全工作区结果。
+                this.search.only = Some(paths);
+                this.search.selection = None;
+                this.run_workspace_search(false, cx);
+            });
+        }).detach();
+    }
+
+    fn search_buffers(
+        &self,
+        checked: Option<&HashSet<PathBuf>>,
+        cx: &App,
+    ) -> Result<HashMap<String, search::Buffer>, String> {
+        let scope = checked.or(self.search.only.as_ref()).map(|paths| {
+            paths.iter().map(|p| path_key(&p.to_string_lossy())).collect::<HashSet<_>>()
+        });
+        let mut buffers = HashMap::new();
+        for tab in self.groups.iter().flat_map(|g| &g.tabs) {
+            if checked.is_none() && !tab.dirty {
+                continue;
+            }
+            let (Some(path), Some(editor)) = (&tab.path, tab.editor()) else { continue };
+            let key = path_key(&path.to_string_lossy());
+            if scope.as_ref().is_some_and(|paths| !paths.contains(&key)) {
+                continue;
+            }
+            let buffer = search::Buffer { text: editor.read(cx).text().to_string(), dirty: tab.dirty };
+            if buffers.insert(key, buffer).is_some() {
+                return Err(format!("请先处理重复打开的文件：{}", path.display()));
+            }
+        }
+        Ok(buffers)
+    }
+
+    fn run_workspace_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let panel = &mut self.search;
+        if panel.replacing {
+            return;
+        }
+        // 更新票据使等待防抖和已经开始的旧扫描都失效，包括切换工作区的情况。
+        panel.ticket = Arc::new(());
+        panel.confirming = false;
+        panel.message.clear();
+        panel.results = None;
+        panel.rows.clear();
+        panel.collapsed.clear();
+        let text = panel.query.read(cx).value().to_string();
+        panel.searching = !text.is_empty();
+        cx.notify();
+        if !panel.searching {
+            return;
+        }
+        let query = search::Query {
+            text,
+            match_case: panel.match_case,
+            whole_word: panel.whole_word,
+            regex: panel.regex,
+            include: panel.include.read(cx).value().to_string(),
+            exclude: panel.exclude.read(cx).value().to_string(),
+            only: panel.only.clone(),
+        };
+        let ticket = Arc::downgrade(&panel.ticket);
+        let root = self.workspace_dir.clone();
+        let ignored = self.project_settings.ignored_folders.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            if debounce {
+                executor.timer(std::time::Duration::from_millis(240)).await;
+            }
+            if ticket.strong_count() == 0 {
+                return;
+            }
+            let Ok(buffers) = this.update(cx, |this, cx| this.search_buffers(None, cx)) else { return };
+            let cancel = ticket.clone();
+            let result = executor.spawn(async move {
+                search::run(&root, &ignored, query, buffers?, || cancel.strong_count() == 0)
+            }).await;
+            if ticket.strong_count() == 0 {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.search.searching = false;
+                match result {
+                    Ok(results) => {
+                        this.search.results = Some(Arc::new(results));
+                        this.search.rebuild_rows();
+                    }
+                    Err(e) => this.search.message = e,
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn jump_to_hit(&mut self, i: usize, j: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(results) = self.search.results.clone() else { return };
+        let Some(file) = results.files.get(i) else { return };
+        let Some(hit) = file.hits.get(j) else { return };
+        let key = path_key(&file.path.to_string_lossy());
+        self.open_path(file.path.clone(), window, cx);
+        let Some(editor) = self.active_tab()
+            .filter(|t| t.path.as_ref().is_some_and(|p| path_key(&p.to_string_lossy()) == key))
+            .and_then(Tab::editor).cloned() else { return };
+        if editor.read(cx).text().to_string() != file.text {
+            self.run_workspace_search(false, cx);
+            self.search.message = "内容已变化，正在刷新匹配项".into();
+            return;
+        }
+        editor.update(cx, |state, cx| state.set_selected_range(hit.range.clone(), cx));
+    }
+
+    fn replace_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = &mut self.search;
+        if !panel.confirming || panel.replacing || !panel.replace_mode {
+            return;
+        }
+        let Some(results) = panel.results.clone() else { return };
+        let checked: HashSet<_> = results.files.iter().filter(|f| panel.is_checked(&f.path))
+            .map(|f| f.path.clone()).collect();
+        if checked.is_empty() {
+            return;
+        }
+        let replacement = panel.replacement.read(cx).value().to_string();
+        panel.confirming = false;
+        let buffers = match self.search_buffers(Some(&checked), cx) {
+            Ok(buffers) => buffers,
+            Err(e) => {
+                self.search.message = e;
+                cx.notify();
+                return;
+            }
+        };
+        self.search.replacing = true;
+        // GPUI 的 readonly 会清空撤销栈。暂时移走焦点并用遮罩阻止编辑。
+        window.blur(cx);
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let report = results.replace(&checked, &buffers, &replacement);
+            (results, report)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (results, report) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_workspace_replace(&results, report, window, cx);
+            });
+        }).detach();
+    }
+
+    fn finish_workspace_replace(
+        &mut self,
+        results: &search::Results,
+        report: search::Report,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.replacing = false;
+        let (mut files, mut hits, mut unsaved) = (0, 0, 0);
+        let mut errors = report.errors;
+        for change in report.changes {
+            let file = &results.files[change.index];
+            let key = path_key(&file.path.to_string_lossy());
+            let mut updated = false;
+            for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs) {
+                let Some(path) = &tab.path else { continue };
+                if path_key(&path.to_string_lossy()) != key {
+                    continue;
+                }
+                let Some(editor) = tab.editor() else { continue };
+                if tab.dirty != change.buffer_only || editor.read(cx).text().to_string() != file.text {
+                    errors.push(format!("{}：编辑器已变化，未覆盖编辑内容", path.display()));
+                    continue;
+                }
+                editor.update(cx, |state, cx| {
+                    if change.buffer_only {
+                        state.replace_all(change.text.clone(), window, cx);
+                    } else {
+                        state.set_value(change.text.clone(), window, cx);
+                    }
+                });
+                updated = true;
+            }
+            if change.buffer_only {
+                if !updated {
+                    continue;
+                }
+                unsaved += 1;
+            }
+            files += 1;
+            hits += file.hits.len();
+        }
+        let mut message = format!("已替换 {files} 个文件中的 {hits} 处");
+        if unsaved > 0 {
+            message.push_str(&format!("，其中 {unsaved} 个待保存"));
+        }
+        if !errors.is_empty() {
+            message.push_str(&format!("，{} 个异常（见日志）", errors.len()));
+            for error in errors {
+                self.push_error(error);
+            }
+        }
+        self.run_workspace_search(false, cx);
+        self.search.message = message;
+        self.search.replacement.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab().and_then(|t| t.editor()).is_none() {
             return;
@@ -3338,7 +4043,7 @@ impl IdeApp {
         self.panel_visible = true;
         self.log_lines.push(LogLine {
             kind: LogKind::Note,
-            text: "[SASIDE] 快捷键：F8 运行全部 · F3 运行选中 · Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+H 替换 · Ctrl+G 跳转到行 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Ctrl+A 全选".to_string(),
+            text: "[SASIDE] 快捷键：F8 运行全部 · F3 运行选中 · Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+H 替换 · Ctrl+Shift+F 全局搜索 · Ctrl+Shift+H 全局替换 · Ctrl+G 跳转到行 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Ctrl+A 全选".to_string(),
         });
         cx.notify();
     }
@@ -3379,7 +4084,7 @@ impl IdeApp {
     }
 
     fn run_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.active_tab().and_then(|tab| tab.editor()) else {
+        let Some(editor) = self.active_tab().filter(|t| t.is_sas()).and_then(Tab::editor) else {
             return;
         };
         let code = editor.read(cx).value().to_string();
@@ -3388,7 +4093,7 @@ impl IdeApp {
     }
 
     fn run_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.active_tab().and_then(|tab| tab.editor()) else {
+        let Some(editor) = self.active_tab().filter(|t| t.is_sas()).and_then(Tab::editor) else {
             return;
         };
         let selected = editor.read(cx).selected_text().to_string();
@@ -3529,6 +4234,7 @@ impl IdeApp {
             .unwrap_or_else(|| self.workspace_dir.display().to_string());
         let has_tabs = !self.groups.is_empty();
         let has_editor = self.active_tab().and_then(|t| t.editor()).is_some();
+        let can_run = self.active_tab().is_some_and(Tab::is_sas);
         let running = self.status == EngineStatus::Running;
         let sidebar_on_explorer =
             self.sidebar_visible && self.active_view == ActivityView::Explorer;
@@ -3646,6 +4352,18 @@ impl IdeApp {
                 .disabled(!has_editor),
             )
             .item(
+                menu_item(&e, "在文件中查找…", |this, w, cx| {
+                    this.open_workspace_search(false, w, cx)
+                })
+                .action(Box::new(WorkspaceFind)),
+            )
+            .item(
+                menu_item(&e, "在文件中替换…", |this, w, cx| {
+                    this.open_workspace_search(true, w, cx)
+                })
+                .action(Box::new(WorkspaceReplace)),
+            )
+            .item(
                 menu_item(&e, "跳转到行…", |this, w, cx| this.open_goto(w, cx))
                     .action(Box::new(GoToLine))
                     .disabled(!has_editor),
@@ -3658,13 +4376,13 @@ impl IdeApp {
                 menu_item(&e, "运行全部 SAS 程序", |this, w, cx| {
                     this.run_all(w, cx)
                 })
-                .disabled(!has_editor),
+                .disabled(!can_run),
             )
             .item(
                 menu_item(&e, "运行选中内容", |this, w, cx| {
                     this.run_selection(w, cx)
                 })
-                .disabled(!has_editor),
+                .disabled(!can_run),
             )
             .separator()
             .item(menu_item(&e, "SAS IOM 连接配置…", |this, w, cx| {
@@ -3869,8 +4587,8 @@ impl IdeApp {
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(HOVER_BG)))
-                    .on_click(move |_, _, cx| {
-                        app.update(cx, |this, cx| this.activate_view(view, cx));
+                    .on_click(move |_, window, cx| {
+                        app.update(cx, |this, cx| this.activate_view(view, window, cx));
                     })
                     .child(
                         div()
@@ -3934,9 +4652,15 @@ impl IdeApp {
     fn render_library_tree(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
         if self.libraries.is_empty() {
             let msg = if self.status == EngineStatus::Connecting {
-                "正在连接 SAS 工作区，随后将列出逻辑库..."
+                "正在连接 SAS 工作区...".to_string()
+            } else if self.refreshing_libraries {
+                "正在刷新逻辑库...".to_string()
+            } else if let Some(error) = &self.library_error {
+                format!("读取逻辑库失败：{error}")
+            } else if matches!(self.status, EngineStatus::Failed(_)) {
+                "未连接 SAS 工作区，请检查连接配置。".to_string()
             } else {
-                "尚无 SAS 逻辑库。运行程序或连接工作区后将显示在这里。"
+                "当前会话暂无逻辑库。".to_string()
             };
             return v_flex()
                 .px(px(14.))
@@ -3966,6 +4690,7 @@ impl IdeApp {
                             items.push(
                                 h_flex()
                                     .id(("library-row", ix))
+                                    .test_support()
                                     .h(px(24.))
                                     .pl(px(6.))
                                     .pr(px(8.))
@@ -4005,7 +4730,8 @@ impl IdeApp {
                             items.push(
                                 h_flex()
                                     .id(("library-dataset-row", ix))
-                                    .h(px(22.))
+                                    .test_support()
+                                    .h(px(24.))
                                     .pl(px(34.))
                                     .pr(px(8.))
                                     .gap_1p5()
@@ -4040,14 +4766,21 @@ impl IdeApp {
                             );
                         }
                         LibraryRow::Hint { text } => {
+                            let tooltip = text.clone();
                             items.push(
                                 h_flex()
-                                    .h(px(22.))
+                                    .id(("library-hint", ix))
+                                    .h(px(24.))
+                                    .tooltip(move |w, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+                                    })
                                     .pl(px(34.))
                                     .pr(px(8.))
                                     .items_center()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(11.5))
                                             .text_color(hsla(MUTED_DIM))
                                             .child(text.clone()),
@@ -4064,9 +4797,323 @@ impl IdeApp {
         .into_any_element()
     }
 
+    // ---------- 工作区搜索 ----------
+    fn render_search_actions(&self, cx: &Context<Self>) -> AnyElement {
+        let panel = &self.search;
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("search-replace-mode")
+                    .xsmall().ghost().compact()
+                    .label("替换")
+                    .tooltip("切换替换 (Ctrl+Shift+H)")
+                    .selected(panel.replace_mode).toggled(panel.replace_mode)
+                    .disabled(panel.replacing)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let panel = &mut this.search;
+                        panel.replace_mode = !panel.replace_mode;
+                        panel.confirming = false;
+                        let input = if panel.replace_mode { &panel.replacement } else { &panel.query };
+                        input.update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("search-refresh")
+                    .xsmall().ghost()
+                    .icon(svg_icon(ICON_REFRESH, 15., hsla(FG)))
+                    .tooltip("重新搜索 (Enter)")
+                    .disabled(panel.replacing)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_workspace_search(false, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_workspace_search(&self, cx: &Context<Self>) -> AnyElement {
+        let panel = &self.search;
+        if panel.replacing {
+            return h_flex().p_3().gap_2().text_size(px(12.))
+                .child(loading_icon("replacing", 14., hsla(ACCENT)))
+                .child("正在替换选中文件…").into_any_element();
+        }
+        let option = |id: &'static str, active, title: &'static str, toggle: fn(&mut WorkspaceSearch)| {
+            Button::new(id).xsmall().ghost().compact().selected(active).toggled(active)
+                .tooltip(title)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    toggle(&mut this.search);
+                    this.run_workspace_search(false, cx);
+                }))
+        };
+        let mut controls = v_flex().flex_none().px_2().gap_1().pb_2()
+            .text_size(px(12.)).text_color(hsla(MUTED))
+            .child(Input::new(&panel.query).small().cleanable(true).w_full())
+            .when(panel.replace_mode, |el| {
+                el.child(Input::new(&panel.replacement).small().cleanable(true).w_full())
+            })
+            .child(
+                h_flex().gap_1().flex_wrap()
+                    .child(option("search-case", panel.match_case, "区分大小写", |s| s.match_case = !s.match_case)
+                        .icon(IconName::CaseSensitive))
+                    .child(option("search-word", panel.whole_word, "全字匹配", |s| s.whole_word = !s.whole_word)
+                        .icon(IconName::WholeWord))
+                    .child(option("search-regex", panel.regex, "正则表达式（替换支持 $1）", |s| s.regex = !s.regex)
+                        .label(".*"))
+                    .child(div().flex_1())
+                    .child(Button::new("search-files").xsmall().compact().ghost()
+                        .label("指定文件…")
+                        .tooltip("从工作区选择一个或多个文件")
+                        .on_click(cx.listener(|this, _, w, cx| this.pick_search_files(w, cx)))),
+            );
+        if let Some(paths) = &panel.only {
+            let mut names: Vec<_> = paths.iter().map(|p| {
+                p.strip_prefix(&self.workspace_dir).unwrap_or(p).display().to_string()
+            }).collect();
+            names.sort();
+            controls = controls.child(
+                h_flex().gap_1()
+                    .child(div().min_w_0().flex_1().truncate().text_color(hsla(0x75beff))
+                        .child(format!("仅 {} 个文件：{}", paths.len(), names.join(", "))))
+                    .child(Button::new("search-clear-scope").xsmall().ghost().compact()
+                        .label("清除").tooltip("恢复工作区搜索")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.search.only = None;
+                            this.search.selection = None;
+                            this.run_workspace_search(false, cx);
+                        }))),
+            );
+        } else {
+            controls = controls
+                .child(Input::new(&panel.include).small().cleanable(true).w_full())
+                .child(Input::new(&panel.exclude).small().cleanable(true).w_full());
+        }
+        if !panel.message.is_empty() {
+            controls = controls.child(div().text_color(hsla(0xdeb887)).child(panel.message.clone()));
+        }
+        if panel.searching {
+            controls = controls.child(h_flex().gap_1p5()
+                .child(loading_icon("searching", 14., hsla(ACCENT))).child("正在搜索…"));
+        } else if let Some(result) = &panel.results {
+            let count = result.files.len();
+            let total: usize = result.files.iter().map(|f| f.hits.len()).sum();
+            let summary = if count == 0 { "没有匹配项".into() } else { format!("{count} 个文件 · {total} 处") };
+            controls = controls.child(
+                h_flex().justify_between().flex_wrap().child(summary)
+                    .when(count > 0, |el| {
+                        let collapse = panel.collapsed.len() < count;
+                        el.child(Button::new("search-fold").xsmall().ghost().compact()
+                            .label(if collapse { "全部折叠" } else { "全部展开" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if collapse {
+                                    this.search.collapsed = (0..count).collect();
+                                } else {
+                                    this.search.collapsed.clear();
+                                }
+                                this.search.rebuild_rows();
+                                cx.notify();
+                            })))
+                    }),
+            );
+            if result.limited {
+                controls = controls.child(div().text_color(hsla(0xcca700)).child("已达结果上限，请缩小范围。"));
+            }
+            if result.skipped > 0 {
+                controls = controls.child(format!("跳过 {} 项（非 UTF-8、二进制、超过 8 MiB 或不可读）", result.skipped));
+            }
+            if panel.replace_mode && count > 0 {
+                controls = controls.child(self.render_replace_controls(result, cx));
+            }
+        } else if panel.message.is_empty() {
+            controls = controls.child("默认搜索工作区及子目录中的 .sas 文件。多个文件名或通配符用逗号分隔；* 匹配所有文件。");
+        }
+
+        v_flex().size_full()
+            .child(controls)
+            .child(div().flex_1().min_h_0().overflow_hidden().child(
+                uniform_list("workspace-results", panel.rows.len(), cx.processor(
+                    |this, range: std::ops::Range<usize>, _, cx| {
+                        range.filter_map(|row| this.render_search_row(row, cx)).collect::<Vec<_>>()
+                    },
+                )).h_full(),
+            ))
+            .into_any_element()
+    }
+
+    fn render_replace_controls(&self, result: &search::Results, cx: &Context<Self>) -> AnyElement {
+        let panel = &self.search;
+        let count = result.files.len();
+        let (mut selected, mut hits) = (0, 0);
+        for file in &result.files {
+            if panel.is_checked(&file.path) {
+                selected += 1;
+                hits += file.hits.len();
+            }
+        }
+        let mut controls = v_flex().gap_1().child(
+            h_flex().justify_between().flex_wrap().gap_1()
+                .child(Checkbox::new("search-select-all").small()
+                    .label(format!("已选 {selected}/{count}"))
+                    .checked(selected == count).indeterminate(selected > 0 && selected < count)
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.search.selection = if *checked { None } else { Some(HashSet::new()) };
+                        this.search.confirming = false;
+                        cx.notify();
+                    })))
+                .when(!panel.confirming, |el| {
+                    el.child(Button::new("search-prepare-replace").small().compact().primary()
+                        .label(format!("替换 {hits} 处")).disabled(hits == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.search.confirming = true;
+                            cx.notify();
+                        })))
+                }),
+        );
+        if panel.confirming {
+            let delete = panel.replacement.read(cx).value().is_empty();
+            let action = if delete { "删除" } else { "替换" };
+            controls = controls.child(
+                v_flex().gap_1().p_2().bg(hsla(0x332b21)).rounded(px(4.))
+                    .text_color(hsla(0xf1ce96))
+                    .child(format!("{action}已选 {selected} 个文件中的 {hits} 处匹配？有未保存修改的文件只更新编辑器，其余直接写入磁盘。"))
+                    .child(h_flex().gap_1().flex_wrap()
+                        .child(Button::new("search-cancel").small().compact().label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search.confirming = false;
+                                cx.notify();
+                            })))
+                        .child(Button::new("search-confirm").small().compact().danger()
+                            .label(format!("确认{action}"))
+                            .on_click(cx.listener(|this, _, w, cx| this.replace_checked(w, cx))))),
+            );
+        }
+        controls.into_any_element()
+    }
+
+    fn render_search_row(&self, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let panel = &self.search;
+        let &(i, hit) = panel.rows.get(row)?;
+        let file = panel.results.as_ref()?.files.get(i)?;
+        let selected = panel.is_checked(&file.path);
+        let base = h_flex().h(px(24.)).w_full().px_2().gap_1().items_center()
+            .text_size(px(12.)).text_color(hsla(FG))
+            .hover(|el| el.bg(hsla(HOVER_BG)));
+        if let Some(j) = hit {
+            let hit = file.hits.get(j)?;
+            return Some(base.id(("search-hit", row)).test_support().cursor_pointer()
+                .when(panel.replace_mode && !selected, |el| el.opacity(0.6))
+                .on_click(cx.listener(move |this, _, w, cx| this.jump_to_hit(i, j, w, cx)))
+                .child(div().flex_none().min_w(px(28.)).text_right()
+                    .text_color(hsla(MUTED_DIM)).child(hit.line.to_string()))
+                .child(div().min_w_0().flex_1().truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .child(search_preview(&file.text, hit)))
+                .into_any_element());
+        }
+        let path = file.path.clone();
+        let relative = path.strip_prefix(&self.workspace_dir).unwrap_or(&path).display().to_string();
+        let tooltip = relative.clone();
+        let collapsed = panel.collapsed.contains(&i);
+        Some(base.id(("search-file", i))
+            .when(panel.replace_mode, |el| {
+                el.child(Checkbox::new(("search-check", i)).small().checked(selected)
+                    .on_change(cx.listener(move |this, checked, _, cx| {
+                        this.search.check_file(&path, *checked);
+                        cx.notify();
+                    })))
+            })
+            .child(h_flex().id(("search-toggle", i)).flex_1().min_w_0().gap_1().cursor_pointer()
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.search.collapsed.remove(&i) {
+                        this.search.collapsed.insert(i);
+                    }
+                    this.search.rebuild_rows();
+                    cx.notify();
+                }))
+                .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 14., hsla(MUTED)))
+                .child(file_icon(14.))
+                .child(div().min_w_0().flex_1().truncate().child(relative))
+                .child(div().flex_none().px_1p5().rounded_full().bg(hsla(SELECTED_BG))
+                    .text_size(px(11.)).child(file.hits.len().to_string())))
+            .into_any_element())
+    }
+
     // ---------- 侧边栏 ----------
+    fn render_file_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
+        let row = &self.explorer.rows[i];
+        let path = &row.path;
+        let indent = (10. + row.depth as f32 * 14.).min(self.sidebar_width - 100.);
+        let base = h_flex().h(px(23.)).pl(px(indent)).pr(px(8.))
+            .items_center().gap_1().text_size(px(13.)).text_color(hsla(FG));
+        let label = div().min_w_0().truncate().child(file_title(path));
+        match row.kind {
+            FileKind::Hint(text) => base.pl(px(indent + 20.)).text_color(hsla(MUTED))
+                .text_size(px(12.)).child(text).into_any_element(),
+            FileKind::Special => base.pl(px(indent + 20.)).text_color(hsla(MUTED))
+                .child(file_icon(15.).text_color(hsla(MUTED_DIM))).child(label)
+                .child(div().flex_none().text_size(px(11.)).child("链接或不可用"))
+                .into_any_element(),
+            FileKind::Folder { expanded } => base.id(("folder-row", i)).test_support()
+                .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.explorer.toggle(i);
+                    cx.notify();
+                }))
+                .child(svg_icon(if expanded { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }, 16., hsla(MUTED)))
+                .child(svg_icon(ICON_FOLDER, 16., hsla(0xdcb67a)))
+                .child(label).into_any_element(),
+            FileKind::File => {
+                let active = self.active_tab().and_then(|t| t.path.as_ref()) == Some(path);
+                let running = self.running_file.as_ref() == Some(path);
+                let selected = self.explorer.selected.contains(path);
+                let app = cx.entity();
+                let target = path.clone();
+                base.id(("file-row", i)).test_support().pl(px(indent + 20.))
+                    .cursor_pointer()
+                    .when(selected || (active && self.explorer.selected.is_empty()), |s| s.bg(hsla(SELECTED_BG)))
+                    .when(!selected, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
+                    .when(active || selected, |s| s.text_color(hsla(FG_BRIGHT)))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.on_explorer_click(i, event.modifiers(), window, cx)
+                    }))
+                    .child(if is_sas_path(path) { file_icon(15.) } else { file_icon(15.).text_color(hsla(MUTED)) })
+                    .child(label)
+                    .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(0x3794ff))))
+                    .context_menu(move |menu, _, cx| {
+                        let (count, programs) = app.update(cx, |this, cx| {
+                            this.on_explorer_right_click(&target, cx);
+                            let selected = &this.explorer.selected;
+                            (selected.len(), selected.iter().filter(|p| is_sas_path(p)).count())
+                        });
+                        let menu = if programs > 0 {
+                            let label = format!("运行选中的 SAS 程序 ({programs})");
+                            menu.item(menu_item(&app, &label, |this, w, cx| this.run_explorer_selected(w, cx)))
+                        } else {
+                            menu
+                        };
+                        menu.item(menu_item(&app, &format!("在选中文件中查找和替换 ({count})"), |this, w, cx| {
+                            if !this.search.replacing {
+                                this.search.only = Some(this.explorer.selected.clone());
+                                this.search.selection = None;
+                                this.open_workspace_search(true, w, cx);
+                            }
+                        }))
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
     fn render_sidebar(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
-        let header_right: AnyElement = if self.active_view == ActivityView::Projects {
+        let header_right: AnyElement = if self.active_view == ActivityView::Search {
+            self.render_search_actions(cx)
+        } else if self.active_view == ActivityView::Explorer {
+            Button::new("explorer-refresh").xsmall().ghost()
+                .icon(svg_icon(ICON_REFRESH, 15., hsla(FG))).tooltip("刷新文件树")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_files();
+                    cx.notify();
+                })).into_any_element()
+        } else if self.active_view == ActivityView::Projects {
             let save_app = entity.clone();
             let refresh_app = entity.clone();
             h_flex()
@@ -4125,7 +5172,9 @@ impl IdeApp {
             )
             .child(header_right);
 
-        let content: AnyElement = if self.active_view == ActivityView::Projects {
+        let content: AnyElement = if self.active_view == ActivityView::Search {
+            self.render_workspace_search(cx)
+        } else if self.active_view == ActivityView::Projects {
             self.render_projects_sidebar(entity, cx)
         } else if self.active_view == ActivityView::Explorer {
             let ws_name = self
@@ -4133,113 +5182,31 @@ impl IdeApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| self.workspace_dir.display().to_string());
-            let active_path = self.active_tab().and_then(|t| t.path.clone());
-
-            let file_rows: Vec<AnyElement> = self
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, path)| {
-                    let is_active = active_path.as_deref() == Some(path.as_path());
-                    let is_running = self.running_file.as_deref() == Some(path.as_path());
-                    let is_selected = self.explorer_selected.contains(path);
-                    let highlighted = is_active || is_selected;
-                    let name = file_title(path);
-                    let click_app = entity.clone();
-                    let ctx_app = entity.clone();
-                    h_flex()
-                        .id(("file-row", i))
-                        .h(px(22.))
-                        .pl(px(22.))
-                        .pr(px(6.))
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .when(highlighted, |s| s.bg(hsla(SELECTED_BG)))
-                        .when(!highlighted, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
-                        .on_click(move |event, window, cx| {
-                            let mods = event.modifiers();
-                            click_app.update(cx, |this, cx| {
-                                this.on_explorer_click(i, mods, window, cx)
-                            });
-                        })
-                        .child(file_icon(15.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.))
-                                .text_color(hsla(if highlighted { FG_BRIGHT } else { FG }))
-                                .child(name),
-                        )
-                        .when(is_running, |s| {
-                            s.child(loading_icon(("file-spinner", i), 14., hsla(0x3794ff)))
-                        })
-                        .context_menu(move |menu, _window, cx| {
-                            let count = ctx_app.update(cx, |this, cx| {
-                                this.on_explorer_right_click(i, cx);
-                                this.explorer_selected.len()
-                            });
-                            let label = if count > 1 {
-                                format!("运行选中项 ({count})")
-                            } else {
-                                "运行".to_string()
-                            };
-                            let run_app = ctx_app.clone();
-                            menu.item(menu_item(&run_app, &label, |this, w, cx| {
-                                this.run_explorer_selected(w, cx)
-                            }))
-                        })
-                        .into_any_element()
-                })
-                .collect();
-
-            let mut tree = v_flex()
-                .w_full()
-                .pt_0p5()
-                .child(
-                    h_flex()
-                        .h(px(22.))
-                        .px_2()
-                        .gap_1()
-                        .items_center()
-                        .child(svg_icon(ICON_CHEVRON_DOWN, 16., hsla(FG)))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla(FG))
-                                .child(ws_name),
-                        ),
-                );
-            if file_rows.is_empty() {
-                tree = tree.child(
-                    v_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(hsla(MUTED))
-                                .child("目录中没有 .sas 文件"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(hsla(MUTED_DIM))
-                                .child("点击“文件 › 新建 SAS 程序”创建"),
-                        ),
-                );
-            } else {
-                tree = tree.child(
-                    v_flex()
-                        .px_2()
-                        .gap(px(1.))
-                        .children(file_rows),
-                );
-            }
+            let collapsed = self.explorer.collapsed;
+            let tree = v_flex().size_full()
+                .child(h_flex().id("explorer-root").test_support()
+                    .h(px(24.)).flex_none().px_2().gap_1().items_center()
+                    .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.explorer.collapsed = !this.explorer.collapsed;
+                        cx.notify();
+                    }))
+                    .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
+                    .child(div().min_w_0().truncate().text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD).text_color(hsla(FG)).child(ws_name)))
+                .when(!collapsed, |tree| {
+                    let list = uniform_list(
+                        "explorer-tree",
+                        self.explorer.rows.len(),
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|i| this.render_file_row(i, cx)).collect::<Vec<_>>()
+                        }),
+                    ).track_scroll(&self.explorer.scroll).h_full();
+                    tree.child(div().relative().flex_1().min_h_0().overflow_hidden()
+                        .child(list)
+                        .child(div().absolute().top_0().right_0().bottom_0().w(Scrollbar::width())
+                            .child(Scrollbar::vertical(&self.explorer.scroll).viewport_from_layout())))
+                });
             let libraries_section = v_flex()
                 .flex_none()
                 .h(px(226.))
@@ -4257,7 +5224,25 @@ impl IdeApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hsla(FG))
                                 .child("库 (Libraries)"),
-                        ),
+                        )
+                        .child(div().flex_1())
+                        .when(self.refreshing_libraries && !self.libraries.is_empty(), |s| {
+                            s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("刷新中"))
+                        })
+                        .when(!self.refreshing_libraries && self.library_error.is_some() && !self.libraries.is_empty(), |s| {
+                            s.child(div().text_size(px(11.)).text_color(hsla(0xcca700)).child("未更新"))
+                        })
+                        .child(Button::new("libraries-refresh").xsmall().ghost()
+                            .icon(svg_icon(ICON_REFRESH, 15., hsla(FG)))
+                            .tooltip(self.library_error.clone().unwrap_or_else(|| "刷新逻辑库".into()))
+                            .disabled(self.refreshing_libraries || self.status != EngineStatus::Ready)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match this.engine.refresh_libraries() {
+                                    Ok(()) => this.refreshing_libraries = true,
+                                    Err(e) => this.apply_libraries(Err(e)),
+                                }
+                                cx.notify();
+                            }))),
                 )
                 .child(
                     div()
@@ -4272,7 +5257,7 @@ impl IdeApp {
                     div()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scrollbar()
+                        .overflow_hidden()
                         .child(tree),
                 )
                 .child(libraries_section)
@@ -4361,6 +5346,7 @@ impl IdeApp {
             tab_items.push(
                 h_flex()
                     .id(format!("tab-{gid}-{i}"))
+                    .test_support()
                     .relative()
                     .h(px(35.))
                     .px(px(11.))
@@ -4409,6 +5395,15 @@ impl IdeApp {
                             );
                         },
                     ))
+                    .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if event.bounds.contains(&event.event.position)
+                            && matches!(this.tab_drop_target,
+                                Some(TabDropTarget::TabBar { group_id, .. }) if group_id == gid)
+                        {
+                            let target = TabDropTarget::TabBar { group_id: gid, index: i };
+                            this.set_tab_drag_state(None, Some(target), cx);
+                        }
+                    }))
                     .child(if is_dataset {
                         dataset_icon(15.)
                     } else {
@@ -4498,6 +5493,7 @@ impl IdeApp {
         };
 
         let right_controls: Option<AnyElement> = if is_active_group {
+            let can_run = self.active_tab().is_some_and(Tab::is_sas);
             let run_btn = {
                 let app = entity.clone();
                 icon_action(
@@ -4543,7 +5539,7 @@ impl IdeApp {
                 }))
                 .item(menu_item(&e, "运行全部 SAS 程序", |this, w, cx| {
                     this.run_all(w, cx)
-                }))
+                }).disabled(!can_run))
                 .item(menu_item(&e, "清空输出", |this, _, cx| {
                     this.clear_output(cx)
                 }))
@@ -4576,7 +5572,7 @@ impl IdeApp {
                     .h_full()
                     .items_center()
                     .gap_0p5()
-                    .child(run_btn)
+                    .when(can_run, |s| s.child(run_btn))
                     .child(stop_btn)
                     .child(panel_btn)
                     .child(more_btn)
@@ -4625,6 +5621,7 @@ impl IdeApp {
 
         let mut bar = h_flex()
             .id(format!("tab-bar-{gid}"))
+            .test_support()
             .h(px(35.))
             .flex_none()
             .w_full()
@@ -5821,7 +6818,7 @@ impl IdeApp {
                 div()
                     .text_size(px(12.5))
                     .text_color(hsla(MUTED_DIM))
-                    .child("按 Ctrl+N 新建 SAS 程序，或按 Ctrl+O 打开已有文件"),
+                    .child("拖入文件即可打开，或按 Ctrl+N 新建、Ctrl+O 打开"),
             )
             .into_any_element()
     }
@@ -5843,12 +6840,17 @@ impl IdeApp {
         );
         let _ = cx;
         v_flex()
+            .id("empty-workbench")
+            .test_support()
             .flex_1()
             .w_full()
             .h_full()
             .min_w_0()
             .min_h_0()
             .bg(hsla(EDITOR_BG))
+            .when(self.accepts_file_drop(), |s| {
+                s.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(hsla(0x243649)))
+            })
             .child(
                 h_flex()
                     .h(px(35.))
@@ -6024,6 +7026,7 @@ impl IdeApp {
     ) -> AnyElement {
         let gid = group.id;
         let is_active_group = self.active_group().map(|g| g.id).unwrap_or(0) == gid;
+        let tab_count = group.tabs.len();
         let tab_bar = self.render_tab_bar(group, is_active_group, entity, cx);
         let editor_pane = match group.tabs.get(group.active_tab) {
             Some(tab) => self.render_editor_pane(tab, is_active_group, cx),
@@ -6038,12 +7041,13 @@ impl IdeApp {
             .child(editor_pane);
         if let Some(target) = self.tab_drop_target {
             let same_source = self.tab_drag_source.map(|(g, _)| g) == Some(gid);
+            let external = self.tab_drag_source.is_none();
             let preview: Option<AnyElement> = match target {
                 TabDropTarget::Split { group_id, side } if group_id == gid => {
-                    Some(group_drop_preview(Some(side)))
+                    Some(group_drop_preview(Some(side), external))
                 }
                 TabDropTarget::Center { group_id } if group_id == gid && !same_source => {
-                    Some(group_drop_preview(None))
+                    Some(group_drop_preview(None, external))
                 }
                 _ => None,
             };
@@ -6053,6 +7057,7 @@ impl IdeApp {
         }
         v_flex()
             .id(format!("editor-group-{gid}"))
+            .test_support()
             .relative()
             .flex_1()
             .w_full()
@@ -6081,46 +7086,18 @@ impl IdeApp {
                     if !event.bounds.contains(&event.event.position) {
                         return;
                     }
-                    let bounds = event.bounds;
-                    let left = f32::from(bounds.left());
-                    let top = f32::from(bounds.top()) + 35.;
-                    let width = f32::from(bounds.size.width);
-                    let height = f32::from(bounds.size.height) - 35.;
-                    let x = f32::from(event.event.position.x);
-                    let y = f32::from(event.event.position.y);
-                    if width <= 1. || height <= 1. || y < top {
-                        this.set_tab_drag_state(Some(source), None, cx);
-                        return;
-                    }
-                    let rx = ((x - left) / width).clamp(0., 1.);
-                    let ry = ((y - top) / height).clamp(0., 1.);
-                    let edge = 0.26;
-                    let target = if rx < edge {
-                        TabDropTarget::Split {
-                            group_id: gid,
-                            side: DropSide::Left,
-                        }
-                    } else if rx > 1. - edge {
-                        TabDropTarget::Split {
-                            group_id: gid,
-                            side: DropSide::Right,
-                        }
-                    } else if ry < edge {
-                        TabDropTarget::Split {
-                            group_id: gid,
-                            side: DropSide::Up,
-                        }
-                    } else if ry > 1. - edge {
-                        TabDropTarget::Split {
-                            group_id: gid,
-                            side: DropSide::Down,
-                        }
-                    } else {
-                        TabDropTarget::Center { group_id: gid }
-                    };
-                    this.set_tab_drag_state(Some(source), Some(target), cx);
+                    let target = TabDropTarget::in_group(gid, event.bounds, event.event.position);
+                    this.set_tab_drag_state(Some(source), target, cx);
                 },
             ))
+            .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let position = event.event.position;
+                if this.accepts_file_drop() && event.bounds.contains(&position) {
+                    let target = TabDropTarget::in_group(gid, event.bounds, position)
+                        .unwrap_or(TabDropTarget::TabBar { group_id: gid, index: tab_count });
+                    this.set_tab_drag_state(None, Some(target), cx);
+                }
+            }))
             .child(tab_bar)
             .child(pane_wrap)
             .into_any_element()
@@ -6989,7 +7966,9 @@ impl IdeApp {
             .child(div().child("空格: 4"))
             .child(div().child("UTF-8"))
             .child(div().child("LF"))
-            .child(div().child("SAS"))
+            .when_some(self.active_tab().filter(|t| t.is_editor()), |s, tab| {
+                s.child(div().child(if tab.is_sas() { "SAS" } else { "纯文本" }))
+            })
             .child(
                 Icon::new(IconName::Bell)
                     .with_size(px(14.))
@@ -7014,6 +7993,7 @@ impl Render for IdeApp {
             self.dock_drop_target = None;
             self.tab_drop_target = None;
             self.tab_drag_source = None;
+            self.pending_external_paths = None;
             self.split_drag_active = None;
         }
 
@@ -7143,6 +8123,24 @@ impl Render for IdeApp {
             .size_full()
             .bg(hsla(EDITOR_BG))
             .text_color(hsla(FG))
+            // 捕获阶段从窗口到分组再到标签逐层确定落点，只在根节点打开一次。
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                this.set_tab_drag_state(None, None, cx);
+                if this.accepts_file_drop() && !window.has_active_prompt() {
+                    let paths = event.drag(cx);
+                    if this.pending_external_paths.as_ref() != Some(paths) {
+                        this.pending_external_paths = Some(paths.clone());
+                    }
+                } else {
+                    this.pending_external_paths = None;
+                }
+            }))
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                this.pending_external_paths = None;
+                this.set_tab_drag_state(None, None, cx);
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_file_mouse_up_out))
+            .on_drop(cx.listener(Self::on_file_drop))
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp, _: &RunAll, window: &mut Window, cx: &mut Context<IdeApp>| {
@@ -7220,6 +8218,12 @@ impl Render for IdeApp {
                     },
                 ),
             )
+            .on_action(cx.listener(|this, _: &WorkspaceFind, window, cx| {
+                this.open_workspace_search(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceReplace, window, cx| {
+                this.open_workspace_search(true, window, cx);
+            }))
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp,
@@ -7252,6 +8256,755 @@ impl Render for IdeApp {
         if self.iom_open {
             root = root.child(self.render_iom_connect_modal(&entity, cx));
         }
+        if self.search.replacing {
+            root = root.child(div().absolute().top_0().left_0().size_full().occlude());
+        }
         root
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{ActivityView, IdeApp, LibMembers};
+    use crate::sas::engine::{Command, DatasetInfo, EngineEvent, EngineHandle, LibraryInfo};
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AppContext, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent, Modifiers, Pixels,
+        Point, TestAppContext, VisualTestContext, point, px,
+    };
+    use std::{fs, path::Path};
+
+    fn open_workspace<'a>(
+        cx: &'a mut TestAppContext,
+        root: &Path,
+    ) -> (Entity<IdeApp>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::bind_keys(cx);
+        });
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| IdeApp::new(window, cx, Some(root.to_owned())));
+            view = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        (view.unwrap(), cx)
+    }
+
+    fn bounds(cx: &mut VisualTestContext, id: impl Into<ElementId>) -> Bounds<Pixels> {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.find(id).bounds()
+        })
+    }
+
+    fn drop_files(cx: &mut VisualTestContext, position: Point<Pixels>, files: &[&Path]) {
+        let paths = ExternalPaths(files.iter().map(|p| p.to_path_buf()).collect());
+        cx.simulate_event(FileDropEvent::Entered { position, paths });
+        cx.simulate_event(FileDropEvent::Pending { position });
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.run_until_parked();
+        cx.update(|w, cx| w.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn file_drop_opens_external_files_and_reuses_dirty_editor(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("start.sas"), "start;").unwrap();
+        let program = dir.path().join("分析.SAS");
+        let note = dir.path().join("说明 文件.txt");
+        fs::write(&program, "run;").unwrap();
+        fs::write(&note, "原文").unwrap();
+        let (view, cx) = open_workspace(cx, &root);
+        let (commands, _events) = mock_iom(&view, cx);
+        let gid = cx.update(|_, cx| view.read(cx).active_group_id);
+        let center = bounds(cx, format!("editor-group-{gid}")).center();
+        drop_files(cx, center, &[&program, &program, &note]);
+        let editor = cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.workspace_dir, root);
+            let tabs = &app.active_group().unwrap().tabs;
+            assert_eq!(tabs.len(), 3);
+            assert!(tabs[1].is_sas() && !tabs[2].is_sas());
+            assert_eq!(tabs[1].path.as_ref(), Some(&program));
+            assert_eq!(tabs[1].editor().unwrap().read(cx).text().to_string(), "run;");
+            let tab = app.active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&note));
+            let editor = tab.editor().unwrap().clone();
+            // input 逐字发送按键，只做一次选区替换，避免依赖连续输入的撤销分组。
+            w.press("ctrl-a", cx);
+            w.input("改", cx);
+            editor
+        });
+        // 在侧栏放下不复制文件，也不能用磁盘内容覆盖另一路径打开的缓冲区。
+        let sidebar = bounds(cx, "explorer-root").center();
+        let alias = root.join("..").join("说明 文件.txt");
+        drop_files(cx, sidebar, &[&program]);
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).active_tab().unwrap().path.as_ref(), Some(&program));
+        });
+        drop_files(cx, sidebar, &[&alias]);
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.groups.len(), 1);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 3);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty);
+            assert_eq!(tab.editor().unwrap().entity_id(), editor.entity_id());
+            assert_eq!(editor.read(cx).text().to_string(), "改");
+            assert_eq!(fs::read_to_string(&note).unwrap(), "原文");
+            assert!(!root.join("说明 文件.txt").exists());
+            w.press("ctrl-z", cx);
+            assert_eq!(editor.read(cx).text().to_string(), "原文");
+        });
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn file_drop_targets_tabs_and_splits_only_once(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c, d, e, f] = ["a.sas", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]
+            .map(|name| dir.path().join(name));
+        for path in [&a, &b, &c, &d, &e, &f] {
+            fs::write(path, "data").unwrap();
+        }
+        let (view, cx) = open_workspace(cx, dir.path());
+        let left = cx.update(|_, cx| view.read(cx).active_group_id);
+        let group = bounds(cx, format!("editor-group-{left}"));
+        let edge = group.right_center() - point(px(12.), px(0.));
+        drop_files(cx, edge, &[&b, &a, &c]);
+        let right = cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.groups.len(), 2);
+            assert_ne!(app.active_group_id, left);
+            let tabs = &app.active_group().unwrap().tabs;
+            assert_eq!(tabs.len(), 2);
+            assert_eq!(tabs[0].path.as_ref(), Some(&b));
+            assert_eq!(tabs[1].path.as_ref(), Some(&c));
+            app.active_group_id
+        });
+        let tab = bounds(cx, format!("tab-{left}-0")).center();
+        drop_files(cx, tab, &[&d, &e]);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_group_id, left);
+            let tabs = &app.active_group().unwrap().tabs;
+            let names: Vec<_> = tabs.iter().map(|t| t.title.as_str()).collect();
+            assert_eq!(names, ["d.txt", "e.txt", "a.sas"]);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&e));
+        });
+        let bar = bounds(cx, format!("tab-bar-{right}"));
+        drop_files(cx, bar.right_center() - point(px(12.), px(0.)), &[&f]);
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_group_id, right);
+            assert_eq!(app.active_group().unwrap().active_tab, 2);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&f));
+            // 同一个窗口随后仍可以用内部标签拖放跨组移动。
+            w.drag_to(format!("tab-{right}-0"), format!("editor-group-{left}"), cx);
+            let app = view.read(cx);
+            assert_eq!(app.active_group_id, left);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 4);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&b));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn file_drop_skips_bad_files_without_switching_project(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let [bin, invalid, missing, large, valid] = ["a.bin", "b.txt", "gone", "big", "ok.txt"]
+            .map(|name| dir.path().join(name));
+        fs::write(&bin, [0, 1]).unwrap();
+        fs::write(&invalid, [0xff]).unwrap();
+        fs::File::create(&large).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+        fs::write(&valid, "ok").unwrap();
+        let (view, cx) = open_workspace(cx, &root);
+        let gid = cx.update(|w, cx| {
+            w.press("ctrl-a", cx);
+            w.input("draft", cx);
+            assert!(w.last_input_was_keyboard());
+            view.read(cx).active_group_id
+        });
+        let group = bounds(cx, format!("editor-group-{gid}"));
+        let edge = group.left_center() + point(px(12.), px(0.));
+        drop_files(cx, edge, &[dir.path(), &bin, &invalid, &large]);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.groups.len(), 1);
+            assert_eq!(app.workspace_dir, root);
+            assert!(app.active_tab().unwrap().dirty);
+            for message in ["跳过文件夹", "二进制", "UTF-8", "16 MiB"] {
+                assert_eq!(
+                    app.log_lines.iter().filter(|line| line.text.contains(message)).count(), 1,
+                    "应仅提示一次 {message}，实际日志：{:?}", app.log_lines
+                );
+            }
+        });
+        drop_files(cx, group.center(), &[&missing, &valid, &bin]);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&valid));
+            let tabs = &app.active_group().unwrap().tabs;
+            assert_eq!(tabs.len(), 2);
+            assert!(tabs[0].dirty);
+            assert_eq!(tabs[0].editor().unwrap().read(cx).text().to_string(), "draft");
+            assert!(app.log_lines.iter().any(|line| line.text.contains("gone")));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn file_drop_respects_cancel_modals_and_empty_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note.txt");
+        fs::write(&note, "text").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let gid = cx.update(|_, cx| view.read(cx).active_group_id);
+        let position = bounds(cx, format!("editor-group-{gid}")).center();
+        cx.update(|w, cx| w.press("ctrl-a", cx));
+        let paths = ExternalPaths(vec![note.clone()].into());
+        cx.simulate_event(FileDropEvent::Entered { position, paths: paths.clone() });
+        cx.simulate_event(FileDropEvent::Pending { position });
+        cx.update(|_, cx| assert!(view.read(cx).tab_drop_target.is_some()));
+        cx.simulate_event(FileDropEvent::Exited);
+        cx.simulate_event(gpui_kit::MouseUpEvent { position, ..Default::default() });
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).pending_external_paths.is_none());
+            assert!(view.read(cx).tab_drop_target.is_none());
+            assert_eq!(view.read(cx).active_group().unwrap().tabs.len(), 1);
+        });
+        cx.simulate_event(FileDropEvent::Entered { position, paths });
+        cx.simulate_event(FileDropEvent::Submit { position: point(px(-1.), position.y) });
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).pending_external_paths.is_none());
+            view.update(cx, |app, cx| {
+                assert!(app.tab_drop_target.is_none());
+                assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+                app.search.replacing = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+        });
+        drop_files(cx, position, &[&note]);
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+                app.search.replacing = false;
+                app.iom_open = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+        });
+        drop_files(cx, position, &[&note]);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.iom_open);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+            app.iom_open = false;
+            app.close_active_tab(w, cx);
+        }));
+        let empty = bounds(cx, "empty-workbench").center();
+        drop_files(cx, empty, &[&note]);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.groups.len(), 1);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&note));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_tree_expands_refreshes_and_limits_cross_folder_search(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("src").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(root.join("target")).unwrap();
+        let note = nested.join("说明.txt");
+        let program = root.join("A.SAS");
+        fs::write(&note, "needle").unwrap();
+        fs::write(&program, "needle;").unwrap();
+        fs::write(root.join("b.csv"), "needle").unwrap();
+        let (view, cx) = open_workspace(cx, root);
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            let names: Vec<_> = app.explorer.rows.iter().map(|r| super::file_title(&r.path)).collect();
+            assert_eq!(names, ["src", "target", "A.SAS", "b.csv"]);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&program));
+            w.click("explorer-root", cx);
+            assert!(view.read(cx).explorer.collapsed);
+            w.click("explorer-root", cx);
+            w.click(("folder-row", 0usize), cx);
+            w.click(("folder-row", 1usize), cx);
+            let rows = &view.read(cx).explorer.rows;
+            assert_eq!(rows[2].depth, 2);
+            assert_eq!(rows[2].path, note);
+            w.click(("file-row", 2usize), cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            assert!(!tab.is_sas());
+            assert_eq!(tab.path.as_ref(), Some(&note));
+            w.press("f8", cx);
+            w.press("f3", cx);
+            assert!(view.read(cx).running_file.is_none());
+            w.press("ctrl-a", cx);
+            w.input("new needle", cx);
+            w.press("ctrl-s", cx);
+            assert_eq!(fs::read_to_string(&note).unwrap(), "new needle");
+            let shift = Modifiers { shift: true, ..Default::default() };
+            w.click_with_modifiers(("file-row", 4usize), shift, cx);
+            let expected = [note.clone(), program.clone()].into();
+            assert_eq!(view.read(cx).explorer.selected, expected);
+            let extra = nested.join(".hidden");
+            fs::write(&extra, "needle").unwrap();
+            w.click("explorer-refresh", cx);
+            let tree = &view.read(cx).explorer;
+            assert_eq!(tree.rows[2].path, extra);
+            assert_eq!(tree.selected, expected);
+            w.click_with_modifiers(("file-row", 5usize), shift, cx);
+            assert_eq!(view.read(cx).explorer.selected, expected);
+            w.click(("folder-row", 1usize), cx);
+            let tree = &view.read(cx).explorer;
+            assert_eq!(tree.selected, [program.clone()].into());
+            assert!(tree.anchor.is_none());
+            w.click(("folder-row", 1usize), cx);
+            let ctrl = Modifiers { control: true, ..Default::default() };
+            w.click_with_modifiers(("file-row", 3usize), ctrl, cx);
+            assert_eq!(view.read(cx).explorer.selected, expected);
+            w.right_click(("file-row", 3usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(1usize, cx);
+            assert_eq!(view.read(cx).search.only, Some([note, program].into()));
+            w.input("needle", cx);
+            w.press("enter", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert_eq!(view.read(cx).search.results.as_ref().unwrap().files.len(), 2);
+            let next = tempfile::tempdir().unwrap();
+            fs::write(next.path().join("README"), "hello").unwrap();
+            view.update(cx, |app, cx| app.open_project_path(&next.path().to_string_lossy(), w, cx));
+            let app = view.read(cx);
+            assert!(app.sidebar_visible && app.active_view == ActivityView::Explorer);
+            assert!(app.explorer.selected.is_empty() && app.explorer.anchor.is_none());
+            assert_eq!(app.explorer.rows.len(), 1);
+            assert_eq!(app.explorer.rows[0].path, next.path().join("README"));
+            assert!(app.active_tab().unwrap().path.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_tree_skips_binary_edits_and_runs_only_programs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let program = root.join("last.sas");
+        fs::write(root.join("a.bin"), [1, 0, 2]).unwrap();
+        fs::write(root.join("b.txt"), [0xff]).unwrap();
+        fs::write(root.join("c.log"), "plain").unwrap();
+        fs::write(&program, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, root);
+        cx.update(|w, cx| {
+            w.click(("folder-row", 0usize), cx);
+            assert!(matches!(view.read(cx).explorer.rows[1].kind, super::FileKind::Hint("空文件夹")));
+            w.click(("folder-row", 0usize), cx);
+            w.click(("file-row", 1usize), cx);
+            w.click(("file-row", 2usize), cx);
+            assert_eq!(view.read(cx).active_group().unwrap().tabs.len(), 1);
+            w.click(("file-row", 3usize), cx);
+            let ctrl = Modifiers { control: true, ..Default::default() };
+            w.click_with_modifiers(("file-row", 4usize), ctrl, cx);
+            view.update(cx, |app, cx| {
+                app.status = super::EngineStatus::Running;
+                app.run_explorer_selected(w, cx);
+                assert_eq!(app.pending_runs.len(), 1);
+                assert_eq!(app.pending_runs.front(), Some(&program));
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_selection_limits_search_and_resets_on_project_switch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["a.sas", "b.sas", "c.sas"].map(|name| dir.path().join(name));
+        for path in [&a, &b, &c] {
+            fs::write(path, "old;").unwrap();
+        }
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            w.click(("file-row", 0usize), cx);
+            let control = Modifiers {
+                control: true,
+                ..Default::default()
+            };
+            w.click_with_modifiers(("file-row", 2usize), control, cx);
+            w.right_click(("file-row", 2usize), cx);
+        });
+        // GPUI 在右键事件分派结束后才创建菜单。
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(1usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let panel = &view.read(cx).search;
+            assert!(panel.replace_mode);
+            assert_eq!(panel.only, Some([a.clone(), c.clone()].into()));
+            w.input("old", cx);
+            w.press("enter", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert_eq!(view.read(cx).search.rows.len(), 4);
+            w.click("search-fold", cx);
+            assert_eq!(view.read(cx).search.rows.len(), 2);
+            w.click("search-prepare-replace", cx);
+            assert!(view.read(cx).search.confirming);
+            w.press("escape", cx);
+            assert!(!view.read(cx).search.confirming);
+            w.click("search-prepare-replace", cx);
+            w.click("search-confirm", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(a).unwrap(), ";");
+        assert_eq!(fs::read_to_string(b).unwrap(), "old;");
+        assert_eq!(fs::read_to_string(c).unwrap(), ";");
+        cx.update(|w, cx| {
+            assert!(view.read(cx).search.only.is_some());
+            view.update(cx, |app, cx| {
+                app.open_project_path(&next.path().to_string_lossy(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(app.search.only.is_none() && app.search.results.is_none());
+            assert!(app.search.query.read(cx).value().is_empty());
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            w.press("ctrl-f", cx);
+            assert!(editor.read(cx).search_session().open);
+            assert!(!editor.read(cx).search_session().replace_mode);
+            w.press("ctrl-h", cx);
+            assert!(editor.read(cx).search_session().replace_mode);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn search_reuses_dirty_tab_opened_by_another_path(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let path = dir.path().join("draft.sas");
+        fs::write(&path, "saved").unwrap();
+        fs::write(dir.path().join("other.sas"), "draft").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            w.press("ctrl-a", cx);
+            w.input("draft", cx);
+        });
+        cx.update(|w, cx| {
+            let alias = nested.join("..").join("draft.sas");
+            view.update(cx, |app, cx| {
+                app.open_path(alias.clone(), w, cx);
+                assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+                assert!(app.active_tab().unwrap().dirty);
+                let selected = super::workspace_file_path(dir.path(), alias);
+                app.search.only = Some([selected].into());
+            });
+            w.press("ctrl-shift-h", cx);
+            w.input("draft", cx);
+            w.press("enter", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let result = view.read(cx).search.results.as_ref().unwrap();
+            assert_eq!(result.files.len(), 1);
+            assert_eq!(result.files[0].path, path);
+            w.click("search-clear-scope", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).search;
+            assert!(panel.only.is_none());
+            assert_eq!(panel.results.as_ref().unwrap().files.len(), 2);
+            assert_eq!(fs::read_to_string(path).unwrap(), "saved");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn workspace_replace_checks_scope_and_keeps_unsaved_edits(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["a.sas", "b.sas", "c.sas"].map(|name| dir.path().join(name));
+        fs::write(&a, "saved").unwrap();
+        fs::write(&b, "\u{feff}中文\r\nold;\r\n").unwrap();
+        fs::write(&c, "old").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            w.press("ctrl-a", cx);
+            w.input("old draft", cx);
+        });
+        cx.update(|w, cx| {
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+            w.press("ctrl-shift-f", cx);
+            assert!(view.read(cx).active_view == ActivityView::Search);
+            assert!(!view.read(cx).search.replace_mode);
+            w.input("old", cx);
+            w.press("enter", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert_eq!(view.read(cx).search.rows.len(), 6);
+            w.click(("search-hit", 3usize), cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&b));
+            assert_eq!(tab.editor().unwrap().read(cx).selected_text().to_string(), "old");
+            w.press("ctrl-shift-h", cx);
+            let panel = &view.read(cx).search;
+            assert!(panel.replace_mode);
+            w.click(("input", panel.replacement.entity_id()), cx);
+            w.input("new", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.click("search-select-all", cx);
+            assert!(!view.read(cx).search.is_checked(&a));
+            w.click("search-prepare-replace", cx);
+            assert!(!view.read(cx).search.confirming);
+            w.click(("search-check", 0usize), cx);
+            w.click(("search-check", 1usize), cx);
+            assert!(!view.read(cx).search.is_checked(&c));
+            w.click("search-prepare-replace", cx);
+            assert!(view.read(cx).search.confirming);
+            assert_eq!(fs::read_to_string(&b).unwrap(), "\u{feff}中文\r\nold;\r\n");
+            w.click("search-cancel", cx);
+            assert!(!view.read(cx).search.confirming);
+            w.click("search-prepare-replace", cx);
+            w.click("search-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.search.message, "已替换 2 个文件中的 2 处，其中 1 个待保存");
+            assert_eq!(app.search.rows.len(), 2);
+            assert!(!app.search.is_checked(&c));
+            let tab = app.active_tab().unwrap();
+            assert!(!tab.dirty);
+            let expected = "\u{feff}中文\r\nnew;\r\n";
+            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), expected);
+            assert_eq!(fs::read_to_string(&b).unwrap(), expected);
+            assert_eq!(fs::read_to_string(&c).unwrap(), "old");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "saved");
+            view.update(cx, |app, cx| app.open_path(a.clone(), w, cx));
+            let tab = view.read(cx).active_tab().unwrap();
+            assert!(tab.dirty);
+            let editor = tab.editor().unwrap().clone();
+            assert_eq!(editor.read(cx).text().to_string(), "new draft");
+            w.press("ctrl-z", cx);
+            assert_eq!(editor.read(cx).text().to_string(), "old draft");
+        });
+    }
+
+    fn mock_iom(
+        view: &Entity<IdeApp>,
+        cx: &mut VisualTestContext,
+    ) -> (std::sync::mpsc::Receiver<Command>, async_channel::Sender<EngineEvent>) {
+        let (engine, commands, events) = EngineHandle::channels();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.engine = engine;
+                app.spawn_engine_listener(w, cx);
+            });
+        });
+        (commands, events)
+    }
+
+    fn libs(names: &[&str]) -> Vec<LibraryInfo> {
+        names.iter().map(|&name| LibraryInfo { name: name.into() }).collect()
+    }
+
+    #[gpui_kit::test]
+    fn libraries_follow_libname_and_reload_expanded_members(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        events.try_send(EngineEvent::WorkspaceReady {
+            info: "mock IOM".into(),
+            libraries: Ok(libs(&["SASHELP", "WORK"])),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(("library-row", 0usize), cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "SASHELP"));
+            assert!(matches!(view.read(cx).library_members["SASHELP"], LibMembers::Loading));
+        });
+        let class = DatasetInfo {
+            lib: "SASHELP".into(), name: "CLASS".into(), nobs: 19, nvar: 5, ..Default::default()
+        };
+        events.try_send(EngineEvent::LibraryMembers {
+            lib: "SASHELP".into(), result: Ok(vec![class]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("library-dataset-row", 1usize)).is_some());
+            w.click(("library-row", 0usize), cx);
+            w.click(("library-row", 1usize), cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "WORK"));
+        });
+        events.try_send(EngineEvent::LibraryMembers { lib: "WORK".into(), result: Ok(vec![]) }).unwrap();
+        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: "NOTE: Libref RAWDATA1 was successfully assigned.".into(),
+            listing: "user output".into(),
+            elapsed: std::time::Duration::from_millis(42),
+            datasets: Ok(vec![]),
+            libraries: Ok(libs(&["RAWDATA1", "SASHELP", "WORK"])),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.libraries[0].name, "RAWDATA1");
+            assert_eq!(app.expanded_libs, ["WORK"]);
+            assert_eq!(app.library_members.len(), 1);
+            assert!(matches!(app.library_members["WORK"], LibMembers::Loading));
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "WORK"));
+            assert_eq!(app.listing_lines, ["user output"]);
+            assert_eq!((app.summary.errors, app.summary.notes), (0, 1));
+            assert_eq!(app.last_elapsed_ms, Some(42));
+            w.render_frame(cx);
+            w.click(("library-row", 0usize), cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "RAWDATA1"));
+            w.click("libraries-refresh", cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::RefreshLibraries)));
+            assert!(view.read(cx).refreshing_libraries);
+        });
+        events.try_send(EngineEvent::LibrariesRefreshed(Ok(libs(&["WORK"])))).unwrap();
+        events.try_send(EngineEvent::LibraryMembers { lib: "RAWDATA1".into(), result: Ok(vec![]) }).unwrap();
+        events.try_send(EngineEvent::LibraryMembers { lib: "WORK".into(), result: Ok(vec![]) }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(!app.refreshing_libraries);
+            assert_eq!(app.expanded_libs, ["WORK"]);
+            assert!(!app.library_members.contains_key("RAWDATA1"));
+            assert!(matches!(&app.library_rows()[1], super::LibraryRow::Hint { text } if text == "（空库）"));
+            w.render_frame(cx);
+            w.click("libraries-refresh", cx);
+            assert!(view.read(cx).refreshing_libraries);
+        });
+        events.try_send(EngineEvent::Stopped).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.refreshing_libraries && app.libraries.is_empty());
+            assert!(app.library_members.is_empty());
+            assert!(matches!(app.status, super::EngineStatus::Failed(_)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn libraries_keep_same_session_on_error_and_reset_on_reconnect(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.sas"), "saved").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let ds = DatasetInfo {
+            lib: "RAWDATA1".into(), name: "AE".into(), updated: true, ..Default::default()
+        };
+        events.try_send(EngineEvent::WorkspaceReady {
+            info: "mock IOM".into(), libraries: Ok(libs(&["RAWDATA1"])),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.press("ctrl-a", cx);
+            w.input("draft", cx);
+            w.click(("library-row", 0usize), cx);
+        });
+        events.try_send(EngineEvent::LibraryMembers {
+            lib: "RAWDATA1".into(), result: Ok(vec![ds.clone()]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(("library-dataset-row", 1usize), cx);
+            assert!(view.read(cx).active_tab().unwrap().is_dataset());
+            w.click("libraries-refresh", cx);
+            assert!(view.read(cx).refreshing_libraries);
+        });
+        events.try_send(EngineEvent::LibrariesRefreshed(Err("模拟刷新失败".into()))).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(!app.refreshing_libraries);
+            assert_eq!(app.libraries[0].name, "RAWDATA1");
+            assert!(matches!(&app.library_members["RAWDATA1"], LibMembers::Ready(v) if v[0].name == "AE"));
+            assert_eq!(app.library_error.as_deref(), Some("模拟刷新失败"));
+            let warning = app.log_lines.last().unwrap();
+            assert_eq!(warning.kind, super::LogKind::Warning);
+            assert!(warning.text.contains("刷新逻辑库失败：模拟刷新失败"));
+            w.render_frame(cx);
+            w.click("libraries-refresh", cx);
+        });
+        events.try_send(EngineEvent::LibrariesRefreshed(Ok(libs(&["RAWDATA1"])))).unwrap();
+        events.try_send(EngineEvent::LibraryMembers {
+            lib: "RAWDATA1".into(), result: Err("权限不足".into()),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.library_error.is_none());
+            assert!(matches!(&app.library_rows()[1], super::LibraryRow::Hint { text } if text.contains("权限不足")));
+        });
+        events.try_send(EngineEvent::RunFinished {
+            log: "NOTE: OK".into(), listing: String::new(), elapsed: Default::default(),
+            datasets: Ok(vec![ds]), libraries: Ok(libs(&["RAWDATA1"])),
+        }).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: "NOTE: OK".into(), listing: String::new(), elapsed: Default::default(),
+            datasets: Err("VTABLE failed".into()), libraries: Err("VLIBNAM failed".into()),
+        }).unwrap();
+        events.try_send(EngineEvent::ConnectFailed {
+            error: "连接失败".into(), still_connected: Some("mock IOM".into()),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.libraries[0].name, "RAWDATA1");
+            assert_eq!(app.datasets[0].name, "AE");
+            assert!(!app.datasets[0].updated);
+            assert_eq!((app.summary.errors, app.summary.warnings), (0, 0));
+            assert!(app.log_lines.iter().any(|l| l.text.contains("VTABLE failed")));
+        });
+        events.try_send(EngineEvent::WorkspaceReady {
+            info: "new IOM".into(), libraries: Err("新会话查询失败".into()),
+        }).unwrap();
+        events.try_send(EngineEvent::LibraryMembers { lib: "RAWDATA1".into(), result: Ok(vec![]) }).unwrap();
+        cx.run_until_parked();
+        drop(commands);
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(app.libraries.is_empty() && app.library_members.is_empty());
+            assert!(app.expanded_libs.is_empty() && app.datasets.is_empty());
+            assert_eq!(app.library_error.as_deref(), Some("新会话查询失败"));
+            assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty);
+            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), "draft");
+            w.render_frame(cx);
+            w.click("libraries-refresh", cx);
+            assert_eq!(view.read(cx).library_error.as_deref(), Some("SAS 引擎已停止"));
+            assert!(!view.read(cx).refreshing_libraries);
+        });
     }
 }
