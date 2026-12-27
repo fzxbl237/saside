@@ -2,14 +2,18 @@
 
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::VARIANT_BOOL;
+use windows::Win32::Foundation::{DISP_E_PARAMNOTFOUND, VARIANT_BOOL};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance,
     CoInitializeEx, CoUninitialize, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
-    DISPPARAMS, EXCEPINFO, IDispatch,
+    DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO, IDispatch,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0_0, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_I4, VT_UNKNOWN, VariantClear,
+    VARIANT, VARIANT_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_ERROR, VT_I4,
+    VT_NULL, VT_UNKNOWN, VT_VARIANT, VariantClear, VariantToBoolean, VariantToInt32,
 };
 use windows::core::{BSTR, GUID, IUnknown, Interface as _, PCWSTR};
 
@@ -57,6 +61,15 @@ impl Var {
         v
     }
 
+    /// 跳过位于参数列表中间的可选实参，不能用 VT_EMPTY 代替。
+    pub fn missing() -> Self {
+        let mut v = Self::zeroed();
+        let inner = v.raw();
+        inner.vt = VT_ERROR;
+        inner.Anonymous.scode = DISP_E_PARAMNOTFOUND.0;
+        v
+    }
+
     pub fn boolean(value: bool) -> Self {
         let mut v = Self::zeroed();
         let inner = v.raw();
@@ -87,6 +100,8 @@ impl Var {
         let vt = inner.vt.0;
         if vt == VT_I4.0 {
             Self::i4(unsafe { inner.Anonymous.lVal })
+        } else if vt == VT_ERROR.0 && unsafe { inner.Anonymous.scode } == DISP_E_PARAMNOTFOUND.0 {
+            Self::missing()
         } else if vt == VT_BOOL.0 {
             Self::boolean(unsafe { inner.Anonymous.boolVal.0 != 0 })
         } else if vt == VT_BSTR.0 {
@@ -120,6 +135,52 @@ impl Var {
             }
             Some(String::from_utf16_lossy(&inner.Anonymous.bstrVal))
         }
+    }
+
+    pub fn as_i32(&self) -> Result<i32, String> {
+        unsafe { VariantToInt32(&self.0) }.map_err(|e| format!("无法读取 COM 整数: {e}"))
+    }
+
+    pub fn as_bool(&self) -> Result<bool, String> {
+        unsafe { VariantToBoolean(&self.0) }.map(|v| v.as_bool())
+            .map_err(|e| format!("无法读取 COM 布尔值: {e}"))
+    }
+
+    /// ADO GetRows 返回二维 SAFEARRAY(VARIANT)，第一维是列，第二维是行。
+    pub fn formatted_rows(&self, columns: usize, max_rows: usize) -> Result<Vec<Vec<String>>, String> {
+        let inner = unsafe { &self.0.Anonymous.Anonymous };
+        if inner.vt.0 != (VT_ARRAY.0 | VT_VARIANT.0) {
+            return Err(format!("GetRows 未返回行集 (VT={})", inner.vt.0));
+        }
+        // 数组由 self 持有，SafeArrayGetElement 复制的每个 VARIANT 由局部 Var 释放。
+        let array = unsafe { inner.Anonymous.parray };
+        if array.is_null() || unsafe { SafeArrayGetDim(array) } != 2 {
+            return Err("GetRows 返回的行集维度不正确".into());
+        }
+        let bounds = |dim| -> windows::core::Result<_> {
+            unsafe { Ok(SafeArrayGetLBound(array, dim)?..=SafeArrayGetUBound(array, dim)?) }
+        };
+        let fields = bounds(1).map_err(|e| format!("无法读取列范围: {e}"))?;
+        let records = bounds(2).map_err(|e| format!("无法读取行范围: {e}"))?;
+        if fields.clone().count() != columns || records.is_empty() || records.clone().count() > max_rows {
+            return Err("GetRows 返回的行数或列数与请求不符".into());
+        }
+        let mut rows = Vec::new();
+        for r in records {
+            let mut row = Vec::with_capacity(columns);
+            for c in fields.clone() {
+                let mut cell = Var::zeroed();
+                unsafe { SafeArrayGetElement(array, [c, r].as_ptr(), (&raw mut cell.0).cast()) }
+                    .map_err(|e| format!("读取单元格失败: {e}"))?;
+                match unsafe { cell.0.Anonymous.Anonymous.vt } {
+                    VT_NULL | VT_EMPTY => row.push(String::new()),
+                    VT_BSTR => row.push(cell.as_bstr().unwrap()),
+                    vt => return Err(format!("SAS 未返回格式化文本 (VT={})", vt.0)),
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     pub fn as_dispatch(&self) -> Result<IDispatch, String> {
@@ -265,8 +326,9 @@ pub fn get_property(obj: &IDispatch, name: &str) -> Result<Var, String> {
     invoke_raw(obj, name, DISPATCH_PROPERTYGET, &[])
 }
 
-pub fn put_property(obj: &IDispatch, name: &str, value: Var) -> Result<(), String> {
+pub fn put_property(obj: &IDispatch, name: &str, mut value: Var) -> Result<(), String> {
     let id = dispid(obj, name)?;
+    let flags = if value.raw().vt == VT_DISPATCH { DISPATCH_PROPERTYPUTREF } else { DISPATCH_PROPERTYPUT };
     let mut argv = [value];
     let mut named = DISPID_PROPERTYPUT;
     let params = DISPPARAMS {
@@ -283,7 +345,7 @@ pub fn put_property(obj: &IDispatch, name: &str, value: Var) -> Result<(), Strin
             id,
             &null_guid,
             0,
-            DISPATCH_PROPERTYPUT,
+            flags,
             &params,
             Some(&mut result.0),
             Some(&mut excep),
@@ -306,4 +368,37 @@ pub fn put_property(obj: &IDispatch, name: &str, value: Var) -> Result<(), Strin
 
 pub fn call_method(obj: &IDispatch, name: &str, args: &[Var]) -> Result<Var, String> {
     invoke_raw(obj, name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::SAFEARRAYBOUND;
+    use windows::Win32::System::Ole::{SafeArrayCreate, SafeArrayPutElement};
+
+    #[test]
+    fn formatted_rows_keep_column_order_and_reject_raw_numbers() {
+        let bounds = [
+            SAFEARRAYBOUND { cElements: 3, lLbound: 0 },
+            SAFEARRAYBOUND { cElements: 2, lLbound: 0 },
+        ];
+        let array = unsafe { SafeArrayCreate(VT_VARIANT, 2, bounds.as_ptr()) };
+        assert!(!array.is_null());
+        let mut page = Var::zeroed();
+        page.raw().vt = VT_ARRAY | VT_VARIANT;
+        page.raw().Anonymous.parray = array;
+        let put = |index: [i32; 2], value: Var| {
+            unsafe { SafeArrayPutElement(array, index.as_ptr(), (&raw const value.0).cast()) }.unwrap();
+        };
+        put([0, 0], Var::bstr("01JAN2026"));
+        put([2, 0], Var::bstr("中文,\"值\"\r\n下一行"));
+        put([1, 1], Var::bstr("001"));
+        let rows = page.formatted_rows(3, 2).unwrap();
+        assert_eq!(rows[0], ["01JAN2026", "", "中文,\"值\"\r\n下一行"]);
+        assert_eq!(rows[1], ["", "001", ""]);
+        assert!(page.formatted_rows(2, 2).is_err());
+        assert!(page.formatted_rows(3, 1).is_err());
+        put([1, 1], Var::i4(1));
+        assert!(page.formatted_rows(3, 2).is_err());
+    }
 }

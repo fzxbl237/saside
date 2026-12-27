@@ -1,7 +1,6 @@
 //! 在独立 STA 线程上托管 SAS 9.4 工作区（经 COM 对象管理器），
 //! 并通过通道与 UI 线程通信。
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -287,7 +286,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         }
                     }
                     let Some(w) = ws.as_ref() else { continue };
-                    let result = export_dataset(&w.language, &lib, &name, max_rows);
+                    let result = read_dataset(&w.workspace, &lib, &name, max_rows);
                     let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded { lib, name, result });
                 }
                 Command::RefreshLibraries => {
@@ -452,14 +451,6 @@ fn call_retry(language: &IDispatch, method: &str, timeout_ms: i32) -> Result<Str
         }
     }
     Err(last_err)
-}
-
-fn temp_file(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("saside-{}-{}.csv", tag, std::process::id()))
-}
-
-fn sas_quote(s: &str) -> String {
-    s.replace('\'', "''")
 }
 
 fn valid_sas_name(s: &str) -> bool {
@@ -693,30 +684,9 @@ fn refresh_datasets(
     Ok(out)
 }
 
-fn first_error_line(log: &str) -> String {
-    let mut lines = Vec::new();
-    for line in log.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if t.to_ascii_uppercase().starts_with("ERROR") || t.starts_with("错误") {
-            lines.push(t.to_string());
-            if lines.len() >= 2 {
-                break;
-            }
-        }
-    }
-    if lines.is_empty() {
-        "数据集不存在或无法读取".to_string()
-    } else {
-        lines.join(" ")
-    }
-}
-
-/// 通过 PROC EXPORT 把数据集前 max_rows 行导出为临时 CSV，再读入内存供表格展示。
-fn export_dataset(
-    language: &IDispatch,
+/// 绑定现有 IOM 工作区，复用用户的库分配、WORK 和格式目录，不要求共享文件系统。
+fn read_dataset(
+    workspace: &IDispatch,
     lib: &str,
     name: &str,
     max_rows: u64,
@@ -724,92 +694,70 @@ fn export_dataset(
     if !valid_sas_name(lib) || !valid_sas_name(name) {
         return Err(format!("无效的数据集名称: {lib}.{name}"));
     }
-    let path = temp_file("data");
-    let _ = std::fs::remove_file(&path);
-    let limit = max_rows.max(1);
-    let code = format!(
-        "proc export data={lib}.{name}(obs={limit}) outfile='{p}' dbms=csv replace; run;",
-        p = sas_quote(&path.to_string_lossy())
-    );
-    if let Err(e) = com::call_method(language, "Submit", &[Var::bstr(&code)]) {
-        let _ = std::fs::remove_file(&path);
-        return Err(format!("导出数据集 {lib}.{name} 失败: {e}"));
-    }
-    let (log, _listing) = collect_output(language);
-    let bytes = std::fs::read(&path).map_err(|_| {
-        format!("无法打开数据集 {lib}.{name}: {}", first_error_line(&log))
-    })?;
-    let _ = std::fs::remove_file(&path);
-    if bytes.is_empty() {
-        return Err(format!("数据集 {lib}.{name} 导出失败: {}", first_error_line(&log)));
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut rows = parse_csv(&text);
-    if rows.is_empty() {
-        return Err(format!("数据集 {lib}.{name} 导出失败: 输出为空"));
-    }
-    let columns = rows.remove(0);
-    Ok(DatasetPayload { columns, rows })
+    let id = com::get_property(workspace, "UniqueIdentifier")?.as_bstr()
+        .filter(|s| !s.is_empty()).ok_or("无法获取 SAS 工作区标识")?;
+    let keeper = com::create_dispatch("SASObjectManager.ObjectKeeper")?;
+    com::call_method(&keeper, "AddObject", &[Var::i4(1), Var::bstr(&id), Var::dispatch(workspace)])?;
+    let table = format!("{lib}.{name}");
+    let result = read_iom_table(&id, &table, max_rows);
+    let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
+    result.map_err(|e| format!("读取数据集 {table} 失败: {e}"))
 }
 
-/// 极简 RFC4180 CSV 解析：支持引号字段、转义双引号、字段内逗号与换行、CRLF/LF。
-fn parse_csv(text: &str) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut at_field_start = true;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(c);
-            }
-        } else {
-            match c {
-                '"' if at_field_start => {
-                    in_quotes = true;
-                    at_field_start = false;
-                }
-                ',' => {
-                    row.push(std::mem::take(&mut field));
-                    at_field_start = true;
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut row));
-                    at_field_start = true;
-                }
-                '\n' => {
-                    row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut row));
-                    at_field_start = true;
-                }
-                _ => {
-                    field.push(c);
-                    at_field_start = false;
-                }
-            }
-        }
+fn read_iom_table(id: &str, table: &str, max_rows: u64) -> Result<DatasetPayload, String> {
+    let connection = com::create_dispatch("ADODB.Connection")?;
+    let source = format!("Provider=SAS.IOMProvider.1;SAS Workspace ID={id}");
+    com::call_method(&connection, "Open", &[Var::bstr(&source)])
+        .map_err(|e| format!("无法连接当前工作区，请检查 64 位 SAS IOM OLE DB 提供程序: {e}"))?;
+    let result = read_formatted_table(&connection, table, max_rows);
+    let _ = com::call_method(&connection, "Close", &[]);
+    result
+}
+
+fn read_formatted_table(
+    connection: &IDispatch,
+    table: &str,
+    max_rows: u64,
+) -> Result<DatasetPayload, String> {
+    const AD_OPEN_FORWARD_ONLY: i32 = 0;
+    const AD_LOCK_READ_ONLY: i32 = 1;
+    const AD_CMD_TABLE_DIRECT: i32 = 512;
+    let rs = com::create_dispatch("ADODB.Recordset")?;
+    com::put_property(&rs, "ActiveConnection", Var::dispatch(connection))?;
+    let props = com::get_property(&rs, "Properties")?.as_dispatch()?;
+    let formats = com::call_method(&props, "Item", &[Var::bstr("SAS Formats")])?.as_dispatch()?;
+    com::put_property(&formats, "Value", Var::bstr("_ALL_"))?;
+    // Open 时再次传入连接会重置 SAS Formats，导致日期和自定义格式退回到原始值。
+    com::call_method(&rs, "Open", &[
+        Var::bstr(table), Var::missing(), Var::i4(AD_OPEN_FORWARD_ONLY),
+        Var::i4(AD_LOCK_READ_ONLY), Var::i4(AD_CMD_TABLE_DIRECT),
+    ])?;
+    let result = read_recordset(&rs, max_rows);
+    let _ = com::call_method(&rs, "Close", &[]);
+    result
+}
+
+fn read_recordset(rs: &IDispatch, max_rows: u64) -> Result<DatasetPayload, String> {
+    let fields = com::get_property(rs, "Fields")?.as_dispatch()?;
+    let count = com::get_property(&fields, "Count")?.as_i32()?;
+    if count <= 0 {
+        return Err("数据集没有可读取的变量".into());
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+    let mut columns = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let field = com::call_method(&fields, "Item", &[Var::i4(i)])?.as_dispatch()?;
+        columns.push(com::get_property(&field, "Name")?.as_bstr().ok_or("无法读取变量名")?);
     }
-    while rows.last().map(|r| r.len() == 1 && r[0].is_empty()).unwrap_or(false) {
-        rows.pop();
+    // 宽表缩小批次；空表只返回列名，不对 EOF 调用 GetRows。
+    let batch = (32_768 / columns.len()).clamp(1, 512);
+    let limit = usize::try_from(max_rows).unwrap_or(usize::MAX);
+    let mut rows = Vec::new();
+    while rows.len() < limit && !com::get_property(rs, "EOF")?.as_bool()? {
+        let n = batch.min(limit - rows.len());
+        let page = com::call_method(rs, "GetRows", &[Var::i4(n as i32)])?;
+        rows.extend(page.formatted_rows(columns.len(), n)?);
     }
-    rows
+    Ok(DatasetPayload { columns, rows })
 }
 
 /// 无界面自检：启动工作区、提交一段 SAS 代码并打印日志/结果，返回进程退出码。
@@ -894,6 +842,85 @@ mod tests {
         assert_eq!(user_code_arg(&with_bom).as_bstr().unwrap(), code);
         assert_eq!(user_code_arg(code).as_bstr().unwrap(), code);
         assert_eq!(user_code_arg("\u{feff}").as_bstr().unwrap(), "");
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区和 64 位 SAS IOM Provider"]
+    fn iom_preview_reads_formatted_work_tables() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+        });
+        match next() {
+            EngineEvent::WorkspaceReady { .. } => {}
+            event => panic!("{event:?}"),
+        }
+        engine.submit(r#"
+            options missing=' ' validvarname=upcase;
+            proc format;
+                value status 1='Yes' .='Unknown';
+                value $group 'A'='甲组';
+            run;
+            data work.preview;
+                length note $80;
+                do seq=1 to 1025;
+                    day='03mar2023'd; amount=1234.5; flag=1; arm='A';
+                    note='中文,"abc"'||'0D0A'x||'end';
+                    if seq=2 then call missing(day,amount,flag,note);
+                    output;
+                end;
+                format seq z5. day yymmdd10. amount comma12.2 flag status. arm $group.;
+            run;
+            data work.blank; set work.preview(obs=0); run;
+            data work.wide;
+                array v[80] v1-v80;
+                format v1-v80 z6.;
+                do seq=1 to 2710;
+                    do idx=1 to dim(v);
+                        v[idx]=seq*100+idx;
+                    end;
+                    output;
+                end;
+                drop idx;
+            run;
+        "#.into());
+        assert!(matches!(next(), EngineEvent::RunStarted));
+        match next() {
+            EngineEvent::RunFinished { datasets, log, .. } => assert!(datasets.is_ok(), "{log}"),
+            event => panic!("{event:?}"),
+        }
+        let load = |name, limit| {
+            engine.load_dataset("WORK", name, limit);
+            match next() {
+                EngineEvent::DatasetLoaded { result, .. } => result,
+                event => panic!("{event:?}"),
+            }
+        };
+        let data = load("PREVIEW", 1024).unwrap();
+        assert_eq!(data.columns, ["NOTE", "SEQ", "DAY", "AMOUNT", "FLAG", "ARM"]);
+        assert_eq!(data.rows.len(), 1024);
+        assert_eq!(data.rows[0], ["中文,\"abc\"\r\nend", "00001", "2023-03-03", "1,234.50", "Yes", "甲组"]);
+        assert_eq!(data.rows[1], ["", "00002", "", "", "Unknown", "甲组"]);
+        assert_eq!(data.rows[1023][1], "01024");
+        assert!(load("NOT_FOUND", 1).is_err());
+        let empty = load("BLANK", 10).unwrap();
+        assert_eq!(empty.columns, data.columns);
+        assert!(empty.rows.is_empty());
+        let all = load("PREVIEW", 50_000).unwrap();
+        assert_eq!(all.rows.len(), 1025);
+        assert_eq!(all.rows[1024][1], "01025");
+        let wide = load("WIDE", 50_000).unwrap();
+        assert_eq!((wide.rows.len(), wide.columns.len()), (2710, 81));
+        for (i, row) in wide.rows.iter().enumerate() {
+            assert_eq!(row[0], format!("{:06}", (i + 1) * 100 + 1));
+            assert_eq!(row[79], format!("{:06}", (i + 1) * 100 + 80));
+            assert_eq!(row[80], (i + 1).to_string());
+        }
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
     }
 
     #[test]
