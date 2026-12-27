@@ -1129,6 +1129,11 @@ struct LogSelection {
 }
 
 impl LogSelection {
+    fn stop_drag(&mut self) {
+        self.drag = None;
+        self.edge_since = None;
+    }
+
     fn ordered(&self) -> (LogPoint, LogPoint) {
         (self.anchor.min(self.head), self.anchor.max(self.head))
     }
@@ -7485,10 +7490,13 @@ impl IdeApp {
             return self.log_end();
         };
         let x = pos.x - bounds.left() - px(LOG_PADDING);
-        let byte = if pos.y < bounds.top() || x <= px(0.) {
+        // 拖出上下边缘时优先选到行首或行尾，不受左右内边距影响。
+        let byte = if pos.y < bounds.top() {
             0
         } else if pos.y >= bounds.bottom() || pos.x >= bounds.right() {
             line.text.len()
+        } else if x <= px(0.) || line.text.is_empty() {
+            0
         } else {
             // 与可见行使用同一字体排版，不能用固定列宽推算中文的字节偏移。
             let run = TextRun {
@@ -7551,8 +7559,7 @@ impl IdeApp {
     fn update_log_drag(&mut self, window: &Window, cx: &App) {
         let Some(pos) = self.log_selection.drag else { return };
         if !self.panel_visible || self.bottom_tab != BottomTab::Log || !self.log_focus.is_focused(window) {
-            self.log_selection.drag = None;
-            self.log_selection.edge_since = None;
+            self.log_selection.stop_drag();
             return;
         }
         let scroll = &self.log_scroll.0.borrow().base_handle;
@@ -7586,7 +7593,11 @@ impl IdeApp {
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                 if phase.capture() && app.read(cx).log_selection.drag.is_some() {
                     app.update(cx, |this, cx| {
-                        this.log_selection.drag = event.dragging().then_some(event.position);
+                        if event.dragging() && !cx.has_active_drag() {
+                            this.log_selection.drag = Some(event.position);
+                        } else {
+                            this.log_selection.stop_drag();
+                        }
                         cx.notify();
                     });
                 }
@@ -7595,8 +7606,7 @@ impl IdeApp {
                 if phase.capture() && event.button == MouseButton::Left && view.read(cx).log_selection.drag.is_some() {
                     view.update(cx, |this, cx| {
                         this.log_selection.head = this.log_point(event.position, window, cx);
-                        this.log_selection.drag = None;
-                        this.log_selection.edge_since = None;
+                        this.log_selection.stop_drag();
                         cx.notify();
                     });
                 }
@@ -8590,7 +8600,12 @@ mod search_tests {
     }
 
     fn scroll_log(cx: &mut VisualTestContext, position: Point<Pixels>, delta: ScrollDelta) {
-        cx.simulate_event(ScrollEvent { position, delta, ..Default::default() });
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta,
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
         cx.update(|w, cx| w.render_frame(cx));
     }
 
@@ -8611,14 +8626,182 @@ mod search_tests {
         let end = bounds.origin + point(px(220.), px(45.));
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
-        for _ in 0..4 {
+        for row in [8, 14, 20, 26] {
             scroll_log(cx, end, ScrollDelta::Pixels(point(px(0.), px(-108.))));
+            // 松键也会重新命中终点，必须在松键前检查每次滚动后的高亮范围。
+            cx.update(|_, cx| {
+                let app = view.read(cx);
+                let sel = &app.log_selection;
+                assert_eq!(sel.drag, Some(end));
+                assert_eq!((sel.anchor.row, sel.anchor.byte), (0, 0));
+                assert_eq!((sel.head.row, sel.head.byte), (row, lines[row].len()));
+                assert_eq!(sel.row_range(row, lines[row].len()), Some((0..lines[row].len(), false)));
+                assert_eq!(sel.row_range(5, 0), Some((0..0, true)));
+                assert_eq!(sel.text(&app.log_lines), lines[..=row].join("\n"));
+            });
         }
         cx.update(|_, cx| {
             assert_eq!(view.read(cx).log_scroll.0.borrow().base_handle.offset().y, px(-432.));
         });
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         assert_eq!(copy_text(cx), Some(lines[..=26].join("\n")));
+        scroll_log(cx, end, ScrollDelta::Lines(point(0., 3.)));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.log_selection.drag.is_none());
+            assert!(app.log_scroll.0.borrow().base_handle.offset().y > px(-432.));
+            assert_eq!(app.log_selection.text(&app.log_lines), lines[..=26].join("\n"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn log_selection_reverses_across_anchor_with_wheel_only(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (bounds, lines) = log_fixture(&view, cx);
+        let pos = bounds.origin + point(px(12.), px(9.));
+        scroll_log(cx, pos, ScrollDelta::Pixels(point(px(0.), px(-720.))));
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        // 直接滚轮：从第 40 行往上选，缩回锚点，再越过锚点往下选。
+        for (dy, row) in [(432., 16), (-432., 40), (-432., 64)] {
+            scroll_log(cx, pos, ScrollDelta::Pixels(point(px(0.), px(dy))));
+            cx.update(|_, cx| {
+                let app = view.read(cx);
+                let sel = &app.log_selection;
+                assert_eq!((sel.anchor.row, sel.head.row), (40, row));
+                let expected = lines[row.min(40)..row.max(40)].iter()
+                    .map(|s| format!("{s}\n")).collect::<String>();
+                assert_eq!(sel.text(&app.log_lines), expected);
+            });
+        }
+        scroll_log(cx, pos, ScrollDelta::Lines(point(0., 100.)));
+        cx.update(|_, cx| assert_eq!(view.read(cx).log_selection.head.row, 0));
+        cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+        assert_eq!(copy_text(cx), Some(format!("{}\n", lines[..40].join("\n"))));
+    }
+
+    #[gpui_kit::test]
+    fn log_selection_handles_chinese_shift_and_editor_focus(cx: &mut TestAppContext) {
+        use gpui_kit::component::ActiveTheme as _;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("focus.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (bounds, lines) = log_fixture(&view, cx);
+        let x = cx.update(|w, cx| {
+            let run = gpui_kit::TextRun {
+                len: lines[0].len(),
+                font: gpui_kit::font(cx.theme().mono_font_family.clone()),
+                ..Default::default()
+            };
+            w.text_system().shape_line(lines[0].clone().into(), px(super::LOG_FONT_SIZE), &[run], None)
+                .x_for_index("日".len())
+        });
+        let start = bounds.origin + point(px(12.) + x, px(9.));
+        let end = start + point(px(0.), px(36.));
+        for (click_count, expected) in [(2, "日志"), (3, "日志 000")] {
+            cx.simulate_event(gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                click_count,
+                modifiers: Modifiers::default(),
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::default());
+            assert_eq!(copy_text(cx).as_deref(), Some(expected));
+        }
+        cx.simulate_click(start, Modifiers::default());
+        cx.simulate_click(end, Modifiers { shift: true, ..Default::default() });
+        assert_eq!(copy_text(cx).as_deref(), Some("志 000\n日志 001\n日"));
+        cx.update(|w, cx| w.press("ctrl-a", cx));
+        assert_eq!(copy_text(cx), Some(lines.join("\n")));
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.focus_active_editor(w, cx));
+            w.render_frame(cx);
+            w.press("ctrl-a", cx);
+        });
+        assert_eq!(copy_text(cx).as_deref(), Some("run;"));
+    }
+
+    #[gpui_kit::test]
+    fn log_selection_includes_last_line_and_cancels_on_lost_button(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (bounds, lines) = log_fixture(&view, cx);
+        let start = bounds.origin + point(px(12.), px(9.));
+        let below = point(start.x, bounds.bottom() + px(4.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        scroll_log(cx, start, ScrollDelta::Lines(point(0., -120.)));
+        // 鼠标沿行首拖出底边时，选区也应到达最后一行末尾。
+        cx.simulate_mouse_move(below, Some(MouseButton::Left), Modifiers::default());
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let head = view.read(cx).log_selection.head;
+            assert_eq!((head.row, head.byte), (99, lines[99].len()));
+        });
+        cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
+        assert_eq!(copy_text(cx), Some(lines.join("\n")));
+
+        let bar = bounds.right_center() - point(px(2.), px(0.));
+        cx.simulate_mouse_down(bar, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| assert!(view.read(cx).log_selection.drag.is_none()));
+        cx.simulate_mouse_up(bar, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(below, Some(MouseButton::Left), Modifiers::default());
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.simulate_mouse_move(start, None, Modifiers::default());
+        cx.update(|_, cx| {
+            let sel = &view.read(cx).log_selection;
+            assert!(sel.drag.is_none() && sel.edge_since.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn log_selection_survives_append_and_stops_outside_panel(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (bounds, lines) = log_fixture(&view, cx);
+        let pos = bounds.origin + point(px(220.), px(9.));
+        scroll_log(cx, pos, ScrollDelta::Pixels(point(px(0.), px(-540.))));
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.push_log_lines(super::LogKind::Note, "NOTE: 追加");
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).log_scroll.0.borrow().base_handle.offset().y, px(-540.));
+        });
+        let above = pos - point(px(0.), px(69.));
+        cx.simulate_mouse_move(above, Some(MouseButton::Left), Modifiers::default());
+        let top = cx.update(|w, cx| {
+            w.render_frame(cx);
+            view.update(cx, |app, cx| {
+                // 模拟一帧的时间间隔，不让测试依赖机器速度。
+                let last = app.log_selection.edge_since.as_mut().unwrap();
+                *last -= std::time::Duration::from_millis(50);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert!(app.log_scroll.0.borrow().base_handle.offset().y > px(-540.));
+            assert!(app.log_selection.head.row < 30);
+            app.log_selection.head.row
+        });
+        cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::default());
+        assert_eq!(copy_text(cx), Some(lines[top..=30].join("\n")));
+        cx.update(|_, cx| {
+            let sel = &view.read(cx).log_selection;
+            assert!(sel.drag.is_none() && sel.edge_since.is_none());
+        });
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.clear_output(cx));
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert!(app.log_lines.is_empty() && app.log_selection.drag.is_none());
+            assert_eq!((app.log_selection.anchor.row, app.log_selection.head.row), (0, 0));
+        });
+        cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
     }
 
     fn drop_files(cx: &mut VisualTestContext, position: Point<Pixels>, files: &[&Path]) {

@@ -186,6 +186,11 @@ struct Workspace {
     datasets: Vec<DatasetMeta>,
 }
 
+fn user_code_arg(code: &str) -> Var {
+    // IOM 会把文件开头的 BOM 当作 SAS 语句（ERROR 217-322），仅在提交时去掉它。
+    Var::bstr(code.strip_prefix('\u{feff}').unwrap_or(code))
+}
+
 fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
     if let Err(e) = com::init_com() {
         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceFailed(e));
@@ -247,7 +252,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let Some(w) = ws.as_mut() else { continue };
                     let _ = ev_tx.send_blocking(EngineEvent::RunStarted);
                     let start = Instant::now();
-                    match com::call_method(&w.language, "Submit", &[Var::bstr(&code)]) {
+                    match com::call_method(&w.language, "Submit", &[user_code_arg(&code)]) {
                         Ok(_) => {
                             let elapsed = start.elapsed();
                             let (log, listing) = collect_output(&w.language);
@@ -880,7 +885,16 @@ pub fn run_engine_cli(code: String) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_datasets, parse_libraries, query_libraries, read_metadata_log};
+    use super::{parse_datasets, parse_libraries, query_libraries, read_metadata_log, user_code_arg};
+
+    #[test]
+    fn iom_submit_strips_only_the_leading_bom() {
+        let code = "\r\n  data _null_; putlog '中文\u{feff}内容'; run;\r\n";
+        let with_bom = format!("\u{feff}{code}");
+        assert_eq!(user_code_arg(&with_bom).as_bstr().unwrap(), code);
+        assert_eq!(user_code_arg(code).as_bstr().unwrap(), code);
+        assert_eq!(user_code_arg("\u{feff}").as_bstr().unwrap(), "");
+    }
 
     #[test]
     fn iom_reads_chunked_libraries_without_echoes_or_duplicate_paths() {
