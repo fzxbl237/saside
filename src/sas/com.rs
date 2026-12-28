@@ -822,6 +822,230 @@ impl Drop for OdsFileSubscription {
     }
 }
 
+/// `CIDataServiceMemEvents` (IUnknown-derived, `sas.tlb`)
+const IID_CIDATA_SERVICE_MEM_EVENTS: GUID =
+    GUID::from_u128(0xa6154464_9383_11d2_b94d_00c04f8198c6);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataMemberEventKind {
+    Create,
+    Replace,
+    Delete,
+    Rename,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataMemberEvent {
+    pub kind: DataMemberEventKind,
+    pub lib: String,
+    pub member: String,
+}
+
+pub struct DataMemberCollector {
+    active: AtomicBool,
+    events: Mutex<Vec<DataMemberEvent>>,
+}
+
+impl DataMemberCollector {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn begin_run(&self) {
+        if let Ok(mut events) = self.events.lock() {
+            events.clear();
+        }
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    pub fn end_run(&self) -> Vec<DataMemberEvent> {
+        self.active.store(false, Ordering::SeqCst);
+        self.events
+            .lock()
+            .map(|mut events| std::mem::take(&mut *events))
+            .unwrap_or_default()
+    }
+
+    fn record(&self, kind: DataMemberEventKind, lib: String, member: String) {
+        if !self.active.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut events) = self.events.lock() {
+            events.push(DataMemberEvent { kind, lib, member });
+        }
+    }
+}
+
+#[repr(C)]
+struct CIDataServiceMemEventsVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    member_create: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> HRESULT,
+    member_delete: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> HRESULT,
+    member_replace: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> HRESULT,
+    member_rename: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> HRESULT,
+}
+
+#[repr(C)]
+struct DataMemberSink {
+    vtbl: &'static CIDataServiceMemEventsVtbl,
+    ref_count: AtomicU32,
+    collector: Arc<DataMemberCollector>,
+}
+
+static DATA_MEMBER_EVENTS_VTBL: CIDataServiceMemEventsVtbl = CIDataServiceMemEventsVtbl {
+    query_interface: data_mem_sink_query_interface,
+    add_ref: data_mem_sink_add_ref,
+    release: data_mem_sink_release,
+    member_create: data_mem_sink_member_create,
+    member_delete: data_mem_sink_member_delete,
+    member_replace: data_mem_sink_member_replace,
+    member_rename: data_mem_sink_member_rename,
+};
+
+impl DataMemberSink {
+    fn new_raw(collector: Arc<DataMemberCollector>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            vtbl: &DATA_MEMBER_EVENTS_VTBL,
+            ref_count: AtomicU32::new(1),
+            collector,
+        }))
+    }
+}
+
+unsafe extern "system" fn data_mem_sink_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if riid.is_null() {
+        unsafe { *ppv = std::ptr::null_mut() };
+        return E_NOINTERFACE;
+    }
+    let iid = unsafe { *riid };
+    if iid == IUnknown::IID || iid == IID_CIDATA_SERVICE_MEM_EVENTS {
+        unsafe {
+            data_mem_sink_add_ref(this);
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn data_mem_sink_add_ref(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const DataMemberSink) };
+    sink.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn data_mem_sink_release(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const DataMemberSink) };
+    let prev = sink.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this as *mut DataMemberSink)) };
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe fn data_mem_sink_record(
+    this: *mut c_void,
+    kind: DataMemberEventKind,
+    lib: *mut u16,
+    member: *mut u16,
+) -> HRESULT {
+    let sink = unsafe { &*(this as *const DataMemberSink) };
+    let lib = bstr_ptr_to_string(lib);
+    let member = bstr_ptr_to_string(member);
+    sink.collector.record(kind, lib, member);
+    S_OK
+}
+
+unsafe extern "system" fn data_mem_sink_member_create(
+    this: *mut c_void,
+    lib: *mut u16,
+    member: *mut u16,
+) -> HRESULT {
+    unsafe { data_mem_sink_record(this, DataMemberEventKind::Create, lib, member) }
+}
+
+unsafe extern "system" fn data_mem_sink_member_delete(
+    this: *mut c_void,
+    lib: *mut u16,
+    member: *mut u16,
+) -> HRESULT {
+    unsafe { data_mem_sink_record(this, DataMemberEventKind::Delete, lib, member) }
+}
+
+unsafe extern "system" fn data_mem_sink_member_replace(
+    this: *mut c_void,
+    lib: *mut u16,
+    member: *mut u16,
+) -> HRESULT {
+    unsafe { data_mem_sink_record(this, DataMemberEventKind::Replace, lib, member) }
+}
+
+unsafe extern "system" fn data_mem_sink_member_rename(
+    this: *mut c_void,
+    lib: *mut u16,
+    member: *mut u16,
+) -> HRESULT {
+    unsafe { data_mem_sink_record(this, DataMemberEventKind::Rename, lib, member) }
+}
+
+/// 持有 `CIDataServiceMemEvents` 连接点订阅，Drop 时自动 `Unadvise`。
+/// 必须保留 `_data_service` 引用：SAS 在 `DataService` 释放后会停止派发成员事件。
+pub struct DataMemberSubscription {
+    cp: IConnectionPoint,
+    cookie: u32,
+    _data_service: IDispatch,
+    collector: Arc<DataMemberCollector>,
+}
+
+impl DataMemberSubscription {
+    pub fn attach(data_service: IDispatch) -> Result<Self, String> {
+        let container: IConnectionPointContainer = data_service
+            .cast()
+            .map_err(|e| format!("DataService 不支持 IConnectionPointContainer: {e}"))?;
+        let cp = unsafe { container.FindConnectionPoint(&IID_CIDATA_SERVICE_MEM_EVENTS) }
+            .map_err(|e| format!("未找到 CIDataServiceMemEvents 连接点: {e}"))?;
+        let collector = Arc::new(DataMemberCollector::new());
+        let raw = DataMemberSink::new_raw(collector.clone());
+        let sink = unsafe { IUnknown::from_raw(raw.cast()) };
+        let cookie = unsafe { cp.Advise(&sink) }
+            .map_err(|e| format!("注册 CIDataServiceMemEvents 回调失败: {e}"))?;
+        Ok(Self {
+            cp,
+            cookie,
+            _data_service: data_service,
+            collector,
+        })
+    }
+
+    pub fn collector(&self) -> &Arc<DataMemberCollector> {
+        &self.collector
+    }
+}
+
+impl Drop for DataMemberSubscription {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.cp.Unadvise(self.cookie);
+        }
+    }
+}
+
 fn invoke_with_raw_args(obj: &IDispatch, name: &str, argv: &mut [VARIANT]) -> Result<Var, String> {
     let id = dispid(obj, name)?;
     let params = DISPPARAMS {
@@ -1096,6 +1320,83 @@ mod tests {
             assert!(collector.end_run().is_empty());
 
             assert_eq!(ods_sink_release(raw), 0);
+        }
+    }
+
+    #[test]
+    fn data_member_sink_handles_qi_refcount_and_events() {
+        let collector = Arc::new(DataMemberCollector::new());
+        let raw = DataMemberSink::new_raw(collector.clone()) as *mut c_void;
+        let lib = wide("WORK    ");
+        let mem1 = wide("OUT1.DATA    ");
+        let mem2 = wide("OUT2.DATA");
+        let mut lib_bstr = BSTR::from_wide(&lib[..lib.len() - 1]);
+        let mut mem1_bstr = BSTR::from_wide(&mem1[..mem1.len() - 1]);
+        let mut mem2_bstr = BSTR::from_wide(&mem2[..mem2.len() - 1]);
+        let unknown_iid = GUID::from_u128(0x33333333_4444_5555_6666_777777777777);
+        unsafe {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(data_mem_sink_query_interface(raw, &unknown_iid, std::ptr::null_mut()), E_POINTER);
+            assert_eq!(data_mem_sink_query_interface(raw, &unknown_iid, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+
+            assert_eq!(data_mem_sink_query_interface(raw, &IUnknown::IID, &mut out), S_OK);
+            assert_eq!(out, raw);
+            assert_eq!(data_mem_sink_release(out), 1);
+
+            assert_eq!(
+                data_mem_sink_query_interface(raw, &IID_CIDATA_SERVICE_MEM_EVENTS, &mut out),
+                S_OK
+            );
+            assert_eq!(out, raw);
+            assert_eq!(data_mem_sink_release(out), 1);
+
+            let lp = (&raw mut lib_bstr).cast::<*mut u16>().read();
+            let m1 = (&raw mut mem1_bstr).cast::<*mut u16>().read();
+            let m2 = (&raw mut mem2_bstr).cast::<*mut u16>().read();
+
+            // 非激活期不应记录。
+            assert_eq!(data_mem_sink_member_create(raw, lp, m1), S_OK);
+            assert!(collector.end_run().is_empty());
+
+            // 激活后应记录全部四类事件。
+            collector.begin_run();
+            assert_eq!(data_mem_sink_member_create(raw, lp, m1), S_OK);
+            assert_eq!(data_mem_sink_member_replace(raw, lp, m1), S_OK);
+            assert_eq!(data_mem_sink_member_delete(raw, lp, m1), S_OK);
+            assert_eq!(data_mem_sink_member_rename(raw, lp, m2), S_OK);
+            let events = collector.end_run();
+            assert_eq!(
+                events,
+                vec![
+                    DataMemberEvent {
+                        kind: DataMemberEventKind::Create,
+                        lib: "WORK    ".to_string(),
+                        member: "OUT1.DATA    ".to_string(),
+                    },
+                    DataMemberEvent {
+                        kind: DataMemberEventKind::Replace,
+                        lib: "WORK    ".to_string(),
+                        member: "OUT1.DATA    ".to_string(),
+                    },
+                    DataMemberEvent {
+                        kind: DataMemberEventKind::Delete,
+                        lib: "WORK    ".to_string(),
+                        member: "OUT1.DATA    ".to_string(),
+                    },
+                    DataMemberEvent {
+                        kind: DataMemberEventKind::Rename,
+                        lib: "WORK    ".to_string(),
+                        member: "OUT2.DATA".to_string(),
+                    },
+                ]
+            );
+
+            // end_run 之后不应再记录。
+            assert_eq!(data_mem_sink_member_create(raw, lp, m2), S_OK);
+            assert!(collector.end_run().is_empty());
+
+            assert_eq!(data_mem_sink_release(raw), 0);
         }
     }
 

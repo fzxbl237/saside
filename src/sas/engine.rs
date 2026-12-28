@@ -210,6 +210,7 @@ struct DatasetMeta {
     label: String,
     nobs: u64,
     nvar: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     modate: String,
 }
 
@@ -219,11 +220,12 @@ struct Workspace {
     // 在工作区生命周期内只 Advise/Unadvise 一次，避免每次 Submit 竞态或死锁。
     event_sub: Option<com::LanguageEventSubscription>,
     ods_sub: Option<com::OdsFileSubscription>,
-    datasets: Vec<DatasetMeta>,
+    data_mem_sub: Option<com::DataMemberSubscription>,
 }
 
 impl Workspace {
     fn close(mut self) {
+        self.data_mem_sub.take();
         self.ods_sub.take();
         self.event_sub.take();
         let _ = com::call_method(&self.workspace, "Close", &[]);
@@ -430,7 +432,11 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
         .and_then(|v| v.as_dispatch())
         .and_then(|ods| com::OdsFileSubscription::attach(&ods))
         .ok();
-    Ok(Workspace { workspace, language, event_sub, ods_sub, datasets: Vec::new() })
+    let data_mem_sub = com::get_property(&workspace, "DataService")
+        .and_then(|v| v.as_dispatch())
+        .and_then(com::DataMemberSubscription::attach)
+        .ok();
+    Ok(Workspace { workspace, language, event_sub, ods_sub, data_mem_sub })
 }
 
 fn fetch_remote_output_file(
@@ -632,6 +638,171 @@ fn extract_output_files(ods_events: &[com::OdsFileEvent], run_log: &str) -> Vec<
     out
 }
 
+fn parse_data_member(lib: &str, member: &str) -> Option<(String, String)> {
+    let lib = lib.trim().to_ascii_uppercase();
+    if !valid_sas_name(&lib) {
+        return None;
+    }
+    let member = member.trim();
+    let name = match member.rsplit_once('.') {
+        Some((stem, memtype)) => {
+            if !memtype.trim().eq_ignore_ascii_case("DATA") {
+                return None;
+            }
+            stem.trim()
+        }
+        None => member,
+    };
+    if name.is_empty() || name.contains(['\r', '\n']) {
+        return None;
+    }
+    Some((lib, name.to_ascii_uppercase()))
+}
+
+/// 汇总单次运行中真正输出/更新的数据集（不包含只读取的数据集或库中已有表）。
+fn extract_output_dataset_targets(
+    mem_events: &[com::DataMemberEvent],
+    has_mem_sub: bool,
+    run_log: &str,
+) -> Vec<(String, String)> {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut deleted_after: HashSet<(String, String)> = HashSet::new();
+
+    let upsert = |targets: &mut Vec<(String, String)>,
+                  deleted_after: &mut HashSet<(String, String)>,
+                  lib: String,
+                  name: String| {
+        let key = (lib, name);
+        deleted_after.remove(&key);
+        if !targets.iter().any(|t| t == &key) {
+            targets.push(key);
+        }
+    };
+
+    for ev in mem_events {
+        let Some((lib, name)) = parse_data_member(&ev.lib, &ev.member) else {
+            continue;
+        };
+        match ev.kind {
+            com::DataMemberEventKind::Create
+            | com::DataMemberEventKind::Replace
+            | com::DataMemberEventKind::Rename => {
+                upsert(&mut targets, &mut deleted_after, lib, name);
+            }
+            com::DataMemberEventKind::Delete => {
+                let key = (lib, name);
+                targets.retain(|t| t != &key);
+                deleted_after.insert(key);
+            }
+        }
+    }
+
+    // 拼接 NOTE/注意 续行，避免 SAS 日志换行截断表名或关键字。
+    let mut notes: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in run_log.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("NOTE:") || trimmed.starts_with("注意:") || trimmed.starts_with("注意：") {
+            if let Some(prev) = current.take() {
+                notes.push(prev);
+            }
+            current = Some(trimmed.to_string());
+        } else if let Some(buf) = current.as_mut() {
+            if line.starts_with(char::is_whitespace) && !trimmed.is_empty() {
+                if !buf.ends_with(' ') {
+                    buf.push(' ');
+                }
+                buf.push_str(trimmed);
+            } else {
+                notes.push(current.take().unwrap());
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        notes.push(last);
+    }
+
+    let push_note_target = |targets: &mut Vec<(String, String)>,
+                            deleted_after: &HashSet<(String, String)>,
+                            lib: &str,
+                            name: &str| {
+        let Some(key) = parse_data_member(lib, name) else {
+            return;
+        };
+        if deleted_after.contains(&key) {
+            return;
+        }
+        if !targets.iter().any(|t| t == &key) {
+            targets.push(key);
+        }
+    };
+
+    // 始终补充原位修改/追加/重命名（部分 IOM 场景不会触发 MemberCreate/MemberReplace）。
+    static RE_SQL_MOD_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)rows?\s+(?:were|was)\s+(?:inserted\s+into|updated\s+in|deleted\s+from)\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static RE_APPEND_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)Appending\s+[^\s]+\s+to\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b").unwrap()
+    });
+    static RE_SQL_MOD_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"行已(?:插入至|在|从)\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static RE_APPEND_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"正在向\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*追加").unwrap()
+    });
+    static RE_RENAME_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)Changing\s+the\s+name\s+[A-Za-z0-9_.]+\s+to\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static RE_RENAME_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"已将\s*[A-Za-z0-9_.]+\s*的名称更改为\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+
+    // 仅在 CIDataServiceMemEvents 不可用时，使用日志兜底提取新建数据集。
+    static RE_DS_CREATED_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)The\s+data\s+set\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s+has\s+\d+\s+observations").unwrap()
+    });
+    static RE_SQL_CREATED_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)Table\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s+created").unwrap()
+    });
+    static RE_DS_CREATED_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"数据集\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*有\s*\d+\s*个观测").unwrap()
+    });
+    static RE_SQL_CREATED_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"表\s*([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*创建完成").unwrap()
+    });
+
+    for note in &notes {
+        for re in [
+            &*RE_SQL_MOD_EN,
+            &*RE_APPEND_EN,
+            &*RE_SQL_MOD_ZH,
+            &*RE_APPEND_ZH,
+            &*RE_RENAME_EN,
+            &*RE_RENAME_ZH,
+        ] {
+            if let Some(caps) = re.captures(note) {
+                push_note_target(&mut targets, &deleted_after, &caps[1], &caps[2]);
+            }
+        }
+        if !has_mem_sub {
+            for re in [
+                &*RE_DS_CREATED_EN,
+                &*RE_SQL_CREATED_EN,
+                &*RE_DS_CREATED_ZH,
+                &*RE_SQL_CREATED_ZH,
+            ] {
+                if let Some(caps) = re.captures(note) {
+                    push_note_target(&mut targets, &deleted_after, &caps[1], &caps[2]);
+                }
+            }
+        }
+    }
+
+    targets
+}
+
 /// 确保离开作用域时把 LanguageService::Async 恢复为 false（元数据查询依赖同步模式）。
 struct AsyncGuard<'a>(&'a IDispatch);
 
@@ -665,6 +836,10 @@ fn run_submit(
     if let Some(collector) = &ods_collector {
         collector.begin_run();
     }
+    let data_mem_collector = w.data_mem_sub.as_ref().map(|sub| sub.collector().clone());
+    if let Some(collector) = &data_mem_collector {
+        collector.begin_run();
+    }
     let can_async = w.event_sub.is_some()
         && com::put_property(&w.language, "Async", Var::boolean(true)).is_ok();
 
@@ -680,6 +855,9 @@ fn run_submit(
             drop(submit_guard);
             drop(async_guard);
             if let Some(collector) = &ods_collector {
+                let _ = collector.end_run();
+            }
+            if let Some(collector) = &data_mem_collector {
                 let _ = collector.end_run();
             }
             let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
@@ -722,6 +900,9 @@ fn run_submit(
                 drop(submit_guard);
                 drop(async_guard);
                 if let Some(collector) = &ods_collector {
+                    let _ = collector.end_run();
+                }
+                if let Some(collector) = &data_mem_collector {
                     let _ = collector.end_run();
                 }
                 let _ = ev_tx.send_blocking(EngineEvent::RunFailed(format!(
@@ -810,9 +991,11 @@ fn run_submit(
             }
         }
 
-        // 元数据查询前恢复同步模式；保留 w.event_sub 与 w.ods_sub 供下次运行复用。
+        // 元数据查询前恢复同步模式；保留 w.event_sub、w.ods_sub 与 w.data_mem_sub 供下次运行复用。
         drop(async_guard);
         let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
+        let has_mem_sub = data_mem_collector.is_some();
+        let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
 
         if shutdown_requested {
             return true;
@@ -822,7 +1005,8 @@ fn run_submit(
             let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
         }
         let libraries = query_libraries(Some(w));
-        let datasets = refresh_datasets(&w.language, &mut w.datasets);
+        let output_targets = extract_output_dataset_targets(&mem_events, has_mem_sub, &run_log);
+        let datasets = query_specific_datasets(&w.language, &output_targets);
         let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
             log: String::new(),
             listing,
@@ -838,12 +1022,15 @@ fn run_submit(
                 let elapsed = start.elapsed();
                 let (log, listing) = collect_output(&w.language);
                 let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
+                let has_mem_sub = data_mem_collector.is_some();
+                let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
                 let output_files = extract_output_files(&ods_events, &log);
                 if !output_files.is_empty() {
                     let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
                 }
                 let libraries = query_libraries(Some(w));
-                let datasets = refresh_datasets(&w.language, &mut w.datasets);
+                let output_targets = extract_output_dataset_targets(&mem_events, has_mem_sub, &log);
+                let datasets = query_specific_datasets(&w.language, &output_targets);
                 let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
                     log,
                     listing,
@@ -854,6 +1041,9 @@ fn run_submit(
             }
             Err(e) => {
                 if let Some(collector) = &ods_collector {
+                    let _ = collector.end_run();
+                }
+                if let Some(collector) = &data_mem_collector {
                     let _ = collector.end_run();
                 }
                 let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
@@ -1045,17 +1235,12 @@ fn parse_libraries(log: &str) -> Result<Vec<LibraryInfo>, String> {
     Ok(libs)
 }
 
-/// 自动刷新和按需展开共用一套元数据查询。按字符拆分长标签，避免日志折行截断中文。
-fn query_datasets(language: &IDispatch, lib: Option<&str>) -> Result<Vec<DatasetMeta>, String> {
-    let filter = match lib {
-        Some(name) if valid_sas_name(name) => format!("libname='{}'", name.to_ascii_uppercase()),
-        Some(name) => return Err(format!("无效的逻辑库名: {name}")),
-        None => "libname not in ('SASHELP','SASUSER','SASMSG','MAPS','MAPSGFK','MAPSSAS')".into(),
-    };
+/// 按需展开逻辑库和输出数据集查询共用一套元数据查询。按字符拆分长标签，避免日志折行截断中文。
+fn query_datasets_where(language: &IDispatch, filter: &str) -> Result<Vec<DatasetMeta>, String> {
     let body = format!(r#"
         length _si_part $48;
         set sashelp.vtable(keep=libname memname memtype nobs nvar modate memlabel);
-        where memtype='DATA' and {filter};
+        where memtype='DATA' and ({filter});
         putlog '@SI:D|' libname '|' memname;
         if missing(nobs) then nobs=0;
         if missing(nvar) then nvar=0;
@@ -1112,7 +1297,11 @@ fn parse_datasets(log: &str) -> Result<Vec<DatasetMeta>, String> {
 }
 
 fn query_library_datasets(language: &IDispatch, lib: &str) -> Result<Vec<DatasetInfo>, String> {
-    let mut out: Vec<_> = query_datasets(language, Some(lib))?.into_iter()
+    if !valid_sas_name(lib) {
+        return Err(format!("无效的逻辑库名: {lib}"));
+    }
+    let filter = format!("libname='{}'", lib.to_ascii_uppercase());
+    let mut out: Vec<_> = query_datasets_where(language, &filter)?.into_iter()
         .map(|m| DatasetInfo {
             lib: m.lib,
             name: m.name,
@@ -1125,43 +1314,43 @@ fn query_library_datasets(language: &IDispatch, lib: &str) -> Result<Vec<Dataset
     Ok(out)
 }
 
-/// 与上次运行时的元数据快照比较，标出本次新建或更新的数据集。
-fn refresh_datasets(
+/// 仅查询本次运行实际输出/更新的目标数据集元数据；若无输出数据集则跳过 SAS 查询。
+fn query_specific_datasets(
     language: &IDispatch,
-    snapshot: &mut Vec<DatasetMeta>,
+    targets: &[(String, String)],
 ) -> Result<Vec<DatasetInfo>, String> {
-    let meta = query_datasets(language, None)?;
-    let mut out: Vec<DatasetInfo> = meta
-        .iter()
-        .map(|m| {
-            let updated = match snapshot.iter().find(|o| {
-                o.lib.eq_ignore_ascii_case(&m.lib) && o.name.eq_ignore_ascii_case(&m.name)
-            }) {
-                None => true,
-                Some(o) => {
-                    o.modate != m.modate
-                        || o.nobs != m.nobs
-                        || o.nvar != m.nvar
-                        || o.label != m.label
-                }
-            };
-            DatasetInfo {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut fetched: Vec<DatasetMeta> = Vec::new();
+    for chunk in targets.chunks(25) {
+        let clauses: Vec<String> = chunk
+            .iter()
+            .map(|(lib, name)| {
+                let lib_esc = lib.replace('\'', "''");
+                let name_esc = name.replace('\'', "''");
+                format!("(upcase(libname)='{lib_esc}' and upcase(memname)='{name_esc}')")
+            })
+            .collect();
+        let filter = clauses.join(" or ");
+        fetched.extend(query_datasets_where(language, &filter)?);
+    }
+
+    let mut out = Vec::with_capacity(targets.len());
+    for (lib, name) in targets {
+        if let Some(m) = fetched.iter().find(|m| {
+            m.lib.eq_ignore_ascii_case(lib) && m.name.eq_ignore_ascii_case(name)
+        }) {
+            out.push(DatasetInfo {
                 lib: m.lib.clone(),
                 name: m.name.clone(),
                 label: m.label.clone(),
                 nobs: m.nobs,
                 nvar: m.nvar,
-                updated,
-            }
-        })
-        .collect();
-    *snapshot = meta;
-    out.sort_by(|a, b| {
-        b.updated
-            .cmp(&a.updated)
-            .then_with(|| a.lib.to_ascii_lowercase().cmp(&b.lib.to_ascii_lowercase()))
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-    });
+                updated: true,
+            });
+        }
+    }
     Ok(out)
 }
 
@@ -1637,6 +1826,147 @@ mod tests {
             }
             event => panic!("{event:?}"),
         }
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    fn extract_output_dataset_targets_handles_mem_events_and_log_notes() {
+        use super::{
+            com::{DataMemberEvent, DataMemberEventKind},
+            extract_output_dataset_targets,
+        };
+
+        let ev = |kind, lib: &str, member: &str| DataMemberEvent {
+            kind,
+            lib: lib.to_string(),
+            member: member.to_string(),
+        };
+
+        // Create / Replace / Delete / re-Create / Rename + 忽略非 DATA 成员 + 去重保序
+        let events = vec![
+            ev(DataMemberEventKind::Create, "WORK    ", "out1.DATA    "),
+            ev(DataMemberEventKind::Create, "WORK", "formats.CATALOG"),
+            ev(DataMemberEventKind::Create, "WORK", "v1.VIEW"),
+            ev(DataMemberEventKind::Create, "WORK", "s1.ITEMSTOR"),
+            ev(DataMemberEventKind::Create, "WORK", "temp_del.DATA"),
+            ev(DataMemberEventKind::Replace, "work", "OUT1.data"),
+            ev(DataMemberEventKind::Create, "MYOUT", "out2.DATA"),
+            ev(DataMemberEventKind::Delete, "WORK", "temp_del.DATA"),
+            ev(DataMemberEventKind::Create, "WORK", "reborn.DATA"),
+            ev(DataMemberEventKind::Delete, "WORK", "reborn.DATA"),
+            ev(DataMemberEventKind::Create, "WORK", "reborn.DATA"),
+            ev(DataMemberEventKind::Rename, "MYOUT", "renamed_ds.DATA"),
+        ];
+        // has_mem_sub = true 时：只补充原位修改/追加/重命名，不从创建 NOTE 误加或加回被删除表。
+        let log = concat!(
+            "NOTE: There were 19 observations read from the data set SASHELP.CLASS.\r\n",
+            "注意: 已从数据集 MYOUT.EXISTING 读取了 5 个观测。\r\n",
+            "NOTE: The data set WORK.ONLY_FROM_NOTE has 3 observations and 2 variables.\r\n",
+            "NOTE: 2 rows were inserted into MYOUT.APPENDED.\r\n",
+            "NOTE: 1 行已插入至 WORK.TEMP_DEL 中。\r\n",
+            "NOTE: 正在向 MYOUT.ZH_APP 追加 WORK.OUT1。\r\n",
+            "NOTE: Appending WORK.OUT1 to MYOUT.EN_APP.\r\n",
+        );
+        let targets = extract_output_dataset_targets(&events, true, log);
+        assert_eq!(
+            targets,
+            vec![
+                ("WORK".into(), "OUT1".into()),
+                ("MYOUT".into(), "OUT2".into()),
+                ("WORK".into(), "REBORN".into()),
+                ("MYOUT".into(), "RENAMED_DS".into()),
+                ("MYOUT".into(), "APPENDED".into()),
+                ("MYOUT".into(), "ZH_APP".into()),
+                ("MYOUT".into(), "EN_APP".into()),
+            ]
+        );
+
+        // has_mem_sub = false 时：使用中英文 NOTE 兜底，且绝不匹配只读 NOTE。
+        let fallback_log = concat!(
+            "NOTE: There were 19 observations read from the data set SASHELP.CLASS.\r\n",
+            "注意：已从数据集 RAW.DM 读取了 10 个观测。\r\n",
+            "NOTE: The data set WORK.EN_DS has\r\n",
+            "      19 observations and 5 variables.\r\n",
+            "NOTE: Table MYLIB.EN_SQL created, with 4 rows and 2 columns.\r\n",
+            "注意: 数据集 WORK.ZH_DS 有 12 个观测和 3 个变量。\r\n",
+            "注意：表 MYLIB.ZH_SQL 创建完成，包含 8 行，4 列。\r\n",
+            "NOTE: Changing the name WORK.OLD_EN to WORK.NEW_EN.\r\n",
+            "注意：已将 WORK.OLD_ZH 的名称更改为 WORK.NEW_ZH。\r\n",
+        );
+        let fallback = extract_output_dataset_targets(&[], false, fallback_log);
+        assert_eq!(
+            fallback,
+            vec![
+                ("WORK".into(), "EN_DS".into()),
+                ("MYLIB".into(), "EN_SQL".into()),
+                ("WORK".into(), "ZH_DS".into()),
+                ("MYLIB".into(), "ZH_SQL".into()),
+                ("WORK".into(), "NEW_EN".into()),
+                ("WORK".into(), "NEW_ZH".into()),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_reports_only_output_datasets_not_reads_or_existing() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let run = |code: String| -> Vec<super::DatasetInfo> {
+            engine.submit(code);
+            assert!(matches!(next(), EngineEvent::RunStarted));
+            loop {
+                match next() {
+                    EngineEvent::LogChunk(_) | EngineEvent::OutputFiles(_) => {}
+                    EngineEvent::RunFinished { datasets, log, .. } => {
+                        return datasets.unwrap_or_else(|e| panic!("{e}\n{log}"));
+                    }
+                    event => panic!("{event:?}"),
+                }
+            }
+        };
+
+        // 第 1 次运行：创建临时库和已有数据集 myout.existing。
+        let setup_out = run(format!(
+            "libname myout '{}'; data myout.existing; set sashelp.class(obs=3); run;",
+            dir.path().display()
+        ));
+        let setup_names: Vec<_> = setup_out.iter().map(|d| format!("{}.{}", d.lib, d.name)).collect();
+        assert_eq!(setup_names, vec!["MYOUT.EXISTING"]);
+
+        // 第 2 次运行：在 nonotes 下读取 sashelp.class 与 myout.existing，新建 out1/out2，并删除临时表 temp_del。
+        let run2_out = run(
+            "options nonotes;\n\
+             data work.out1; set sashelp.class(obs=5); run;\n\
+             data myout.out2; set myout.existing; x=1; run;\n\
+             data work.temp_del; a=1; run;\n\
+             proc datasets lib=work nolist; delete temp_del; quit;\n\
+             options notes;"
+                .to_string(),
+        );
+        let run2_names: Vec<_> = run2_out.iter().map(|d| format!("{}.{}", d.lib, d.name)).collect();
+        assert_eq!(run2_names, vec!["WORK.OUT1", "MYOUT.OUT2"]);
+        assert!(run2_out.iter().all(|d| d.updated));
+        assert_eq!(run2_out[0].nobs, 5);
+        assert_eq!(run2_out[1].nobs, 3);
+
+        // 第 3 次运行：只读操作不应返回任何输出数据集。
+        let run3_out = run("proc print data=sashelp.class(obs=2); run;".to_string());
+        assert!(run3_out.is_empty(), "只读运行不应列出数据集: {run3_out:?}");
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));

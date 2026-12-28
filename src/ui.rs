@@ -5980,6 +5980,7 @@ impl IdeApp {
     fn clear_output(&mut self, cx: &mut Context<Self>) {
         self.listing_lines.clear();
         self.output_files.clear();
+        self.datasets.clear();
         self.fetching_output_file = None;
         self.summary = LogSummary::default();
         self.last_elapsed_ms = None;
@@ -10202,7 +10203,7 @@ impl IdeApp {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(hsla(MUTED_DIM))
-                                .child("尚无数据集。按 F3 运行程序后，创建的数据集将显示在这里，点击即可打开数据表。"),
+                                .child("尚无输出数据集。按 F3 运行程序后，本次输出的数据集将显示在这里，点击即可打开数据表。"),
                         )
                         .into_any_element()
                 } else {
