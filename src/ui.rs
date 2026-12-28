@@ -234,6 +234,7 @@ const ICON_NEW_FILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox
 const ICON_NEW_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round"><path d="M6 13.5H1.5v-11H6l2 2h6.5V7M1.5 6.5h8"/><circle cx="11.5" cy="11.5" r="4"/><path d="M9 11.5h5M11.5 9v5"/></svg>"#;
 const ICON_COLLAPSE_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor"><rect x="1.5" y="1.5" width="10" height="10" rx="1.5"/><path d="M4 6.5h5M4.5 13q0 1.5 1.5 1.5h7q1.5 0 1.5-1.5V6q0-1.5-1.5-1.5"/></svg>"#;
 const ICON_LOADING: &[u8] = include_bytes!("../assets/icons/loading.svg");
+const ICON_RTF_TO_PDF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 1.5H4.5L1.5 4.5v9h7"/><path d="M8.5 1.5v3h3"/><path d="M8 9h6M11.5 6.5 14 9l-2.5 2.5"/></svg>"#;
 
 fn svg_icon(data: &'static [u8], size: f32, color: Hsla) -> Icon {
     Icon::default().data(data).with_size(px(size)).text_color(color)
@@ -1658,6 +1659,7 @@ pub struct IdeApp {
     output_files: Vec<OutputFileInfo>,
     pending_rtf_checks: Vec<RtfPageCheck>,
     fetching_output_file: Option<String>,
+    converting_rtf_pdf: Option<String>,
     diff_seq: u64,
     datasets: Vec<DatasetInfo>,
     libraries: Vec<LibraryInfo>,
@@ -2385,6 +2387,7 @@ impl IdeApp {
             output_files: Vec::new(),
             pending_rtf_checks: Vec::new(),
             fetching_output_file: None,
+            converting_rtf_pdf: None,
             diff_seq: 0,
             datasets: Vec::new(),
             libraries: Vec::new(),
@@ -2621,6 +2624,7 @@ impl IdeApp {
                 self.output_files.clear();
                 self.pending_rtf_checks.clear();
                 self.fetching_output_file = None;
+                self.converting_rtf_pdf = None;
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
                 self.summary = LogSummary::default();
@@ -2664,6 +2668,30 @@ impl IdeApp {
                     },
                     Err(e) => {
                         self.push_error(format!("获取远程输出文件失败 ({path}): {e}"));
+                    }
+                }
+            }
+            EngineEvent::RtfPdfConverted { path, result } => {
+                if self.converting_rtf_pdf.as_deref() == Some(path.as_str()) {
+                    self.converting_rtf_pdf = None;
+                }
+                match result {
+                    Ok(local_path) => {
+                        match crate::sas::com::open_with_default_app(&local_path) {
+                            Ok(()) => {
+                                self.status_detail =
+                                    format!("已打开 PDF：{}", local_path.display());
+                            }
+                            Err(e) => {
+                                self.push_error(format!(
+                                    "无法打开转换后的 PDF {}: {e}",
+                                    local_path.display()
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.push_error(format!("RTF 转 PDF 失败 ({path}): {e}"));
                     }
                 }
             }
@@ -2867,6 +2895,7 @@ impl IdeApp {
         self.output_files.clear();
         self.pending_rtf_checks.clear();
         self.fetching_output_file = None;
+        self.converting_rtf_pdf = None;
         // 同名库（特别是 WORK）在新会话中可能完全不同。只移除数据集，保留编辑器及未保存内容。
         let mut empty_groups = Vec::new();
         for group in &mut self.groups {
@@ -6431,6 +6460,7 @@ impl IdeApp {
         self.output_files.clear();
         self.datasets.clear();
         self.fetching_output_file = None;
+        self.converting_rtf_pdf = None;
         self.summary = LogSummary::default();
         self.last_elapsed_ms = None;
         self.clear_log(cx);
@@ -6453,6 +6483,19 @@ impl IdeApp {
         self.status_detail = format!("正在获取远程输出文件 {path}...");
         if let Err(e) = self.engine.fetch_output_file(&path) {
             self.fetching_output_file = None;
+            self.push_error(e);
+        }
+        cx.notify();
+    }
+
+    fn convert_rtf_to_pdf_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.converting_rtf_pdf.is_some() {
+            return;
+        }
+        self.converting_rtf_pdf = Some(path.clone());
+        self.status_detail = format!("正在将 RTF 转换为 PDF：{path}...");
+        if let Err(e) = self.engine.convert_rtf_to_pdf(&path) {
+            self.converting_rtf_pdf = None;
             self.push_error(e);
         }
         cx.notify();
@@ -10680,8 +10723,16 @@ impl IdeApp {
                             };
                             let fetching = self.fetching_output_file.as_deref()
                                 == Some(file.path.as_str());
+                            let is_rtf = file.kind.eq_ignore_ascii_case("RTF")
+                                || Path::new(&file.path)
+                                    .extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("rtf"));
+                            let converting = self.converting_rtf_pdf.as_deref()
+                                == Some(file.path.as_str());
                             let open_path = file.path.clone();
+                            let convert_path = file.path.clone();
                             let app = entity.clone();
+                            let convert_app = entity.clone();
                             list = list.child(
                                 h_flex()
                                     .id(("output-file-row", ix))
@@ -10727,6 +10778,37 @@ impl IdeApp {
                                             .text_color(hsla(MUTED))
                                             .child(file.path.clone()),
                                     )
+                                    .when(is_rtf, |row| {
+                                        row.child(
+                                            h_flex()
+                                                .id(("output-file-pdf", ix))
+                                                .test_support()
+                                                .flex_none()
+                                                .gap_1()
+                                                .items_center()
+                                                .px(px(4.))
+                                                .rounded(px(3.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(hsla(HOVER_BG)))
+                                                .text_size(px(11.5))
+                                                .text_color(hsla(if converting { INFO_FG } else { MUTED }))
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let p = convert_path.clone();
+                                                    convert_app.update(cx, |this, cx| {
+                                                        this.convert_rtf_to_pdf_file(p, cx)
+                                                    });
+                                                })
+                                                .child(if converting {
+                                                    loading_icon(("output-pdf-convert", ix), 13., hsla(INFO_FG))
+                                                        .into_any_element()
+                                                } else {
+                                                    svg_icon(ICON_RTF_TO_PDF, 13., hsla(MUTED))
+                                                        .into_any_element()
+                                                })
+                                                .child(if converting { "转换中…" } else { "转 PDF" }),
+                                        )
+                                    })
                                     .child(
                                         h_flex()
                                             .flex_none()
@@ -14555,11 +14637,39 @@ mod search_tests {
                 view.read(cx).fetching_output_file.as_deref(),
                 Some(remote_pdf.as_str())
             );
+            // RTF 行有“转 PDF”按钮，PDF 行没有。
+            assert!(w.try_find(("output-file-pdf", 0usize)).is_some());
+            assert!(w.try_find(("output-file-pdf", 1usize)).is_none());
+            w.click(("output-file-pdf", 0usize), cx);
+            assert_eq!(
+                view.read(cx).converting_rtf_pdf.as_deref(),
+                Some(remote_rtf.as_str())
+            );
+            assert_eq!(
+                view.read(cx).fetching_output_file.as_deref(),
+                Some(remote_pdf.as_str())
+            );
         });
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::FetchOutputFile { path }) if path == remote_pdf
         ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::ConvertRtfToPdf { path }) if path == remote_rtf
+        ));
+        events
+            .try_send(EngineEvent::RtfPdfConverted {
+                path: remote_rtf.clone(),
+                result: Err("boom".into()),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.converting_rtf_pdf.is_none());
+            assert!(app.log_lines.iter().any(|l| l.kind == super::LogKind::Error && l.text.contains("boom")));
+        });
 
         // 新一次运行或清空输出应清空列表。
         events.try_send(EngineEvent::RunStarted).unwrap();
@@ -14567,6 +14677,7 @@ mod search_tests {
         cx.update(|_, cx| {
             assert!(view.read(cx).output_files.is_empty());
             assert!(view.read(cx).fetching_output_file.is_none());
+            assert!(view.read(cx).converting_rtf_pdf.is_none());
         });
     }
 
@@ -15118,6 +15229,261 @@ mod search_tests {
             let v = dv.read(cx);
             assert!(v.h_scroll.offset().x < px(0.), "expected horizontal shift+wheel scroll, got {:?}", v.h_scroll.offset().x);
             assert_eq!(v.row_scroll.0.borrow().base_handle.offset().y, vy_after_wheel);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn diff_metadata_panel_scrolls(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+
+        let req = crate::diff::CompareRequest {
+            base_lib: "WORK".into(),
+            base_name: "META_A".into(),
+            comp_lib: "WORK".into(),
+            comp_name: "META_B".into(),
+            keys: vec!["ID".into()],
+            tolerance: 0.0,
+        };
+        let mk = |name: &str| {
+            let variables: Vec<crate::diff::ColumnMeta> = (0..30)
+                .map(|c| crate::diff::ColumnMeta {
+                    name: format!("VAR_{c:02}"),
+                    is_numeric: c > 0,
+                    length: 8 + c as u32,
+                    varnum: c + 1,
+                    label: format!("变量标签 {c}"),
+                    ..Default::default()
+                })
+                .collect();
+            let names: Vec<String> = variables.iter().map(|v| v.name.clone()).collect();
+            crate::diff::Dataset {
+                lib: "WORK".into(),
+                name: name.into(),
+                metadata: Some(crate::diff::DatasetMetadata {
+                    name: format!("WORK.{name}"),
+                    label: "数据集标签".into(),
+                    row_count: 10,
+                    column_count: 30,
+                    ..Default::default()
+                }),
+                variables,
+                names,
+                formats: vec![None; 30],
+                columns: (0..30)
+                    .map(|c| {
+                        (0..10)
+                            .map(|r| {
+                                if c == 0 {
+                                    crate::diff::Cell::Text(format!("ID_{r:03}").into())
+                                } else {
+                                    crate::diff::Cell::Number(r as f64 + c as f64 * 0.1)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                rows: 10,
+            }
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_diff_tab(Some(req.clone()), w, cx));
+        });
+        cx.run_until_parked();
+        let seq = cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            match &tab.content {
+                super::TabContent::Diff(dv) => dv.read(cx).seq,
+                _ => panic!("expected Diff tab"),
+            }
+        });
+        events
+            .try_send(EngineEvent::DiffLoaded {
+                seq,
+                req,
+                result: Ok((mk("META_A"), mk("META_B"))),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (dv, center) = cx.update(|w, cx| {
+            w.click("diff-tab-meta", cx);
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::Diff(dv) = &tab.content else { panic!("expected Diff tab") };
+            let v = dv.read(cx);
+            assert!(v.meta_scroll.max_offset().y > px(0.), "expected metadata vertical overflow");
+            (dv.clone(), v.meta_scroll.bounds().center())
+        });
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(
+                dv.read(cx).meta_scroll.offset().y < px(0.),
+                "expected metadata wheel scroll"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn diff_segmented_control_and_combobox_pickers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("libraries-diff", cx);
+            w.render_frame(cx);
+        });
+        let dv = cx.update(|w, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::Diff(dv) = &tab.content else {
+                panic!("expected Diff tab");
+            };
+            let dv = dv.clone();
+            dv.update(cx, |v, cx| {
+                v.sync_libraries(
+                    vec!["SASHELP".into(), "WORK".into()],
+                    std::collections::HashMap::from([
+                        ("SASHELP".to_string(), vec!["CLASS".to_string()]),
+                        ("WORK".to_string(), vec!["A".to_string(), "B".to_string()]),
+                    ]),
+                    cx,
+                );
+            });
+            w.render_frame(cx);
+            dv
+        });
+
+        // 打开逻辑库 combobox：下拉应锚定在触发器下方，并支持输入过滤。
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("diff-left-lib", cx);
+            w.render_frame(cx);
+            let trigger = w.find("diff-left-lib").bounds();
+            let row = w.find(("diff-left-lib", 0usize)).bounds();
+            assert!(row.top() >= trigger.bottom(), "popup should be anchored below trigger");
+            assert!(w.try_find(("diff-left-lib", 1usize)).is_some());
+        });
+        cx.simulate_input("work");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("diff-left-lib", 0usize)).is_some());
+            assert!(w.try_find(("diff-left-lib", 1usize)).is_none());
+        });
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert_eq!(dv.read(cx).left_lib, "WORK");
+            assert!(w.try_find(("diff-left-ds", 0usize)).is_some());
+            assert!(w.try_find(("diff-left-lib", 0usize)).is_none());
+            w.click(("diff-left-ds", 0usize), cx);
+            w.render_frame(cx);
+            assert_eq!(dv.read(cx).left_ds, "A");
+            assert!(!dv.read(cx).picker_is_open());
+        });
+
+        // 右侧用方向键 + Enter 选择逻辑库与数据集，并在选完后自动发起对比。
+        cx.update(|w, cx| {
+            w.click("diff-right-lib", cx);
+            w.render_frame(cx);
+        });
+        press(cx, "down");
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert_eq!(dv.read(cx).right_lib, "SASHELP");
+            w.render_frame(cx);
+            assert!(w.try_find(("diff-right-ds", 0usize)).is_some());
+        });
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(dv.read(cx).right_ds, "CLASS");
+        });
+        let Ok(Command::LoadDiff { seq, req, .. }) = commands.try_recv() else {
+            panic!("expected LoadDiff command");
+        };
+        assert_eq!(req.base_lib, "WORK");
+        assert_eq!(req.base_name, "A");
+        assert_eq!(req.comp_lib, "SASHELP");
+        assert_eq!(req.comp_name, "CLASS");
+        let mk = |name: &str, bump: f64| crate::diff::Dataset {
+            lib: if name == "A" { "WORK".into() } else { "SASHELP".into() },
+            name: name.into(),
+            metadata: Some(crate::diff::DatasetMetadata {
+                name: format!("{name}"),
+                row_count: 2,
+                column_count: 2,
+                ..Default::default()
+            }),
+            variables: vec![
+                crate::diff::ColumnMeta { name: "ID".into(), is_numeric: false, length: 8, varnum: 1, ..Default::default() },
+                crate::diff::ColumnMeta { name: "X".into(), is_numeric: true, length: 8, varnum: 2, ..Default::default() },
+            ],
+            names: vec!["ID".into(), "X".into()],
+            formats: vec![None, None],
+            columns: vec![
+                vec![crate::diff::Cell::Text("001".into()), crate::diff::Cell::Text("002".into())],
+                vec![
+                    crate::diff::Cell::Number(1.0),
+                    crate::diff::Cell::Number(2.0 + bump),
+                ],
+            ],
+            rows: 2,
+        };
+        events
+            .try_send(EngineEvent::DiffLoaded {
+                seq,
+                req,
+                result: Ok((mk("A", 0.0), mk("CLASS", 1.0))),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // 分段器切换单表 / 左右双表，以及数据 / 元数据页签。
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("diff-mode-split", cx);
+            w.render_frame(cx);
+            assert!(dv.read(cx).is_split_mode());
+            w.click("diff-mode-unified", cx);
+            w.render_frame(cx);
+            assert!(!dv.read(cx).is_split_mode());
+            w.click("diff-tab-meta", cx);
+            w.render_frame(cx);
+            w.click("diff-tab-data", cx);
+            w.render_frame(cx);
+        });
+
+        // 主键多选 combobox：点击后保持打开，Esc 关闭。
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("diff-keys-btn", cx);
+            w.render_frame(cx);
+            assert!(dv.read(cx).picker_is_open());
+            w.click(("diff-keys-btn", 0usize), cx);
+            w.render_frame(cx);
+            w.click(("diff-keys-btn", 1usize), cx);
+            w.render_frame(cx);
+            assert_eq!(dv.read(cx).active_keys(), &["ID".to_string(), "X".to_string()]);
+            assert!(dv.read(cx).picker_is_open(), "multi-select should keep popup open");
+        });
+        press(cx, "escape");
+        let outside = cx.update(|w, cx| {
+            assert!(!dv.read(cx).picker_is_open());
+            w.click("diff-cols-btn", cx);
+            w.render_frame(cx);
+            assert!(dv.read(cx).picker_is_open());
+            w.find("diff-grid-root").bounds().center()
+        });
+        cx.simulate_click(outside, Modifiers::default());
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(!dv.read(cx).picker_is_open());
         });
     }
 

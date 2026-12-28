@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::breaker::{break_paragraph, CellBreakContext, LayoutLine};
+use super::emf::VectorFigure;
 use super::font::{FontSet, TrueTypeFont};
 use super::model::{
-    CellBorder, HAlign, PageSetup, RtfBlock, RtfDocument, RtfParagraph, RtfSection, RtfTable,
-    RtfTableCell, RtfTableRow, VAlign, PAGE_NUMBER_CHAR, WORD_DEFAULT_SIZE,
+    CellBorder, HAlign, PageSetup, RtfBlock, RtfDocument, RtfParagraph, RtfSection,
+    RtfTable, RtfTableCell, RtfTableRow, VAlign, PAGE_NUMBER_CHAR, WORD_DEFAULT_SIZE,
 };
 
 const DEVICE_PIXEL: f64 = 72.0 / 600.0;
@@ -15,30 +16,83 @@ const PEN_INSET: f64 = 0.0;
 const SECTION_START_SLACK: f64 = 9.0;
 
 #[derive(Clone, Debug)]
-struct LayoutTableCell {
-    model: RtfTableCell,
-    lines: Vec<LayoutLine>,
-    #[allow(dead_code)]
-    left: f64,
-    #[allow(dead_code)]
-    right: f64,
-    #[allow(dead_code)]
-    width: f64,
-    y: f64,
-    height: f64,
-    content_height: f64,
-    top_border: f64,
-    bottom_border: f64,
-    pad_top: f64,
-    pad_bottom: f64,
-    v_align: VAlign,
+pub struct LayoutTableCell {
+    pub model: RtfTableCell,
+    pub lines: Vec<LayoutLine>,
+    pub left: f64,
+    pub right: f64,
+    pub width: f64,
+    pub y: f64,
+    pub height: f64,
+    pub content_height: f64,
+    pub top_border: f64,
+    pub bottom_border: f64,
+    pub top_border_merged: bool,
+    pub pad_left: f64,
+    pub pad_right: f64,
+    pub pad_top: f64,
+    pub pad_bottom: f64,
+    pub v_align: VAlign,
+    pub background: i32,
 }
 
 #[derive(Clone, Debug)]
-struct LayoutTableRow {
-    cells: Vec<LayoutTableCell>,
-    y: f64,
-    height: f64,
+pub struct LayoutTableRow {
+    pub model: RtfTableRow,
+    pub cells: Vec<LayoutTableCell>,
+    pub y: f64,
+    pub height: f64,
+    pub header: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LayoutTable {
+    pub rows: Vec<LayoutTableRow>,
+    pub x: f64,
+    pub width: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub color: i32,
+    pub is_border: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutImage {
+    pub data: Option<Vec<u8>>,
+    pub figure: Option<VectorFigure>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PdfPageLayout {
+    pub width: f64,
+    pub height: f64,
+    pub lines: Vec<LayoutLine>,
+    pub tables: Vec<LayoutTable>,
+    pub rects: Vec<LayoutRect>,
+    pub images: Vec<LayoutImage>,
+}
+
+impl PdfPageLayout {
+    fn new(width: f64, height: f64) -> Self {
+        Self {
+            width,
+            height,
+            lines: Vec::new(),
+            tables: Vec::new(),
+            rects: Vec::new(),
+            images: Vec::new(),
+        }
+    }
 }
 
 struct TableGrid {
@@ -98,9 +152,7 @@ impl TableGrid {
     }
 
     fn width(&self, row: &RtfTableRow) -> f64 {
-        row.cells
-            .last()
-            .map_or(0.0, |c| self.x(c.right_twips))
+        row.cells.last().map_or(0.0, |c| self.x(c.right_twips))
     }
 }
 
@@ -168,7 +220,7 @@ fn has_text(paragraph: &RtfParagraph) -> bool {
     paragraph
         .runs
         .iter()
-        .any(|r| !r.has_image && !r.text.is_empty())
+        .any(|r| r.image.is_none() && r.figure.is_none() && !r.text.is_empty())
 }
 
 fn band_has_page_number(blocks: &[RtfBlock]) -> bool {
@@ -307,14 +359,30 @@ fn place_line(line: &mut LayoutLine, start: f64, available: f64, y: f64, height:
         HAlign::Right => start + (available - aligned).max(0.0),
         _ => start,
     };
+    for glyph in &mut line.glyphs {
+        glyph.raise = if glyph.style.superscript {
+            (glyph.style.font_size * glyph.font.superscript_rise * 2.0).round() / 2.0
+        } else if glyph.style.subscript {
+            let inner = ((glyph.style.font_size * 2.0).round() / 2.0
+                * glyph.font.subscript_scale
+                * 2.0)
+                .round()
+                / 2.0;
+            -(inner * glyph.font.subscript_offset * 2.0).round() / 2.0
+        } else {
+            0.0
+        };
+    }
 }
 
-fn layout_band_height(
+fn layout_band(
     blocks: &[RtfBlock],
     fonts: &FontSet,
     setup: &PageSetup,
+    document: &RtfDocument,
     current_page_number: i32,
-) -> f64 {
+) -> Band {
+    let mut band = Band::default();
     let mut y = 0.0f64;
     for block in blocks {
         match block {
@@ -342,35 +410,111 @@ fn layout_band_height(
                     }
                 }
                 y += paragraph.space_before;
+                let mut first = true;
                 for mut line in lines {
-                    let h = measure_line(&mut line, fonts, paragraph);
-                    y += h;
+                    let height = measure_line(&mut line, fonts, paragraph);
+                    let start = setup.left()
+                        + paragraph.left_indent
+                        + if first {
+                            paragraph.first_line_indent
+                        } else {
+                            0.0
+                        };
+                    let available = setup.text_width()
+                        - paragraph.left_indent
+                        - paragraph.right_indent
+                        - if first {
+                            paragraph.first_line_indent
+                        } else {
+                            0.0
+                        };
+                    place_line(&mut line, start, available, y, height);
+                    band.lines.push(line);
+                    y += height;
+                    first = false;
                 }
-                for run in &paragraph.runs {
-                    if run.has_image {
-                        y += run.image_height.max(1.0);
-                    }
-                }
+                place_images_into(
+                    paragraph,
+                    &mut band.images,
+                    setup.left() + paragraph.left_indent,
+                    setup.text_width() - paragraph.left_indent - paragraph.right_indent,
+                    &mut y,
+                    document,
+                );
                 y += paragraph.space_after;
             }
             RtfBlock::Table(table) => {
                 let grid = TableGrid::new(table);
+                let table_width = table.rows.first().map_or(0.0, |r| grid.width(r));
                 let table_x = setup.left() + table.left_offset;
+                let mut laid = LayoutTable {
+                    rows: Vec::new(),
+                    x: table_x,
+                    width: table_width,
+                };
                 for row in &table.rows {
-                    let row_w = grid.width(row);
-                    let row_x = if table.alignment == HAlign::Center && row_w < setup.text_width() {
-                        table_x + (setup.text_width() - row_w) / 2.0
+                    let row_width = grid.width(row);
+                    let row_x = if table.alignment == HAlign::Center
+                        && row_width < setup.text_width()
+                    {
+                        table_x + (setup.text_width() - row_width) / 2.0
                     } else {
                         table_x
                     };
-                    let row_layout =
-                        build_row(row, row_x, fonts, Some(&grid), current_page_number);
+                    let mut row_layout = build_row(
+                        row,
+                        row_x,
+                        fonts,
+                        Some(&grid),
+                        current_page_number,
+                    );
+                    place_row(&mut row_layout, y);
+                    emit_row(
+                        &mut band.rects,
+                        &mut band.images,
+                        &row_layout,
+                        document,
+                    );
                     y += row_layout.height;
+                    laid.rows.push(row_layout);
                 }
+                band.tables.push(laid);
             }
         }
     }
-    y
+    band.height = y;
+    band
+}
+
+fn place_images_into(
+    paragraph: &RtfParagraph,
+    target: &mut Vec<LayoutImage>,
+    left: f64,
+    available: f64,
+    y: &mut f64,
+    _document: &RtfDocument,
+) {
+    for run in &paragraph.runs {
+        if run.image.is_none() && run.figure.is_none() {
+            continue;
+        }
+        let height = run.image_height.max(1.0);
+        let width = run.image_width;
+        let x = match paragraph.alignment {
+            HAlign::Center => left + ((available - width) / 2.0).max(0.0),
+            HAlign::Right => left + (available - width).max(0.0),
+            _ => left,
+        };
+        target.push(LayoutImage {
+            data: run.image.clone(),
+            figure: run.figure.clone(),
+            x,
+            y: *y,
+            width,
+            height,
+        });
+        *y += height;
+    }
 }
 
 fn build_row(
@@ -528,9 +672,13 @@ fn build_row(
             content_height: content,
             top_border: top_reserve,
             bottom_border: reserve,
+            top_border_merged: false,
+            pad_left,
+            pad_right,
             pad_top,
             pad_bottom,
             v_align: model.v_align,
+            background: model.background_index,
         });
         left = right;
     }
@@ -539,9 +687,11 @@ fn build_row(
         height = fonts.default.line_height_for(10.0);
     }
     LayoutTableRow {
+        model: row.clone(),
         cells,
         y: 0.0,
         height,
+        header: row.header,
     }
 }
 
@@ -553,21 +703,42 @@ fn border_reserve(border: CellBorder) -> f64 {
     }
 }
 
-fn merge_top_border(above: Option<&LayoutTableRow>, row: &mut LayoutTableRow) {
+struct AboveRow {
+    cell_bottoms: Vec<bool>,
+}
+
+impl AboveRow {
+    fn from_row(row: &LayoutTableRow) -> Self {
+        Self {
+            cell_bottoms: row
+                .cells
+                .iter()
+                .map(|c| c.model.border_bottom.set && c.model.border_bottom.advance() > 0.0)
+                .collect(),
+        }
+    }
+}
+
+fn merge_top_border(above: Option<&AboveRow>, row: &mut LayoutTableRow) {
     for cell in &mut row.cells {
         cell.top_border = border_reserve(cell.model.border_top);
+        cell.top_border_merged = false;
     }
-    if let Some(prev) = above {
-        if prev.cells.len() == row.cells.len() {
-            for (i, cell) in row.cells.iter_mut().enumerate() {
-                if prev.cells[i].model.border_bottom.set
-                    && prev.cells[i].model.border_bottom.advance() > 0.0
-                    && cell.model.border_top.set
-                {
-                    cell.top_border = 0.0;
-                }
-            }
+    let Some(prev) = above else {
+        return;
+    };
+    if prev.cell_bottoms.len() != row.cells.len() {
+        return;
+    }
+    for (i, cell) in row.cells.iter_mut().enumerate() {
+        if !prev.cell_bottoms[i] {
+            continue;
         }
+        if !cell.model.border_top.set {
+            continue;
+        }
+        cell.top_border = 0.0;
+        cell.top_border_merged = true;
     }
     let mut height = 0.0f64;
     for cell in &row.cells {
@@ -608,27 +779,524 @@ fn place_row(row: &mut LayoutTableRow, y: f64) {
             cursor = y + cell.top_border
                 + (row.height - cell.top_border - cell.bottom_border - content) / 2.0;
         }
+        let offset = cursor;
         for line in &mut cell.lines {
-            line.y += cursor;
-            line.baseline += cursor;
+            line.y += offset;
+            line.baseline += offset;
         }
     }
 }
 
-pub fn layout_page_count(document: &RtfDocument, fonts: &FontSet) -> usize {
-    let mut total_pages = 0usize;
+fn emit_row(
+    rects: &mut Vec<LayoutRect>,
+    _images: &mut Vec<LayoutImage>,
+    row: &LayoutTableRow,
+    document: &RtfDocument,
+) {
+    for cell in &row.cells {
+        if cell.background > 0 && cell.width > 0.0 {
+            rects.push(LayoutRect {
+                x: cell.left,
+                y: row.y + cell.top_border,
+                width: cell.width,
+                height: row.height - cell.top_border - cell.bottom_border,
+                color: document.color(cell.background),
+                is_border: false,
+            });
+        }
+        let model = &cell.model;
+        if model.border_top.set && model.border_top.width > 0.0 && !cell.top_border_merged {
+            add_border(rects, cell.left, row.y, cell.width, model.border_top, document, false);
+        }
+        if model.border_bottom.set && model.border_bottom.width > 0.0 {
+            add_border(
+                rects,
+                cell.left,
+                row.y + row.height,
+                cell.width,
+                model.border_bottom,
+                document,
+                true,
+            );
+        }
+        if model.border_left.set && model.border_left.width > 0.0 {
+            add_border_vertical(
+                rects,
+                cell.left,
+                row.y,
+                row.height,
+                model.border_left,
+                document,
+            );
+        }
+        if model.border_right.set && model.border_right.width > 0.0 {
+            add_border_vertical(
+                rects,
+                cell.right,
+                row.y,
+                row.height,
+                model.border_right,
+                document,
+            );
+        }
+    }
+    if row.model.border.set && row.model.border.width > 0.0 {
+        let width: f64 = row.cells.iter().map(|c| c.width).sum();
+        let x = row.cells.first().map_or(0.0, |c| c.left);
+        let border = CellBorder {
+            set: true,
+            width: row.model.border.width,
+            color_index: row.model.border.color_index,
+            double: row.model.border.double,
+        };
+        add_border(rects, x, row.y + row.height, width, border, document, true);
+    }
+}
+
+fn add_border(
+    rects: &mut Vec<LayoutRect>,
+    x: f64,
+    y: f64,
+    width: f64,
+    border: CellBorder,
+    document: &RtfDocument,
+    above: bool,
+) {
+    let outer = if above { y - border.advance() } else { y };
+    rects.push(LayoutRect {
+        x,
+        y: outer,
+        width,
+        height: border.width,
+        color: document.color(border.color_index),
+        is_border: true,
+    });
+    if !border.double {
+        return;
+    }
+    rects.push(LayoutRect {
+        x,
+        y: outer + 2.0 * border.width,
+        width,
+        height: border.width,
+        color: document.color(border.color_index),
+        is_border: true,
+    });
+}
+
+fn add_border_vertical(
+    rects: &mut Vec<LayoutRect>,
+    x: f64,
+    y: f64,
+    height: f64,
+    border: CellBorder,
+    document: &RtfDocument,
+) {
+    rects.push(LayoutRect {
+        x: x - border.width / 2.0,
+        y,
+        width: border.width,
+        height,
+        color: document.color(border.color_index),
+        is_border: true,
+    });
+    if !border.double {
+        return;
+    }
+    rects.push(LayoutRect {
+        x: x - border.width / 2.0 + 2.0 * border.width,
+        y,
+        width: border.width,
+        height,
+        color: document.color(border.color_index),
+        is_border: true,
+    });
+}
+
+#[derive(Clone, Debug, Default)]
+struct Band {
+    lines: Vec<LayoutLine>,
+    tables: Vec<LayoutTable>,
+    rects: Vec<LayoutRect>,
+    images: Vec<LayoutImage>,
+    height: f64,
+}
+
+fn append_band(page: &mut PdfPageLayout, band: &Band, top: f64) {
+    for line in &band.lines {
+        page.lines.push(shift_line(line, top));
+    }
+    for table in &band.tables {
+        let mut copy = LayoutTable {
+            rows: Vec::new(),
+            x: table.x,
+            width: table.width,
+        };
+        for row in &table.rows {
+            let mut row_copy = LayoutTableRow {
+                model: row.model.clone(),
+                cells: Vec::new(),
+                y: row.y + top,
+                height: row.height,
+                header: row.header,
+            };
+            for cell in &row.cells {
+                let mut cell_copy = LayoutTableCell {
+                    model: cell.model.clone(),
+                    lines: Vec::new(),
+                    left: cell.left,
+                    right: cell.right,
+                    width: cell.width,
+                    y: cell.y + top,
+                    height: cell.height,
+                    content_height: cell.content_height,
+                    top_border: 0.0,
+                    bottom_border: 0.0,
+                    top_border_merged: cell.top_border_merged,
+                    pad_left: cell.pad_left,
+                    pad_right: cell.pad_right,
+                    pad_top: cell.pad_top,
+                    pad_bottom: cell.pad_bottom,
+                    v_align: cell.v_align,
+                    background: cell.background,
+                };
+                for line in &cell.lines {
+                    cell_copy.lines.push(shift_line(line, top));
+                }
+                row_copy.cells.push(cell_copy);
+            }
+            copy.rows.push(row_copy);
+        }
+        page.tables.push(copy);
+    }
+    for rect in &band.rects {
+        page.rects.push(LayoutRect {
+            x: rect.x,
+            y: rect.y + top,
+            width: rect.width,
+            height: rect.height,
+            color: rect.color,
+            is_border: false,
+        });
+    }
+    for image in &band.images {
+        page.images.push(LayoutImage {
+            data: image.data.clone(),
+            figure: image.figure.clone(),
+            x: image.x,
+            y: image.y + top,
+            width: image.width,
+            height: image.height,
+        });
+    }
+}
+
+fn shift_line(line: &LayoutLine, dy: f64) -> LayoutLine {
+    LayoutLine {
+        glyphs: line.glyphs.clone(),
+        alignment: line.alignment,
+        ends_at_hard_break: line.ends_at_hard_break,
+        ends_with_soft_break: line.ends_with_soft_break,
+        empty_font_size: line.empty_font_size,
+        empty_font_number: line.empty_font_number,
+        empty_line_height: line.empty_line_height,
+        x: line.x,
+        y: line.y + dy,
+        width: line.width,
+        height: line.height,
+        descent: line.descent,
+        baseline: line.baseline + dy,
+        baseline_offset: line.baseline_offset,
+        exact_height: 0.0,
+    }
+}
+
+struct SectionLayout<'a> {
+    section: &'a RtfSection,
+    fonts: &'a FontSet,
+    document: &'a RtfDocument,
+    header_field: bool,
+    footer_field: bool,
+    header: Band,
+    footer: Band,
+    first_number: i32,
+    pages: Vec<PdfPageLayout>,
+    current_page_number: i32,
+    body_top: f64,
+    body_bottom: f64,
+    body_left: f64,
+    body_width: f64,
+}
+
+impl<'a> SectionLayout<'a> {
+    fn new_page(&mut self) {
+        let setup = &self.section.setup;
+        let mut page = PdfPageLayout::new(setup.width(), setup.height());
+        self.current_page_number = self.first_number + self.pages.len() as i32;
+        let header = if self.header_field {
+            layout_band(
+                &self.section.header,
+                self.fonts,
+                setup,
+                self.document,
+                self.current_page_number,
+            )
+        } else {
+            self.header.clone()
+        };
+        append_band(&mut page, &header, setup.header_top());
+        let footer = if self.footer_field {
+            layout_band(
+                &self.section.footer,
+                self.fonts,
+                setup,
+                self.document,
+                self.current_page_number,
+            )
+        } else {
+            self.footer.clone()
+        };
+        append_band(&mut page, &footer, setup.footer_bottom() - footer.height);
+        self.pages.push(page);
+    }
+
+    fn page_has_content(&self) -> bool {
+        self.pages
+            .last()
+            .is_some_and(|p| !p.lines.is_empty() || !p.tables.is_empty())
+    }
+
+    fn place_images_page(
+        &mut self,
+        paragraph: &RtfParagraph,
+        left: f64,
+        available: f64,
+        y: &mut f64,
+    ) {
+        for run in &paragraph.runs {
+            if run.image.is_none() && run.figure.is_none() {
+                continue;
+            }
+            let height = run.image_height.max(1.0);
+            if self.body_bottom > 0.0 && *y + height > self.body_bottom + 1e-6 {
+                self.new_page();
+                *y = self.body_top;
+            }
+            let width = run.image_width;
+            let x = match paragraph.alignment {
+                HAlign::Center => left + ((available - width) / 2.0).max(0.0),
+                HAlign::Right => left + (available - width).max(0.0),
+                _ => left,
+            };
+            self.pages.last_mut().unwrap().images.push(LayoutImage {
+                data: run.image.clone(),
+                figure: run.figure.clone(),
+                x,
+                y: *y,
+                width,
+                height,
+            });
+            *y += height;
+        }
+    }
+
+    fn layout_paragraph(&mut self, paragraph: &RtfParagraph, y: &mut f64) {
+        let inner = (self.body_width - paragraph.left_indent - paragraph.right_indent).max(1.0);
+        if paragraph.runs.is_empty() {
+            let height = empty_line_height(paragraph, self.fonts);
+            if *y + height > self.body_bottom + 1e-6 && self.page_has_content() {
+                self.new_page();
+                *y = self.body_top;
+            }
+            *y += height;
+            return;
+        }
+        let lines = if has_text(paragraph) {
+            break_paragraph(
+                paragraph,
+                self.fonts,
+                inner,
+                CellBreakContext::BODY,
+                self.current_page_number,
+            )
+        } else {
+            Vec::new()
+        };
+        *y += paragraph.space_before;
+        let mut first = true;
+        for mut line in lines {
+            let height = measure_line(&mut line, self.fonts, paragraph);
+            if *y + height > self.body_bottom + 1e-6 && !first {
+                self.new_page();
+                *y = self.body_top;
+            }
+            if *y + height > self.body_bottom + 1e-6 && first && self.page_has_content() {
+                self.new_page();
+                *y = self.body_top;
+            }
+            let start = self.body_left
+                + paragraph.left_indent
+                + if first {
+                    paragraph.first_line_indent
+                } else {
+                    0.0
+                };
+            let available = inner - if first { paragraph.first_line_indent } else { 0.0 };
+            place_line(&mut line, start, available, *y, height);
+            self.pages.last_mut().unwrap().lines.push(line);
+            *y += height;
+            first = false;
+        }
+        self.place_images_page(
+            paragraph,
+            self.body_left + paragraph.left_indent,
+            inner,
+            y,
+        );
+        *y += paragraph.space_after;
+    }
+
+    fn layout_table(
+        &mut self,
+        table: &RtfTable,
+        y: &mut f64,
+        open_table: &mut Option<(usize, usize)>,
+        table_header_rows: &mut Vec<RtfTableRow>,
+        is_first: bool,
+        continuation: bool,
+        prev_empty_mark: bool,
+    ) {
+        let grid = TableGrid::new(table);
+        let table_width = table.rows.first().map_or(0.0, |r| grid.width(r));
+        let table_x = self.body_left + table.left_offset;
+        let body_width = self.body_width;
+        let row_x = |r: &RtfTableRow| -> f64 {
+            let row_width = grid.width(r);
+            if table.alignment == HAlign::Center && row_width < body_width {
+                table_x + (body_width - row_width) / 2.0
+            } else {
+                table_x
+            }
+        };
+        if table_header_rows.is_empty() {
+            for row in &table.rows {
+                if !row.header {
+                    break;
+                }
+                table_header_rows.push(row.clone());
+            }
+        }
+        if continuation
+            && prev_empty_mark
+            && is_first
+            && !table.rows.is_empty()
+            && table_width >= self.body_width - SECTION_START_SLACK
+        {
+            *y += empty_height(
+                &self
+                    .fonts
+                    .for_font(self.document.default_font_number, false, false),
+                self.document.default_font_size,
+            );
+        }
+
+        let mut repeat_headers = false;
+        let mut row_cursor = *y;
+        let mut above_row: Option<AboveRow> = None;
+
+        for row in &table.rows {
+            let rx = row_x(row);
+            let mut laid = build_row(
+                row,
+                rx,
+                self.fonts,
+                Some(&grid),
+                self.current_page_number,
+            );
+            merge_top_border(above_row.as_ref(), &mut laid);
+            if open_table.is_some()
+                && row_cursor + laid.height > self.body_bottom + 1e-6
+            {
+                self.new_page();
+                *open_table = None;
+                repeat_headers = true;
+                row_cursor = self.body_top;
+                above_row = None;
+                *y = self.body_top;
+            }
+            if open_table.is_none() {
+                let page_index = self.pages.len() - 1;
+                let table_index = {
+                    let page = self.pages.last_mut().unwrap();
+                    page.tables.push(LayoutTable {
+                        rows: Vec::new(),
+                        x: table_x,
+                        width: table_width,
+                    });
+                    page.tables.len() - 1
+                };
+                *open_table = Some((page_index, table_index));
+                if repeat_headers && !row.header {
+                    for header_row in table_header_rows.iter() {
+                        let mut repeated = build_row(
+                            header_row,
+                            row_x(header_row),
+                            self.fonts,
+                            Some(&grid),
+                            self.current_page_number,
+                        );
+                        merge_top_border(above_row.as_ref(), &mut repeated);
+                        let exact = repeated.height;
+                        snap_row(&mut repeated, row_cursor);
+                        let placed_y = repeated.y;
+                        place_row(&mut repeated, placed_y);
+                        {
+                            let page = self.pages.last_mut().unwrap();
+                            emit_row(&mut page.rects, &mut page.images, &repeated, self.document);
+                        }
+                        above_row = Some(AboveRow::from_row(&repeated));
+                        if let Some((pi, ti)) = *open_table {
+                            self.pages[pi].tables[ti].rows.push(repeated);
+                        }
+                        row_cursor += exact;
+                    }
+                }
+                repeat_headers = false;
+                merge_top_border(above_row.as_ref(), &mut laid);
+            }
+            let exact_height = laid.height;
+            snap_row(&mut laid, row_cursor);
+            let placed_y = laid.y;
+            place_row(&mut laid, placed_y);
+            {
+                let page = self.pages.last_mut().unwrap();
+                emit_row(&mut page.rects, &mut page.images, &laid, self.document);
+            }
+            above_row = Some(AboveRow::from_row(&laid));
+            if let Some((pi, ti)) = *open_table {
+                self.pages[pi].tables[ti].rows.push(laid);
+            }
+            row_cursor += exact_height;
+            *y = row_cursor;
+        }
+        table_header_rows.clear();
+    }
+}
+
+pub fn layout_pages(document: &RtfDocument, fonts: &FontSet) -> Vec<PdfPageLayout> {
+    let mut pages: Vec<PdfPageLayout> = Vec::new();
     for i in 0..document.sections.len() {
         let setup = &document.sections[i].setup;
         let first_number = if setup.restart_page_numbering {
             setup.page_number_start.max(0)
         } else {
-            total_pages as i32 + 1
+            pages.len() as i32 + 1
         };
         let prev_empty_mark = i > 0
             && document.sections[i - 1].body.last().is_some_and(|b| {
                 matches!(b, RtfBlock::Paragraph(p) if p.runs.is_empty())
             });
-        total_pages += layout_section_pages(
+        let mut section_pages = layout_section(
             &document.sections[i],
             fonts,
             document,
@@ -636,245 +1304,85 @@ pub fn layout_page_count(document: &RtfDocument, fonts: &FontSet) -> usize {
             prev_empty_mark,
             first_number,
         );
+        pages.append(&mut section_pages);
     }
-    total_pages.max(1)
+    if pages.is_empty() {
+        let setup = document
+            .sections
+            .first()
+            .map_or_else(PageSetup::default, |s| s.setup.clone());
+        pages.push(PdfPageLayout::new(setup.width(), setup.height()));
+    }
+    pages
 }
 
-fn layout_section_pages(
+fn layout_section(
     section: &RtfSection,
     fonts: &FontSet,
     document: &RtfDocument,
     continuation: bool,
     prev_empty_mark: bool,
     first_number: i32,
-) -> usize {
+) -> Vec<PdfPageLayout> {
     let setup = &section.setup;
     let header_field = band_has_page_number(&section.header);
-    let mut current_page_number = first_number;
-    let header_h = layout_band_height(&section.header, fonts, setup, current_page_number);
-    let _footer_h = layout_band_height(&section.footer, fonts, setup, current_page_number);
-
-    let body_top = if section.header_defined {
-        setup.top().max(setup.header_top() + header_h)
-    } else {
-        setup.top()
+    let footer_field = band_has_page_number(&section.footer);
+    let header = layout_band(&section.header, fonts, setup, document, first_number);
+    let footer = layout_band(&section.footer, fonts, setup, document, first_number);
+    let body_top = setup.top().max(setup.header_top() + header.height);
+    let mut state = SectionLayout {
+        section,
+        fonts,
+        document,
+        header_field,
+        footer_field,
+        header,
+        footer,
+        first_number,
+        pages: Vec::new(),
+        current_page_number: first_number,
+        body_top,
+        body_bottom: setup.bottom(),
+        body_left: setup.left(),
+        body_width: setup.text_width(),
     };
-    let default_face = fonts.for_font(document.default_font_number, false, false);
-    let default_line_height = empty_height(&default_face, document.default_font_size);
-    let wide_table_floor = if section.header_defined {
-        body_top.max(setup.top() + default_line_height)
-    } else {
-        body_top
-    };
-    let body_bottom = setup.bottom();
-    let body_left = setup.left();
-    let body_width = setup.text_width();
-
-    let mut page_count = 0usize;
-    let mut page_has_content = false;
-    let mut y = 0.0f64;
-
-    let new_page = |page_count: &mut usize,
-                    page_has_content: &mut bool,
-                    y: &mut f64,
-                    cur_num: &mut i32| {
-        *cur_num = first_number + *page_count as i32;
-        if header_field {
-            let _ = layout_band_height(&section.header, fonts, setup, *cur_num);
-        }
-        *page_count += 1;
-        *page_has_content = false;
-        *y = body_top;
-    };
-
-    new_page(&mut page_count, &mut page_has_content, &mut y, &mut current_page_number);
-
-    let mut table_open = false;
-    let mut table_header_rows: Vec<&RtfTableRow> = Vec::new();
+    state.new_page();
+    let mut y = state.body_top;
+    let mut open_table: Option<(usize, usize)> = None;
+    let mut table_header_rows: Vec<RtfTableRow> = Vec::new();
     let mut first_block = true;
-    let mark_floor = if continuation && prev_empty_mark {
-        setup.top() + default_line_height
-    } else {
-        0.0
-    };
-    let mut leading_empty = false;
 
     for block in &section.body {
         let is_first = first_block;
         first_block = false;
         match block {
             RtfBlock::Paragraph(paragraph) => {
-                table_open = false;
-                if is_first && paragraph.runs.is_empty() && mark_floor > 0.0 {
-                    leading_empty = true;
+                if open_table.is_some() {
+                    open_table = None;
                 }
-                if paragraph.page_break_after && page_has_content {
-                    new_page(
-                        &mut page_count,
-                        &mut page_has_content,
-                        &mut y,
-                        &mut current_page_number,
-                    );
-                }
-                let inner = (body_width - paragraph.left_indent - paragraph.right_indent).max(1.0);
-                if paragraph.runs.is_empty() {
-                    let h = empty_line_height(paragraph, fonts);
-                    if y + h > body_bottom + 1e-6 && page_has_content {
-                        new_page(
-                            &mut page_count,
-                            &mut page_has_content,
-                            &mut y,
-                            &mut current_page_number,
-                        );
-                    }
-                    y += h;
-                } else {
-                    let lines = if has_text(paragraph) {
-                        break_paragraph(
-                            paragraph,
-                            fonts,
-                            inner,
-                            CellBreakContext::BODY,
-                            current_page_number,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    y += paragraph.space_before;
-                    let mut first = true;
-                    for mut line in lines {
-                        let h = measure_line(&mut line, fonts, paragraph);
-                        if y + h > body_bottom + 1e-6 && (!first || page_has_content) {
-                            new_page(
-                                &mut page_count,
-                                &mut page_has_content,
-                                &mut y,
-                                &mut current_page_number,
-                            );
-                        }
-                        page_has_content = true;
-                        y += h;
-                        first = false;
-                    }
-                    for run in &paragraph.runs {
-                        if !run.has_image {
-                            continue;
-                        }
-                        let h = run.image_height.max(1.0);
-                        if body_bottom > 0.0 && y + h > body_bottom + 1e-6 {
-                            new_page(
-                                &mut page_count,
-                                &mut page_has_content,
-                                &mut y,
-                                &mut current_page_number,
-                            );
-                        }
-                        y += h;
-                    }
-                    y += paragraph.space_after;
+                state.layout_paragraph(paragraph, &mut y);
+                if paragraph.page_break_after && state.page_has_content() {
+                    state.new_page();
+                    y = state.body_top;
                 }
             }
             RtfBlock::Table(table) => {
-                let grid = TableGrid::new(table);
-                let table_width = table.rows.first().map_or(0.0, |r| grid.width(r));
-                let table_x = body_left + table.left_offset;
-                let row_x = |r: &RtfTableRow| -> f64 {
-                    let rw = grid.width(r);
-                    if table.alignment == HAlign::Center && rw < body_width {
-                        table_x + (body_width - rw) / 2.0
-                    } else {
-                        table_x
-                    }
-                };
-                if table_header_rows.is_empty() {
-                    for row in &table.rows {
-                        if !row.header {
-                            break;
-                        }
-                        table_header_rows.push(row);
-                    }
-                }
-                if continuation
-                    && prev_empty_mark
-                    && is_first
-                    && !table.rows.is_empty()
-                    && table_width >= body_width - SECTION_START_SLACK
-                {
-                    y += default_line_height;
-                }
-                if leading_empty {
-                    if y < mark_floor {
-                        y = mark_floor;
-                    }
-                    leading_empty = false;
-                }
-
-                let mut repeat_headers = false;
-                let mut row_cursor = y;
-                let mut above_row: Option<LayoutTableRow> = None;
-
-                for row in &table.rows {
-                    let rx = row_x(row);
-                    let mut laid = build_row(row, rx, fonts, Some(&grid), current_page_number);
-                    merge_top_border(above_row.as_ref(), &mut laid);
-                    if table_open && row_cursor + laid.height > body_bottom + 1e-6 {
-                        new_page(
-                            &mut page_count,
-                            &mut page_has_content,
-                            &mut y,
-                            &mut current_page_number,
-                        );
-                        table_open = false;
-                        repeat_headers = true;
-                        row_cursor = y;
-                        above_row = None;
-                    }
-                    if !table_open && row_cursor < wide_table_floor {
-                        let row_wide = grid.width(row) >= body_width - SECTION_START_SLACK;
-                        let header_wide = repeat_headers
-                            && table_header_rows
-                                .iter()
-                                .any(|hr| grid.width(hr) >= body_width - SECTION_START_SLACK);
-                        if row_wide || header_wide {
-                            row_cursor = wide_table_floor;
-                        }
-                    }
-                    if !table_open {
-                        table_open = true;
-                        page_has_content = true;
-                        if repeat_headers && !row.header {
-                            for &hr in &table_header_rows {
-                                let mut repeated = build_row(
-                                    hr,
-                                    row_x(hr),
-                                    fonts,
-                                    Some(&grid),
-                                    current_page_number,
-                                );
-                                merge_top_border(above_row.as_ref(), &mut repeated);
-                                let exact = repeated.height;
-                                snap_row(&mut repeated, row_cursor);
-                                let ry = repeated.y;
-                                place_row(&mut repeated, ry);
-                                row_cursor += exact;
-                                above_row = Some(repeated);
-                            }
-                        }
-                        repeat_headers = false;
-                        merge_top_border(above_row.as_ref(), &mut laid);
-                    }
-                    let exact_height = laid.height;
-                    snap_row(&mut laid, row_cursor);
-                    let ly = laid.y;
-                    place_row(&mut laid, ly);
-                    row_cursor += exact_height;
-                    above_row = Some(laid);
-                    y = row_cursor;
-                }
-                table_header_rows.clear();
+                state.layout_table(
+                    table,
+                    &mut y,
+                    &mut open_table,
+                    &mut table_header_rows,
+                    is_first,
+                    continuation,
+                    prev_empty_mark,
+                );
             }
         }
     }
+    state.pages
+}
 
-    page_count
+#[allow(dead_code)]
+pub fn layout_page_count(document: &RtfDocument, fonts: &FontSet) -> usize {
+    layout_pages(document, fonts).len()
 }

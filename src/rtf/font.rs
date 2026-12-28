@@ -35,6 +35,13 @@ pub struct TrueTypeFont {
     pub bold: bool,
     pub italic: bool,
     pub units_per_em: i32,
+    pub num_glyphs: i32,
+    pub cap_height_units: i32,
+    pub bbox_x_min: i32,
+    pub bbox_y_min: i32,
+    pub bbox_x_max: i32,
+    pub bbox_y_max: i32,
+    pub italic_angle: f64,
     pub ascent_units: i32,
     pub descent_units: i32,
     pub line_gap_units: i32,
@@ -47,8 +54,14 @@ pub struct TrueTypeFont {
     pub subscript_offset: f64,
 
     data: Vec<u8>,
+    tables: HashMap<[u8; 4], (usize, usize)>,
     hmtx_offset: usize,
     number_of_h_metrics: usize,
+    loca_offset: Option<usize>,
+    loca_length: usize,
+    glyf_offset: Option<usize>,
+    glyf_length: usize,
+    long_loca: bool,
     cmap_sub: Option<CmapSubtable>,
 }
 
@@ -62,6 +75,10 @@ impl TrueTypeFont {
         let hhea = table(b"hhea");
         let hmtx = table(b"hmtx");
         let os2 = table(b"OS/2");
+        let maxp = table(b"maxp");
+        let post = table(b"post");
+        let loca = table(b"loca");
+        let glyf = table(b"glyf");
         let name = table(b"name");
         let cmap = table(b"cmap");
 
@@ -94,12 +111,27 @@ impl TrueTypeFont {
                 descent_units = s16_at(o + 40);
             }
         }
+        let num_glyphs = maxp.map_or(0, |(o, _)| u16_at(o + 4) as i32);
+        let long_loca = head.is_some_and(|(o, _)| u16_at(o + 50) == 1);
+        let loca_offset = loca.map(|(o, _)| o);
+        let loca_length = loca.map_or(0, |(_, l)| l);
+        let glyf_offset = glyf.map(|(o, _)| o);
+        let glyf_length = glyf.map_or(0, |(_, l)| l);
+        let bbox_x_min = head.map_or(0, |(o, _)| s16_at(o + 36));
+        let bbox_y_min = head.map_or(0, |(o, _)| s16_at(o + 38));
+        let bbox_x_max = head.map_or(0, |(o, _)| s16_at(o + 40));
+        let bbox_y_max = head.map_or(0, |(o, _)| s16_at(o + 42));
         let number_of_h_metrics = hhea.map_or(0, |(o, _)| u16_at(o + 34) as usize);
         let hmtx_offset = hmtx.map_or(usize::MAX, |(o, _)| o);
 
+        let mut cap_height_units = 0i32;
         let mut win_ascent_units = 0i32;
         let mut win_descent_units = 0i32;
         if let Some((o, _)) = os2 {
+            let version = u16_at(o);
+            if version >= 2 && o + 90 <= data.len() {
+                cap_height_units = s16_at(o + 88);
+            }
             if o + 78 <= data.len() {
                 win_ascent_units = u16_at(o + 74) as i32;
                 win_descent_units = u16_at(o + 76) as i32;
@@ -109,6 +141,10 @@ impl TrueTypeFont {
                 descent_units = s16_at(o + 70);
             }
         }
+        if cap_height_units <= 0 {
+            cap_height_units = (ascent_units as f64 * 0.72) as i32;
+        }
+        let italic_angle = post.map_or(0.0, |(o, _)| u32_at(o + 4) as i32 as f64 / 65536.0);
         if win_ascent_units <= 0 {
             win_ascent_units = ascent_units;
         }
@@ -179,6 +215,13 @@ impl TrueTypeFont {
             bold,
             italic,
             units_per_em,
+            num_glyphs,
+            cap_height_units,
+            bbox_x_min,
+            bbox_y_min,
+            bbox_x_max,
+            bbox_y_max,
+            italic_angle,
             ascent_units,
             descent_units,
             line_gap_units,
@@ -190,8 +233,14 @@ impl TrueTypeFont {
             subscript_scale,
             subscript_offset,
             data,
+            tables,
             hmtx_offset,
             number_of_h_metrics,
+            loca_offset,
+            loca_length,
+            glyf_offset,
+            glyf_length,
+            long_loca,
             cmap_sub,
         }
     }
@@ -523,6 +572,237 @@ impl TrueTypeFont {
 
     pub fn east_asian_descent_for(&self, size_points: f64) -> f64 {
         self.win_descent_units as f64 * size_points / self.units_per_em as f64 + 0.15 * size_points
+    }
+
+    pub fn subset(&self, used_glyphs: &HashSet<i32>) -> Vec<u8> {
+        let mut used: HashSet<i32> = used_glyphs.clone();
+        used.insert(0);
+        let existing: Vec<i32> = used.iter().copied().collect();
+        for gid in existing {
+            self.add_components(gid, &mut used);
+        }
+        used.insert(0);
+
+        let num = self.num_glyphs.max(0) as usize;
+        let mut glyf_stream: Vec<u8> = Vec::new();
+        let mut loca: Vec<u32> = vec![0; num + 1];
+        for gid in 0..num {
+            loca[gid] = glyf_stream.len() as u32;
+            if used.contains(&(gid as i32)) {
+                let (start, end) = self.glyph_range(gid as i32);
+                if end > start {
+                    glyf_stream.extend_from_slice(&self.data[start..end]);
+                    while glyf_stream.len() % 4 != 0 {
+                        glyf_stream.push(0);
+                    }
+                }
+            }
+        }
+        loca[num] = glyf_stream.len() as u32;
+
+        let mut loca_bytes = vec![0u8; (num + 1) * 4];
+        for (i, v) in loca.iter().enumerate() {
+            let b = v.to_be_bytes();
+            loca_bytes[i * 4..i * 4 + 4].copy_from_slice(&b);
+        }
+
+        let mut head = self.table_bytes(b"head");
+        if head.len() >= 52 {
+            head[50] = 0;
+            head[51] = 1;
+            head[8] = 0;
+            head[9] = 0;
+            head[10] = 0;
+            head[11] = 0;
+        }
+        let maxp = self.table_bytes(b"maxp");
+        let hmtx = self.table_bytes(b"hmtx");
+        let hhea = self.table_bytes(b"hhea");
+        let os2 = self.table_bytes(b"OS/2");
+        let post = self.table_bytes(b"post");
+        let name = self.table_bytes(b"name");
+        let cvt = self.table_bytes(b"cvt ");
+        let fpgm = self.table_bytes(b"fpgm");
+        let prep = self.table_bytes(b"prep");
+        let gasp = self.table_bytes(b"gasp");
+
+        use std::collections::BTreeMap;
+        let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+        tables.insert(*b"head", head);
+        tables.insert(*b"hhea", hhea);
+        tables.insert(*b"maxp", maxp);
+        tables.insert(*b"hmtx", hmtx);
+        tables.insert(*b"loca", loca_bytes);
+        tables.insert(*b"glyf", glyf_stream);
+        for (tag, bytes) in [
+            (*b"OS/2", os2),
+            (*b"post", post),
+            (*b"name", name),
+            (*b"cvt ", cvt),
+            (*b"fpgm", fpgm),
+            (*b"prep", prep),
+            (*b"gasp", gasp),
+        ] {
+            if !bytes.is_empty() {
+                tables.insert(tag, bytes);
+            }
+        }
+        Self::write_font(&tables)
+    }
+
+    fn table_bytes(&self, tag: &[u8; 4]) -> Vec<u8> {
+        match self.tables.get(tag) {
+            Some((o, l)) if *o <= self.data.len() && *l <= self.data.len() - *o => {
+                self.data[*o..*o + *l].to_vec()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn u16_at(&self, offset: usize) -> u16 {
+        if offset + 2 <= self.data.len() {
+            u16::from_be_bytes([self.data[offset], self.data[offset + 1]])
+        } else {
+            0
+        }
+    }
+
+    fn s16_at(&self, offset: usize) -> i32 {
+        self.u16_at(offset) as i16 as i32
+    }
+
+    fn u32_at(&self, offset: usize) -> u32 {
+        if offset + 4 <= self.data.len() {
+            u32::from_be_bytes([
+                self.data[offset],
+                self.data[offset + 1],
+                self.data[offset + 2],
+                self.data[offset + 3],
+            ])
+        } else {
+            0
+        }
+    }
+
+    fn glyph_range(&self, gid: i32) -> (usize, usize) {
+        if gid < 0 || gid >= self.num_glyphs {
+            return (0, 0);
+        }
+        let Some(loca) = self.loca_offset else {
+            return (0, 0);
+        };
+        let Some(glyf) = self.glyf_offset else {
+            return (0, 0);
+        };
+        let g = gid as usize;
+        let (start, end) = if self.long_loca {
+            (
+                self.u32_at(loca + g * 4) as usize,
+                self.u32_at(loca + g * 4 + 4) as usize,
+            )
+        } else {
+            (
+                self.u16_at(loca + g * 2) as usize * 2,
+                self.u16_at(loca + g * 2 + 2) as usize * 2,
+            )
+        };
+        if end > self.glyf_length || end < start {
+            return (0, 0);
+        }
+        (glyf + start, glyf + end)
+    }
+
+    fn add_components(&self, gid: i32, used: &mut HashSet<i32>) {
+        let (start, end) = self.glyph_range(gid);
+        if end < start + 10 {
+            return;
+        }
+        if self.s16_at(start) >= 0 {
+            return;
+        }
+        let mut p = start + 10;
+        while p + 4 <= end {
+            let flags = ((self.data[p] as u16) << 8) | self.data[p + 1] as u16;
+            let component = ((self.data[p + 2] as u16) << 8) | self.data[p + 3] as u16;
+            let component = component as i32;
+            if used.insert(component) {
+                self.add_components(component, used);
+            }
+            p += 4;
+            p += if flags & 0x0001 != 0 { 4 } else { 2 };
+            if flags & 0x0008 != 0 {
+                p += 2;
+            } else if flags & 0x0040 != 0 {
+                p += 4;
+            } else if flags & 0x0080 != 0 {
+                p += 8;
+            }
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_font(tables: &std::collections::BTreeMap<[u8; 4], Vec<u8>>) -> Vec<u8> {
+        let count = tables.len();
+        let mut search_range = 1usize;
+        let mut entry_selector = 0usize;
+        while search_range * 2 <= count {
+            search_range *= 2;
+            entry_selector += 1;
+        }
+        search_range *= 16;
+        let range_shift = count * 16 - search_range;
+        let header_length = 12 + count * 16;
+        let offset = (header_length + 3) / 4 * 4;
+        let mut table_offsets = Vec::with_capacity(count);
+        let mut total = offset;
+        for data in tables.values() {
+            table_offsets.push(total);
+            total += (data.len() + 3) / 4 * 4;
+        }
+        let mut output = vec![0u8; total];
+        output[0] = 0x00;
+        output[1] = 0x01;
+        output[2] = 0x00;
+        output[3] = 0x00;
+        let write_u16 = |buf: &mut [u8], off: usize, value: usize| {
+            buf[off] = (value >> 8) as u8;
+            buf[off + 1] = value as u8;
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, value: u64| {
+            buf[off] = (value >> 24) as u8;
+            buf[off + 1] = (value >> 16) as u8;
+            buf[off + 2] = (value >> 8) as u8;
+            buf[off + 3] = value as u8;
+        };
+        write_u16(&mut output, 4, count);
+        write_u16(&mut output, 6, search_range);
+        write_u16(&mut output, 8, entry_selector);
+        write_u16(&mut output, 10, range_shift);
+        for (i, (tag, data)) in tables.iter().enumerate() {
+            let record = 12 + i * 16;
+            output[record..record + 4].copy_from_slice(tag);
+            write_u32(&mut output, record + 4, Self::checksum(data));
+            write_u32(&mut output, record + 8, table_offsets[i] as u64);
+            write_u32(&mut output, record + 12, data.len() as u64);
+            output[table_offsets[i]..table_offsets[i] + data.len()].copy_from_slice(data);
+        }
+        output
+    }
+
+    fn checksum(data: &[u8]) -> u64 {
+        let mut sum: u64 = 0;
+        let mut i = 0;
+        while i < data.len() {
+            let mut value: u64 = 0;
+            for j in 0..4 {
+                value = (value << 8) | if i + j < data.len() { data[i + j] as u64 } else { 0 };
+            }
+            sum = sum.wrapping_add(value);
+            i += 4;
+        }
+        sum & 0xFFFF_FFFF
     }
 
     pub fn find(family: &str, bold: bool, italic: bool) -> Option<Arc<TrueTypeFont>> {

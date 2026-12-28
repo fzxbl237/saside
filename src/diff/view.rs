@@ -1,3 +1,4 @@
+use std::cell::Cell as BoundsCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -6,13 +7,19 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 const TABLE_ZOOM_MIN: f32 = 0.5;
 const TABLE_ZOOM_MAX: f32 = 2.5;
 const TABLE_ZOOM_STEP: f32 = 0.1;
+
+use crate::components::{
+    Combobox, ComboboxOption, ComboboxPick, ComboboxDismiss, ComboboxHover, ICON_CHEVRON_DOWN_SMALL,
+    ICON_CHEVRON_UP, ICON_COLUMNS, ICON_DATABASE, ICON_DIFF, ICON_KEY, ICON_LIBRARY,
+    ICON_SWAP, ICON_TABLE, SegmentedItem, combobox_popup, segmented_control, svg_icon,
+};
 
 use super::engine::{
     build_detail_sides, parse_numeric_tolerance, Cell, CellDiff, ColumnDiff, CompareRequest,
@@ -25,7 +32,7 @@ enum DiffSubTab {
     Metadata,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PickerKind {
     LeftLib,
     LeftDs,
@@ -80,11 +87,13 @@ pub struct DiffView {
     copy_notice: Option<String>,
 
     picker: Option<PickerKind>,
+    picker_highlight: Option<usize>,
+    picker_bounds: HashMap<PickerKind, Rc<BoundsCell<Bounds<Pixels>>>>,
     picker_search: Entity<InputState>,
 
     pub(crate) row_scroll: UniformListScrollHandle,
     pub(crate) h_scroll: ScrollHandle,
-    meta_scroll: ScrollHandle,
+    pub(crate) meta_scroll: ScrollHandle,
     pub(crate) table_zoom: f32,
     _subs: Vec<Subscription>,
 
@@ -115,7 +124,7 @@ impl DiffView {
             s
         });
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索单元格…"));
-        let picker_search = cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
+        let picker_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索或筛选…"));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&tolerance_input, |this, state, ev, cx| {
@@ -145,11 +154,20 @@ impl DiffView {
                 this.jump_search(true, cx);
             }
         }));
-        subs.push(cx.subscribe(&picker_search, |_, _, ev, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
-        }));
+        subs.push(cx.subscribe_in(
+            &picker_search,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.picker_highlight = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } if this.picker.is_some() => {
+                    this.accept_picker_highlighted(window, cx);
+                }
+                _ => {}
+            },
+        ));
 
         let (left_lib, left_ds, right_lib, right_ds, keys, tolerance, status) = match initial {
             Some(req) => (
@@ -202,6 +220,18 @@ impl DiffView {
             detail_hex_mode: false,
             copy_notice: None,
             picker: None,
+            picker_highlight: None,
+            picker_bounds: [
+                PickerKind::LeftLib,
+                PickerKind::LeftDs,
+                PickerKind::RightLib,
+                PickerKind::RightDs,
+                PickerKind::Keys,
+                PickerKind::Columns,
+            ]
+            .into_iter()
+            .map(|kind| (kind, Rc::new(BoundsCell::new(Bounds::default()))))
+            .collect(),
             picker_search,
             row_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
@@ -230,6 +260,21 @@ impl DiffView {
             keys: self.keys.clone(),
             tolerance: self.tolerance,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_split_mode(&self) -> bool {
+        self.view_mode == DiffViewMode::Split
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_keys(&self) -> &[String] {
+        &self.keys
+    }
+
+    #[cfg(test)]
+    pub(crate) fn picker_is_open(&self) -> bool {
+        self.picker.is_some()
     }
 
     pub fn is_blank(&self) -> bool {
@@ -460,6 +505,7 @@ impl DiffView {
             return;
         };
         self.picker = None;
+        self.picker_highlight = None;
         self.mark_loading(&req, cx);
         (self.on_request_diff)(req, window, cx);
     }
@@ -476,10 +522,10 @@ impl DiffView {
 
     fn open_picker(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker == Some(kind) {
-            self.picker = None;
-            cx.notify();
+            self.close_picker(cx);
             return;
         }
+        self.picker_highlight = None;
         if kind == PickerKind::LeftDs && !self.left_lib.is_empty() {
             self.ensure_library_loaded(&self.left_lib.clone(), window, cx);
         } else if kind == PickerKind::RightDs && !self.right_lib.is_empty() {
@@ -532,63 +578,403 @@ impl DiffView {
         cx.notify();
     }
 
-    fn render_selector_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme();
-        let make_btn = |id: &'static str, label: String, kind: PickerKind, active: bool| {
-            Button::new(id)
-                .small()
-                .outline()
-                .when(active, |b| b.primary())
-                .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_picker(kind, window, cx);
-                }))
+    fn picker_rows(&self, kind: PickerKind, cx: &App) -> Vec<(String, String, bool)> {
+        let needle = self.picker_search.read(cx).value().to_string().to_lowercase();
+        let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
+        match kind {
+            PickerKind::LeftLib => self
+                .libraries
+                .iter()
+                .filter(|l| matches(l))
+                .map(|l| (l.clone(), l.clone(), l.eq_ignore_ascii_case(&self.left_lib)))
+                .collect(),
+            PickerKind::RightLib => self
+                .libraries
+                .iter()
+                .filter(|l| matches(l))
+                .map(|l| (l.clone(), l.clone(), l.eq_ignore_ascii_case(&self.right_lib)))
+                .collect(),
+            PickerKind::LeftDs => {
+                let list = self
+                    .library_members
+                    .get(&self.left_lib.to_ascii_uppercase())
+                    .cloned()
+                    .unwrap_or_default();
+                list.into_iter()
+                    .filter(|d| matches(d))
+                    .map(|d| {
+                        let active = d.eq_ignore_ascii_case(&self.left_ds);
+                        (d.clone(), d, active)
+                    })
+                    .collect()
+            }
+            PickerKind::RightDs => {
+                let list = self
+                    .library_members
+                    .get(&self.right_lib.to_ascii_uppercase())
+                    .cloned()
+                    .unwrap_or_default();
+                list.into_iter()
+                    .filter(|d| matches(d))
+                    .map(|d| {
+                        let active = d.eq_ignore_ascii_case(&self.right_ds);
+                        (d.clone(), d, active)
+                    })
+                    .collect()
+            }
+            PickerKind::Keys => self
+                .diff
+                .as_ref()
+                .map(|d| {
+                    d.columns
+                        .iter()
+                        .filter(|c| c.left.is_some() && c.right.is_some() && matches(&c.name))
+                        .map(|c| {
+                            let upper = c.name.to_ascii_uppercase();
+                            let checked = self.keys.contains(&upper);
+                            (c.name.clone(), upper, checked)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            PickerKind::Columns => self
+                .diff
+                .as_ref()
+                .map(|d| {
+                    d.columns
+                        .iter()
+                        .filter(|c| matches(&c.name))
+                        .map(|c| {
+                            let upper = c.name.to_ascii_uppercase();
+                            let visible = !self.hidden_columns.contains(&upper);
+                            (c.name.clone(), upper, visible)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.picker_highlight = None;
+        cx.notify();
+    }
+
+    fn clear_picker_value(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
+        match kind {
+            PickerKind::LeftLib => {
+                self.left_lib.clear();
+                self.left_ds.clear();
+            }
+            PickerKind::LeftDs => self.left_ds.clear(),
+            PickerKind::RightLib => {
+                self.right_lib.clear();
+                self.right_ds.clear();
+            }
+            PickerKind::RightDs => self.right_ds.clear(),
+            _ => {}
+        }
+        self.picker_search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.close_picker(cx);
+    }
+
+    fn step_picker_highlight(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(kind) = self.picker else {
+            return;
         };
-        let l_lib_lbl = if self.left_lib.is_empty() { "选择逻辑库 ▼".into() } else { format!("{} ▼", self.left_lib) };
-        let l_ds_lbl = if self.left_ds.is_empty() { "选择数据集 ▼".into() } else { format!("{} ▼", self.left_ds) };
-        let r_lib_lbl = if self.right_lib.is_empty() { "选择逻辑库 ▼".into() } else { format!("{} ▼", self.right_lib) };
-        let r_ds_lbl = if self.right_ds.is_empty() { "选择数据集 ▼".into() } else { format!("{} ▼", self.right_ds) };
+        let len = self.picker_rows(kind, cx).len();
+        if len == 0 {
+            self.picker_highlight = None;
+            cx.notify();
+            return;
+        }
+        let next = match self.picker_highlight {
+            Some(cur) => ((cur as i32 + delta).rem_euclid(len as i32)) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        self.picker_highlight = Some(next);
+        cx.notify();
+    }
+
+    fn accept_picker_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.picker else {
+            return;
+        };
+        let rows = self.picker_rows(kind, cx);
+        if rows.is_empty() {
+            return;
+        }
+        let idx = self.picker_highlight.unwrap_or(0).min(rows.len() - 1);
+        let val = rows[idx].1.clone();
+        self.apply_picker_choice(kind, val, window, cx);
+    }
+
+    fn apply_picker_choice(
+        &mut self,
+        kind: PickerKind,
+        val: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            PickerKind::LeftLib => {
+                if !self.left_lib.eq_ignore_ascii_case(&val) {
+                    self.left_lib = val.clone();
+                    self.left_ds.clear();
+                }
+                self.ensure_library_loaded(&val, window, cx);
+                self.picker = Some(PickerKind::LeftDs);
+                self.picker_highlight = None;
+                self.picker_search.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.focus(window, cx);
+                });
+            }
+            PickerKind::RightLib => {
+                if !self.right_lib.eq_ignore_ascii_case(&val) {
+                    self.right_lib = val.clone();
+                    self.right_ds.clear();
+                }
+                self.ensure_library_loaded(&val, window, cx);
+                self.picker = Some(PickerKind::RightDs);
+                self.picker_highlight = None;
+                self.picker_search.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.focus(window, cx);
+                });
+            }
+            PickerKind::LeftDs => {
+                self.left_ds = val;
+                self.picker = None;
+                self.picker_highlight = None;
+                if self.current_request().is_some() {
+                    self.trigger_compare(window, cx);
+                    return;
+                }
+            }
+            PickerKind::RightDs => {
+                self.right_ds = val;
+                self.picker = None;
+                self.picker_highlight = None;
+                if self.current_request().is_some() {
+                    self.trigger_compare(window, cx);
+                    return;
+                }
+            }
+            PickerKind::Keys => {
+                self.toggle_key(val, cx);
+                return;
+            }
+            PickerKind::Columns => {
+                self.toggle_hidden_col(val, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_picker_trigger(
+        &self,
+        kind: PickerKind,
+        id: &'static str,
+        value: Option<SharedString>,
+        placeholder: &'static str,
+        icon: &'static [u8],
+        width: f32,
+        disabled: bool,
+        clearable: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let bounds = self
+            .picker_bounds
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| Rc::new(BoundsCell::new(Bounds::default())));
+        let open = self.picker == Some(kind);
+        let loading = match kind {
+            PickerKind::LeftDs => {
+                !self.left_lib.is_empty()
+                    && self.loading_libs.contains(&self.left_lib.to_ascii_uppercase())
+            }
+            PickerKind::RightDs => {
+                !self.right_lib.is_empty()
+                    && self.loading_libs.contains(&self.right_lib.to_ascii_uppercase())
+            }
+            _ => false,
+        };
+        let mut combo = Combobox::new(id, bounds)
+            .placeholder(placeholder)
+            .leading_icon(icon)
+            .width(width)
+            .open(open)
+            .loading(loading)
+            .disabled(disabled)
+            .on_open(cx.listener(move |this, _, window, cx| {
+                this.open_picker(kind, window, cx)
+            }))
+            .on_close(cx.listener(|this, _, _, cx| this.close_picker(cx)))
+            .on_nav_up({
+                let entity = cx.entity();
+                move |_, cx| {
+                    entity.update(cx, |this, cx| this.step_picker_highlight(-1, cx));
+                }
+            })
+            .on_nav_down({
+                let entity = cx.entity();
+                move |_, cx| {
+                    entity.update(cx, |this, cx| this.step_picker_highlight(1, cx));
+                }
+            })
+            .on_escape({
+                let entity = cx.entity();
+                move |_, cx| {
+                    entity.update(cx, |this, cx| this.close_picker(cx));
+                }
+            });
+        if let Some(value) = value {
+            combo = combo.value(value);
+        }
+        if open {
+            combo = combo.search(self.picker_search.clone());
+        }
+        if clearable {
+            combo = combo.on_clear(cx.listener(move |this, _, window, cx| {
+                this.clear_picker_value(kind, window, cx)
+            }));
+        }
+        combo.render(theme)
+    }
+
+    fn render_selector_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let theme = &theme;
+        let colors = &theme.colors;
         let can_compare = self.current_request().is_some();
+        let badge = |text: &'static str, color: Hsla| {
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(color.opacity(0.14))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(text)
+        };
 
         h_flex()
             .flex_none()
             .w_full()
             .px(px(12.))
             .py(px(8.))
-            .gap(px(8.))
+            .gap(px(6.))
             .items_center()
             .flex_wrap()
             .bg(colors.sidebar)
             .border_b_1()
             .border_color(colors.border)
-            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors.danger).child("基准 (Base)"))
-            .child(make_btn("diff-left-lib", l_lib_lbl, PickerKind::LeftLib, self.picker == Some(PickerKind::LeftLib)))
-            .child(make_btn("diff-left-ds", l_ds_lbl, PickerKind::LeftDs, self.picker == Some(PickerKind::LeftDs)))
+            .child(badge("基准 Base", colors.danger))
+            .child(self.render_picker_trigger(
+                PickerKind::LeftLib,
+                "diff-left-lib",
+                (!self.left_lib.is_empty()).then(|| self.left_lib.clone().into()),
+                "选择逻辑库",
+                ICON_LIBRARY,
+                132.,
+                false,
+                true,
+                theme,
+                cx,
+            ))
+            .child(self.render_picker_trigger(
+                PickerKind::LeftDs,
+                "diff-left-ds",
+                (!self.left_ds.is_empty()).then(|| self.left_ds.clone().into()),
+                "选择数据集",
+                ICON_TABLE,
+                156.,
+                self.left_lib.is_empty(),
+                true,
+                theme,
+                cx,
+            ))
             .child(
                 Button::new("diff-swap")
                     .xsmall()
                     .ghost()
-                    .label("⇄ 互换")
+                    .icon(svg_icon(ICON_SWAP, 13., colors.muted_foreground))
+                    .label("互换")
+                    .tooltip("互换基准与对比数据")
                     .on_click(cx.listener(|this, _, window, cx| this.swap_sides(window, cx))),
             )
-            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors.success).child("对比 (Compare)"))
-            .child(make_btn("diff-right-lib", r_lib_lbl, PickerKind::RightLib, self.picker == Some(PickerKind::RightLib)))
-            .child(make_btn("diff-right-ds", r_ds_lbl, PickerKind::RightDs, self.picker == Some(PickerKind::RightDs)))
+            .child(badge("对比 Compare", colors.success))
+            .child(self.render_picker_trigger(
+                PickerKind::RightLib,
+                "diff-right-lib",
+                (!self.right_lib.is_empty()).then(|| self.right_lib.clone().into()),
+                "选择逻辑库",
+                ICON_LIBRARY,
+                132.,
+                false,
+                true,
+                theme,
+                cx,
+            ))
+            .child(self.render_picker_trigger(
+                PickerKind::RightDs,
+                "diff-right-ds",
+                (!self.right_ds.is_empty()).then(|| self.right_ds.clone().into()),
+                "选择数据集",
+                ICON_TABLE,
+                156.,
+                self.right_lib.is_empty(),
+                true,
+                theme,
+                cx,
+            ))
             .child(
-                Button::new("diff-run")
-                    .small()
-                    .primary()
-                    .label("开始比对")
-                    .disabled(!can_compare || self.status == DiffLoadStatus::Loading)
-                    .on_click(cx.listener(|this, _, window, cx| this.trigger_compare(window, cx))),
+                h_flex()
+                    .ml_auto()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(self.copy_notice.clone(), |el, note| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.success)
+                                .child(note),
+                        )
+                    })
+                    .child(
+                        Button::new("diff-run")
+                            .small()
+                            .primary()
+                            .label("开始比对")
+                            .disabled(!can_compare || self.status == DiffLoadStatus::Loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_compare(window, cx)
+                            })),
+                    ),
             )
-            .when_some(self.copy_notice.clone(), |el, note| {
-                el.child(div().ml_auto().text_size(px(11.)).text_color(colors.success).child(note))
-            })
     }
 
-    fn render_summary_and_toolbar(&self, diff: &DiffData, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = cx.theme();
+    fn render_summary_and_toolbar(
+        &self,
+        diff: &DiffData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let theme = &theme;
+        let colors = &theme.colors;
         let pill = |text: String, bg: Hsla, fg: Hsla| {
             div()
                 .px(px(7.))
@@ -603,30 +989,61 @@ impl DiffView {
 
         let mut summary = h_flex().gap(px(6.)).items_center().flex_wrap();
         if let Some(agree) = diff.agreement_label() {
-            summary = summary.child(pill(format!("✓ {agree}"), colors.success.opacity(0.16), colors.success));
+            summary = summary.child(pill(
+                format!("✓ {agree}"),
+                colors.success.opacity(0.16),
+                colors.success,
+            ));
         } else {
             if diff.changed_cells > 0 {
-                summary = summary.child(pill(format!("值变更 {}", diff.changed_cells), colors.warning.opacity(0.2), colors.warning));
+                summary = summary.child(pill(
+                    format!("值变更 {}", diff.changed_cells),
+                    colors.warning.opacity(0.2),
+                    colors.warning,
+                ));
             }
             if diff.changed_rows > 0 {
-                summary = summary.child(pill(format!("变更行 {}", diff.changed_rows), colors.warning.opacity(0.14), colors.warning));
+                summary = summary.child(pill(
+                    format!("变更行 {}", diff.changed_rows),
+                    colors.warning.opacity(0.14),
+                    colors.warning,
+                ));
             }
             if diff.left_only_rows > 0 {
-                summary = summary.child(pill(format!("仅左行 {}", diff.left_only_rows), colors.danger.opacity(0.18), colors.danger));
+                summary = summary.child(pill(
+                    format!("仅左行 {}", diff.left_only_rows),
+                    colors.danger.opacity(0.18),
+                    colors.danger,
+                ));
             }
             if diff.right_only_rows > 0 {
-                summary = summary.child(pill(format!("仅右行 {}", diff.right_only_rows), colors.success.opacity(0.18), colors.success));
+                summary = summary.child(pill(
+                    format!("仅右行 {}", diff.right_only_rows),
+                    colors.success.opacity(0.18),
+                    colors.success,
+                ));
             }
             if diff.left_only_cols > 0 {
-                summary = summary.child(pill(format!("仅左列 {}", diff.left_only_cols), colors.danger.opacity(0.18), colors.danger));
+                summary = summary.child(pill(
+                    format!("仅左列 {}", diff.left_only_cols),
+                    colors.danger.opacity(0.18),
+                    colors.danger,
+                ));
             }
             if diff.right_only_cols > 0 {
-                summary = summary.child(pill(format!("仅右列 {}", diff.right_only_cols), colors.success.opacity(0.18), colors.success));
+                summary = summary.child(pill(
+                    format!("仅右列 {}", diff.right_only_cols),
+                    colors.success.opacity(0.18),
+                    colors.success,
+                ));
             }
         }
         if diff.properties.has_changes() {
             summary = summary.child(pill(
-                format!("属性差异 {} 项 / {} 变量", diff.properties.changed_fields, diff.properties.changed_variables),
+                format!(
+                    "属性差异 {} 项 / {} 变量",
+                    diff.properties.changed_fields, diff.properties.changed_variables
+                ),
                 colors.accent.opacity(0.18),
                 colors.accent_foreground,
             ));
@@ -639,7 +1056,11 @@ impl DiffView {
             ));
         }
         if let Some(warn) = diff.key_report.warning() {
-            summary = summary.child(pill(format!("⚠ {warn}"), colors.warning.opacity(0.2), colors.warning));
+            summary = summary.child(pill(
+                format!("⚠ {warn}"),
+                colors.warning.opacity(0.2),
+                colors.warning,
+            ));
         }
 
         let diff_counter = if self.diff_hits.is_empty() {
@@ -653,65 +1074,91 @@ impl DiffView {
             format!("{}/{}", self.search_idx + 1, self.search_hits.len())
         };
 
+        let mode_items = vec![
+            SegmentedItem {
+                id: "diff-mode-unified",
+                label: "单表".into(),
+                icon: Some(ICON_TABLE),
+                width: 66.,
+                on_click: Box::new(cx.listener(|this, _, _, cx| {
+                    if this.view_mode != DiffViewMode::Unified {
+                        this.view_mode = DiffViewMode::Unified;
+                        this.h_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }
+                })),
+            },
+            SegmentedItem {
+                id: "diff-mode-split",
+                label: "左右双表".into(),
+                icon: Some(ICON_COLUMNS),
+                width: 90.,
+                on_click: Box::new(cx.listener(|this, _, _, cx| {
+                    if this.view_mode != DiffViewMode::Split {
+                        this.view_mode = DiffViewMode::Split;
+                        this.h_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }
+                })),
+            },
+        ];
+        let mode_active = match self.view_mode {
+            DiffViewMode::Unified => 0,
+            DiffViewMode::Split => 1,
+        };
+        let mode_segmented = segmented_control("diff-mode-segmented-thumb", mode_items, mode_active, theme);
+
+        let tab_items = vec![
+            SegmentedItem {
+                id: "diff-tab-data",
+                label: "数据".into(),
+                icon: Some(ICON_DIFF),
+                width: 64.,
+                on_click: Box::new(cx.listener(|this, _, _, cx| {
+                    this.sub_tab = DiffSubTab::Data;
+                    cx.notify();
+                })),
+            },
+            SegmentedItem {
+                id: "diff-tab-meta",
+                label: "元数据".into(),
+                icon: Some(ICON_DATABASE),
+                width: 80.,
+                on_click: Box::new(cx.listener(|this, _, _, cx| {
+                    this.sub_tab = DiffSubTab::Metadata;
+                    cx.notify();
+                })),
+            },
+        ];
+        let tab_active = match self.sub_tab {
+            DiffSubTab::Data => 0,
+            DiffSubTab::Metadata => 1,
+        };
+        let tab_segmented = segmented_control("diff-tab-segmented-thumb", tab_items, tab_active, theme);
+        let divider = || div().w(px(1.)).h(px(18.)).flex_none().bg(colors.border).mx(px(2.));
+
         let toolbar = h_flex()
             .gap(px(6.))
             .items_center()
             .flex_wrap()
-            .child(
-                Button::new("diff-mode-unified")
-                    .xsmall()
-                    .when(self.view_mode == DiffViewMode::Unified, |b| b.primary())
-                    .when(self.view_mode != DiffViewMode::Unified, |b| b.outline())
-                    .label("单表")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.view_mode != DiffViewMode::Unified {
-                            this.view_mode = DiffViewMode::Unified;
-                            this.h_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                Button::new("diff-mode-split")
-                    .xsmall()
-                    .when(self.view_mode == DiffViewMode::Split, |b| b.primary())
-                    .when(self.view_mode != DiffViewMode::Split, |b| b.outline())
-                    .label("双表")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.view_mode != DiffViewMode::Split {
-                            this.view_mode = DiffViewMode::Split;
-                            this.h_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                Button::new("diff-tab-data")
-                    .xsmall()
-                    .when(self.sub_tab == DiffSubTab::Data, |b| b.primary())
-                    .when(self.sub_tab != DiffSubTab::Data, |b| b.outline())
-                    .label("数据")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sub_tab = DiffSubTab::Data;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("diff-tab-meta")
-                    .xsmall()
-                    .when(self.sub_tab == DiffSubTab::Metadata, |b| b.primary())
-                    .when(self.sub_tab != DiffSubTab::Metadata, |b| b.outline())
-                    .label("元数据")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sub_tab = DiffSubTab::Metadata;
-                        cx.notify();
-                    })),
-            )
+            .child(mode_segmented)
+            .child(divider())
+            .child(tab_segmented)
+            .child(divider())
             .child(
                 Button::new("diff-only-diffs")
                     .xsmall()
                     .when(self.only_diffs, |b| b.primary())
                     .when(!self.only_diffs, |b| b.outline())
+                    .icon(svg_icon(
+                        ICON_DIFF,
+                        13.,
+                        if self.only_diffs {
+                            colors.primary_foreground
+                        } else {
+                            colors.muted_foreground
+                        },
+                    ))
                     .label("只看差异")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.only_diffs = !this.only_diffs;
@@ -719,34 +1166,100 @@ impl DiffView {
                         cx.notify();
                     })),
             )
+            .child(self.render_picker_trigger(
+                PickerKind::Keys,
+                "diff-keys-btn",
+                Some(format!("主键 ({})", self.keys.len()).into()),
+                "主键",
+                ICON_KEY,
+                100.,
+                false,
+                false,
+                theme,
+                cx,
+            ))
+            .child(self.render_picker_trigger(
+                PickerKind::Columns,
+                "diff-cols-btn",
+                Some(
+                    format!(
+                        "列管理 ({}/{})",
+                        diff.visible_column_count(),
+                        diff.columns.len()
+                    )
+                    .into(),
+                ),
+                "列管理",
+                ICON_COLUMNS,
+                124.,
+                false,
+                false,
+                theme,
+                cx,
+            ))
             .child(
-                Button::new("diff-keys-btn")
-                    .xsmall()
-                    .outline()
-                    .label(format!("主键 ({})", self.keys.len()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_picker(PickerKind::Keys, window, cx);
-                    })),
+                div()
+                    .ml_auto()
+                    .w(px(110.))
+                    .child(Input::new(&self.tolerance_input).xsmall()),
             )
-            .child(
-                Button::new("diff-cols-btn")
-                    .xsmall()
-                    .outline()
-                    .label(format!("列管理 ({}/{})", diff.visible_column_count(), diff.columns.len()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_picker(PickerKind::Columns, window, cx);
-                    })),
-            )
-            .child(div().w(px(110.)).child(Input::new(&self.tolerance_input).xsmall()))
             .child(div().w(px(150.)).child(Input::new(&self.search_input).xsmall()))
             .when(!search_counter.is_empty(), |el| {
-                el.child(div().text_size(px(11.)).text_color(colors.muted_foreground).child(search_counter))
-                    .child(Button::new("diff-search-prev").xsmall().ghost().label("↑").on_click(cx.listener(|this, _, _, cx| this.jump_search(false, cx))))
-                    .child(Button::new("diff-search-next").xsmall().ghost().label("↓").on_click(cx.listener(|this, _, _, cx| this.jump_search(true, cx))))
+                el.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(colors.muted)
+                        .text_size(px(11.))
+                        .text_color(colors.muted_foreground)
+                        .child(search_counter.clone()),
+                )
+                .child(
+                    Button::new("diff-search-prev")
+                        .xsmall()
+                        .ghost()
+                        .icon(svg_icon(ICON_CHEVRON_UP, 12., colors.muted_foreground))
+                        .tooltip("上一处匹配")
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_search(false, cx))),
+                )
+                .child(
+                    Button::new("diff-search-next")
+                        .xsmall()
+                        .ghost()
+                        .icon(svg_icon(ICON_CHEVRON_DOWN_SMALL, 12., colors.muted_foreground))
+                        .tooltip("下一处匹配")
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_search(true, cx))),
+                )
             })
-            .child(div().text_size(px(11.)).text_color(colors.muted_foreground).child(format!("差异 {diff_counter}")))
-            .child(Button::new("diff-prev").xsmall().outline().label("上一差异").disabled(self.diff_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_diff(false, cx))))
-            .child(Button::new("diff-next").xsmall().outline().label("下一差异").disabled(self.diff_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_diff(true, cx))))
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(colors.muted)
+                    .text_size(px(11.))
+                    .text_color(colors.muted_foreground)
+                    .child(format!("差异 {diff_counter}")),
+            )
+            .child(
+                Button::new("diff-prev")
+                    .xsmall()
+                    .outline()
+                    .icon(svg_icon(ICON_CHEVRON_UP, 12., colors.foreground))
+                    .disabled(self.diff_hits.is_empty())
+                    .tooltip("上一差异")
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_diff(false, cx))),
+            )
+            .child(
+                Button::new("diff-next")
+                    .xsmall()
+                    .outline()
+                    .icon(svg_icon(ICON_CHEVRON_DOWN_SMALL, 12., colors.foreground))
+                    .disabled(self.diff_hits.is_empty())
+                    .tooltip("下一差异")
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_diff(true, cx))),
+            )
             .child({
                 let pct = (self.table_zoom * 100.0).round() as i32;
                 Button::new("diff-zoom-reset")
@@ -1159,6 +1672,7 @@ impl DiffView {
             .gap(px(12.))
             .child(
                 v_flex()
+                    .flex_none()
                     .border_1()
                     .border_color(colors.border)
                     .rounded(px(6.))
@@ -1185,6 +1699,7 @@ impl DiffView {
             );
 
         let mut var_box = v_flex()
+            .flex_none()
             .border_1()
             .border_color(colors.border)
             .rounded(px(6.))
@@ -1498,247 +2013,86 @@ impl DiffView {
             .into_any_element()
     }
 
-    fn render_picker_overlay(&self, kind: PickerKind, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme();
-        let needle = self.picker_search.read(cx).value().to_string().to_lowercase();
-        let matches = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
-
-        let (title, rows): (&str, Vec<(String, String, bool)>) = match kind {
-            PickerKind::LeftLib => (
-                "选择基准逻辑库",
-                self.libraries
-                    .iter()
-                    .filter(|l| matches(l))
-                    .map(|l| (l.clone(), l.clone(), l.eq_ignore_ascii_case(&self.left_lib)))
-                    .collect(),
-            ),
-            PickerKind::RightLib => (
-                "选择对比逻辑库",
-                self.libraries
-                    .iter()
-                    .filter(|l| matches(l))
-                    .map(|l| (l.clone(), l.clone(), l.eq_ignore_ascii_case(&self.right_lib)))
-                    .collect(),
-            ),
-            PickerKind::LeftDs => {
-                let list = self
-                    .library_members
-                    .get(&self.left_lib.to_ascii_uppercase())
-                    .cloned()
-                    .unwrap_or_default();
-                (
-                    "选择基准数据集",
-                    list.into_iter()
-                        .filter(|d| matches(d))
-                        .map(|d| {
-                            let active = d.eq_ignore_ascii_case(&self.left_ds);
-                            (d.clone(), d, active)
-                        })
-                        .collect(),
-                )
-            }
-            PickerKind::RightDs => {
-                let list = self
-                    .library_members
-                    .get(&self.right_lib.to_ascii_uppercase())
-                    .cloned()
-                    .unwrap_or_default();
-                (
-                    "选择对比数据集",
-                    list.into_iter()
-                        .filter(|d| matches(d))
-                        .map(|d| {
-                            let active = d.eq_ignore_ascii_case(&self.right_ds);
-                            (d.clone(), d, active)
-                        })
-                        .collect(),
-                )
-            }
-            PickerKind::Keys => {
-                let cols = self
-                    .diff
-                    .as_ref()
-                    .map(|d| {
-                        d.columns
-                            .iter()
-                            .filter(|c| c.left.is_some() && c.right.is_some() && matches(&c.name))
-                            .map(|c| {
-                                let upper = c.name.to_ascii_uppercase();
-                                let checked = self.keys.contains(&upper);
-                                (c.name.clone(), upper, checked)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                ("选择对齐主键（多选）", cols)
-            }
-            PickerKind::Columns => {
-                let cols = self
-                    .diff
-                    .as_ref()
-                    .map(|d| {
-                        d.columns
-                            .iter()
-                            .filter(|c| matches(&c.name))
-                            .map(|c| {
-                                let upper = c.name.to_ascii_uppercase();
-                                let visible = !self.hidden_columns.contains(&upper);
-                                (c.name.clone(), upper, visible)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                ("列管理（勾选显示）", cols)
-            }
-        };
-
+    fn render_combobox_popup(&self, kind: PickerKind, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let rows = self.picker_rows(kind, cx);
+        let options = rows
+            .into_iter()
+            .map(|(label, _, checked)| ComboboxOption {
+                label: label.into(),
+                selected: checked,
+                disabled: false,
+            })
+            .collect::<Vec<_>>();
+        let bounds_cell = self
+            .picker_bounds
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| Rc::new(BoundsCell::new(Bounds::default())));
+        let trigger_bounds = bounds_cell.get();
         let is_loading_ds = match kind {
             PickerKind::LeftDs => self.loading_libs.contains(&self.left_lib.to_ascii_uppercase()),
             PickerKind::RightDs => self.loading_libs.contains(&self.right_lib.to_ascii_uppercase()),
             _ => false,
         };
-
-        let mut list_el = v_flex()
-            .id("diff-picker-list")
-            .w_full()
-            .max_h(px(280.))
-            .overflow_y_scroll()
-            .gap(px(2.));
-        if is_loading_ds {
-            list_el = list_el.child(
-                h_flex()
-                    .p(px(12.))
-                    .gap(px(8.))
-                    .items_center()
-                    .child(Spinner::new().small())
-                    .child(div().text_size(px(12.)).text_color(colors.muted_foreground).child("正在加载数据集列表…")),
-            );
-        } else if rows.is_empty() {
-            list_el = list_el.child(
-                div()
-                    .p(px(12.))
-                    .text_size(px(12.))
-                    .text_color(colors.muted_foreground)
-                    .child("暂无可选项"),
-            );
-        } else {
-            for (idx, (label, val, checked)) in rows.into_iter().enumerate() {
-                let display = match kind {
-                    PickerKind::Keys | PickerKind::Columns => {
-                        format!("{} {}", if checked { "☑" } else { "☐" }, label)
-                    }
-                    _ => {
-                        if checked {
-                            format!("✓ {label}")
-                        } else {
-                            label
-                        }
-                    }
-                };
-                list_el = list_el.child(
-                    div()
-                        .id(("diff-picker-row", idx))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .when(checked, |s| s.bg(colors.primary.opacity(0.16)).text_color(colors.foreground))
-                        .when(!checked, |s| s.hover(|h| h.bg(colors.secondary)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            match kind {
-                                PickerKind::LeftLib => {
-                                    if !this.left_lib.eq_ignore_ascii_case(&val) {
-                                        this.left_lib = val.clone();
-                                        this.left_ds.clear();
-                                    }
-                                    this.ensure_library_loaded(&val, window, cx);
-                                    this.picker = Some(PickerKind::LeftDs);
-                                    this.picker_search.update(cx, |s, cx| s.set_value("", window, cx));
-                                }
-                                PickerKind::RightLib => {
-                                    if !this.right_lib.eq_ignore_ascii_case(&val) {
-                                        this.right_lib = val.clone();
-                                        this.right_ds.clear();
-                                    }
-                                    this.ensure_library_loaded(&val, window, cx);
-                                    this.picker = Some(PickerKind::RightDs);
-                                    this.picker_search.update(cx, |s, cx| s.set_value("", window, cx));
-                                }
-                                PickerKind::LeftDs => {
-                                    this.left_ds = val.clone();
-                                    this.picker = None;
-                                    if this.current_request().is_some() {
-                                        this.trigger_compare(window, cx);
-                                        return;
-                                    }
-                                }
-                                PickerKind::RightDs => {
-                                    this.right_ds = val.clone();
-                                    this.picker = None;
-                                    if this.current_request().is_some() {
-                                        this.trigger_compare(window, cx);
-                                        return;
-                                    }
-                                }
-                                PickerKind::Keys => this.toggle_key(val.clone(), cx),
-                                PickerKind::Columns => this.toggle_hidden_col(val.clone(), cx),
-                            }
-                            cx.notify();
-                        }))
-                        .child(display),
-                );
-            }
-        }
-
-        div()
-            .id("diff-picker-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(48.))
-            .bg(gpui_kit::black().opacity(0.28))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.picker = None;
-                cx.notify();
-            }))
-            .child(
-                v_flex()
-                    .id("diff-picker-card")
-                    .w(px(320.))
-                    .p(px(10.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.popover)
-                    .shadow_lg()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(
-                                Button::new("diff-picker-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("×")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.picker = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(Input::new(&self.picker_search).small())
-                    .child(list_el),
-            )
-            .into_any_element()
+        let multi = matches!(kind, PickerKind::Keys | PickerKind::Columns);
+        let picker_kind = kind;
+        let entity = cx.entity();
+        let on_pick: ComboboxPick = Rc::new(move |ix, _ev, window, cx| {
+            entity.update(cx, |this, cx| {
+                let val = this
+                    .picker_rows(picker_kind, cx)
+                    .get(ix)
+                    .map(|row| row.1.clone());
+                if let Some(val) = val {
+                    this.apply_picker_choice(picker_kind, val, window, cx);
+                } else {
+                    this.picker_highlight = None;
+                    cx.notify();
+                }
+            });
+        });
+        let entity = cx.entity();
+        let on_hover: ComboboxHover = Rc::new(move |ix, _window, cx| {
+            entity.update(cx, |this, cx| {
+                if this.picker.is_some() && this.picker_highlight != Some(ix) {
+                    this.picker_highlight = Some(ix);
+                    cx.notify();
+                }
+            });
+        });
+        let entity = cx.entity();
+        let on_dismiss: ComboboxDismiss = Rc::new(move |_ev, _window, cx| {
+            entity.update(cx, |this, cx| {
+                if this.picker.take().is_some() {
+                    this.picker_highlight = None;
+                    cx.notify();
+                }
+            });
+        });
+        let popup_id = match kind {
+            PickerKind::LeftLib => "diff-left-lib",
+            PickerKind::LeftDs => "diff-left-ds",
+            PickerKind::RightLib => "diff-right-lib",
+            PickerKind::RightDs => "diff-right-ds",
+            PickerKind::Keys => "diff-keys-btn",
+            PickerKind::Columns => "diff-cols-btn",
+        };
+        combobox_popup(
+            popup_id,
+            trigger_bounds,
+            bounds_cell,
+            options,
+            self.picker_highlight,
+            is_loading_ds,
+            "暂无可选项".into(),
+            "正在加载数据集列表…".into(),
+            multi,
+            Some(on_hover),
+            on_pick,
+            on_dismiss,
+            theme,
+        )
     }
 }
 
@@ -1833,6 +2187,6 @@ impl Render for DiffView {
             .text_color(fg)
             .child(selector)
             .child(body)
-            .when_some(self.picker, |el, kind| el.child(self.render_picker_overlay(kind, cx)))
+            .when_some(self.picker, |el, kind| el.child(self.render_combobox_popup(kind, cx)))
     }
 }

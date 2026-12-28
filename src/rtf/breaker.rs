@@ -45,18 +45,22 @@ impl CellBreakContext {
 #[derive(Clone, Debug)]
 pub struct LayoutGlyph {
     pub font: Arc<TrueTypeFont>,
-    #[allow(dead_code)]
     pub glyph_id: i32,
     pub code_point: u32,
+    pub draw_code_point: u32,
     pub width: f64,
+    pub snap_extra: f64,
     pub trim: f64,
+    #[allow(dead_code)]
+    pub ink_width: f64,
+    #[allow(dead_code)]
+    pub ink_left: f64,
     pub style: RtfRun,
     pub cjk_space: bool,
     pub kept_whitespace: bool,
     pub is_terminator: bool,
-    #[allow(dead_code)]
+    pub skip_draw: bool,
     pub draw_size: f64,
-    #[allow(dead_code)]
     pub raise: f64,
 }
 
@@ -583,12 +587,17 @@ fn build_glyphs(
                         font: preferred.clone(),
                         glyph_id: 0,
                         code_point: 0x00AD,
+                        draw_code_point: 0,
                         width: 0.0,
+                        snap_extra: 0.0,
                         trim: 0.0,
+                        ink_width: 0.0,
+                        ink_left: 0.0,
                         style: run.clone(),
                         cjk_space: false,
                         kept_whitespace: false,
                         is_terminator: false,
+                        skip_draw: true,
                         draw_size: 0.0,
                         raise: 0.0,
                     },
@@ -624,6 +633,10 @@ fn build_glyphs(
             let size_milli = to_milli(layout_size);
             let mut width = font.width_for(gid, layout_size);
             let mut trim = font.width_for(gid, glyph_size) - width;
+            let mut snap_extra = trim;
+            let mut ink_width = font.width_for(gid, glyph_size);
+            let mut ink_left = 0.0;
+            let mut draw_code_point = 0u32;
             let mut tab_advance_milli = 0.0f64;
             let mut advance_pm =
                 ((advance as i64 * 1000 + font.units_per_em as i64 / 2) / font.units_per_em as i64)
@@ -638,12 +651,16 @@ fn build_glyphs(
                 };
                 width = tab_advance_milli / 4000.0;
                 trim = 0.0;
+                snap_extra = 0.0;
             }
             if gid == 0 {
                 let blank = font.glyph_for(0x20);
                 if blank > 0 {
                     trim = font.width_for(blank, glyph_size) - width;
                     gid = blank;
+                    draw_code_point = 0x20;
+                    ink_width = 0.0;
+                    ink_left = 0.0;
                 }
             }
             for _ in 0..spaces {
@@ -652,12 +669,17 @@ fn build_glyphs(
                         font: font.clone(),
                         glyph_id: gid,
                         code_point: cp,
+                        draw_code_point,
                         width,
+                        snap_extra,
                         trim,
+                        ink_width,
+                        ink_left,
                         style: run.clone(),
                         cjk_space: false,
                         kept_whitespace: false,
                         is_terminator: false,
+                        skip_draw: false,
                         draw_size: glyph_size,
                         raise: 0.0,
                     },
@@ -694,12 +716,23 @@ fn build_glyphs(
         {
             end += 1;
         }
-        let break_idx = hard_breaks
+        let (break_idx, break_kind) = hard_breaks
             .iter()
             .rev()
             .find(|&&(idx, _)| idx <= i)
-            .map_or(0, |&(idx, _)| idx);
+            .copied()
+            .unwrap_or((0, '\0'));
         let is_leading = break_idx == i;
+        let segment_end = hard_breaks
+            .iter()
+            .find(|&&(idx, _)| idx > end)
+            .map_or(glyphs.len(), |&(idx, _)| idx);
+        let first_after = (end + 1..segment_end)
+            .find(|&k| !is_space(glyphs[k].glyph.code_point))
+            .map(|k| &glyphs[k]);
+        let is_paragraph_start = is_leading
+            && break_kind != '\x0B'
+            && first_after.is_some_and(|g| !is_east_asian_text(Some(g)));
         let before = if i > 0 && !is_leading {
             Some(&glyphs[i - 1])
         } else {
@@ -710,7 +743,7 @@ fn build_glyphs(
         } else {
             None
         };
-        if is_leading || is_east_asian_text(before) || is_east_asian_text(after) || end > i {
+        if !is_paragraph_start && (is_east_asian_text(before) || is_east_asian_text(after) || end > i) {
             for g in &mut glyphs[i..=end] {
                 if is_no_break_space(g.glyph.code_point) {
                     continue;
@@ -1838,5 +1871,148 @@ fn compress(glyphs: &mut [Measured], available: f64, den: i128) {
         let give = steps as f64 * DRAWN_GRID;
         glyphs[slots[k]].glyph.width = base_width[k] - give;
         glyphs[slots[k]].glyph.trim = base_trim[k] + give;
+    }
+}
+
+pub fn append_soft_break_spaces(pages: &mut [super::layout::PdfPageLayout], fonts: &FontSet) {
+    for page in pages.iter_mut() {
+        for line in &mut page.lines {
+            append_soft_break_space(line, fonts);
+        }
+        for table in &mut page.tables {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    clip_cell_terminators(cell);
+                    clip_cell_kept_whitespace(cell);
+                    clip_cell_overrun_spaces(cell);
+                }
+            }
+        }
+    }
+}
+
+fn append_soft_break_space(line: &mut LayoutLine, fonts: &FontSet) {
+    if !line.ends_with_soft_break || line.glyphs.is_empty() {
+        return;
+    }
+    let last = line.glyphs.last().unwrap();
+    let mut style = last.style.clone();
+    let preferred = fonts.for_run(&style);
+    let font = fonts.resolve(&preferred, 0x20);
+    let blank = font.glyph_for(0x20);
+    if blank <= 0 {
+        return;
+    }
+    if style.superscript || style.subscript {
+        style.text = String::new();
+        style.superscript = false;
+        style.subscript = false;
+    }
+    let width = font.width_for(blank, asked_size(style.font_size));
+    let trim = font.width_for(blank, style.font_size) - width;
+    line.glyphs.push(LayoutGlyph {
+        font,
+        glyph_id: blank,
+        code_point: 0x20,
+        draw_code_point: 0,
+        width,
+        snap_extra: trim,
+        trim,
+        ink_width: 0.0,
+        ink_left: 0.0,
+        style,
+        cjk_space: false,
+        kept_whitespace: false,
+        is_terminator: true,
+        skip_draw: false,
+        draw_size: 0.0,
+        raise: 0.0,
+    });
+}
+
+fn drawn_pen(line: &LayoutLine, count: usize) -> f64 {
+    let mut origin = 0.0f64;
+    let mut prev_target = 0.0f64;
+    for glyph in line.glyphs.iter().take(count) {
+        origin += glyph.width;
+        let target = if !(is_cjk(glyph.code_point) || glyph.cjk_space) {
+            prev_target + glyph.width
+        } else {
+            (origin * 1.0001 / DRAWN_GRID - 1e-9).ceil() * DRAWN_GRID
+        };
+        prev_target = target;
+    }
+    prev_target
+}
+
+fn is_hanging_code_point(cp: u32) -> bool {
+    is_closing(cp)
+        && !is_postfix_sign(cp)
+        && matches!(cp, 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
+fn clip_cell_terminators(cell: &mut super::layout::LayoutTableCell) {
+    for line in &mut cell.lines {
+        let Some(last) = line.glyphs.last() else {
+            continue;
+        };
+        if !last.is_terminator {
+            continue;
+        }
+        let n = line.glyphs.len() - 1;
+        let pen = line.x + line.width - last.width;
+        if pen < cell.right - 0.05 {
+            continue;
+        }
+        if n > 0 && is_hanging_code_point(line.glyphs[n - 1].code_point) {
+            let squeezed = line.glyphs[..n]
+                .iter()
+                .any(|g| g.trim > g.snap_extra + 1e-6);
+            if squeezed {
+                let mark = &mut line.glyphs[n - 1];
+                let half = mark.style.font_size / 2.0;
+                let give = half.min(mark.width - half);
+                if give > 0.0 {
+                    mark.width -= give;
+                    mark.trim += give;
+                }
+            }
+        }
+        line.glyphs.remove(n);
+    }
+}
+
+fn clip_cell_kept_whitespace(cell: &mut super::layout::LayoutTableCell) {
+    for line in &mut cell.lines {
+        let Some(first) = line.glyphs.iter().position(|g| g.kept_whitespace) else {
+            continue;
+        };
+        let squeezed = line.glyphs[..first]
+            .iter()
+            .any(|g| g.trim > g.snap_extra + 1e-6);
+        let slack = if squeezed { DRAWN_GRID } else { 0.02 };
+        let pen = line.x + drawn_pen(line, first);
+        if pen < cell.right - slack {
+            continue;
+        }
+        line.glyphs.truncate(first);
+    }
+}
+
+fn clip_cell_overrun_spaces(cell: &mut super::layout::LayoutTableCell) {
+    for line in &mut cell.lines {
+        let mut cut: Option<usize> = None;
+        for i in 0..line.glyphs.len() {
+            if !is_space(line.glyphs[i].code_point) {
+                cut = None;
+                continue;
+            }
+            if cut.is_none() && line.x + drawn_pen(line, i) >= cell.right {
+                cut = Some(i);
+            }
+        }
+        if let Some(cut) = cut {
+            line.glyphs.truncate(cut);
+        }
     }
 }

@@ -162,7 +162,8 @@ pub struct RtfParser<'a> {
     doc: RtfDocument,
     table_bytes: Vec<u8>,
     pic_has_bytes: bool,
-    pic_nibble: bool,
+    pic_nibble: Option<u8>,
+    picture: Vec<u8>,
 
     pos: usize,
     depth: i32,
@@ -230,7 +231,8 @@ impl<'a> RtfParser<'a> {
             doc: RtfDocument::default(),
             table_bytes: Vec::new(),
             pic_has_bytes: false,
-            pic_nibble: false,
+            pic_nibble: None,
+            picture: Vec::new(),
             pos: 0,
             depth: 0,
             skip_depth: -1,
@@ -1102,7 +1104,8 @@ impl<'a> RtfParser<'a> {
     fn begin_picture(&mut self) {
         self.dest = Dest::Picture;
         self.pic_has_bytes = false;
-        self.pic_nibble = false;
+        self.pic_nibble = None;
+        self.picture.clear();
         self.pic_goal_w = 0;
         self.pic_goal_h = 0;
         self.pic_w = 0;
@@ -1112,20 +1115,23 @@ impl<'a> RtfParser<'a> {
     }
 
     fn append_hex(&mut self, c: u8) {
-        if !c.is_ascii_hexdigit() {
+        let v = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return,
+        };
+        let Some(hi) = self.pic_nibble else {
+            self.pic_nibble = Some(v);
             return;
-        }
-        if !self.pic_nibble {
-            self.pic_nibble = true;
-            return;
-        }
-        self.pic_nibble = false;
-        self.pic_has_bytes = true;
+        };
+        self.picture.push((hi << 4) | v);
+        self.pic_nibble = None;
     }
 
     fn end_picture(&mut self) {
-        self.pic_nibble = false;
-        if self.pic_has_bytes {
+        self.pic_nibble = None;
+        if !self.picture.is_empty() {
             let width = (if self.pic_goal_w > 0 {
                 self.pic_goal_w as f64 / 20.0
             } else {
@@ -1138,6 +1144,8 @@ impl<'a> RtfParser<'a> {
                 self.pic_h as f64 * 0.75
             }) * self.pic_scale_y as f64
                 / 100.0;
+            let bytes = std::mem::take(&mut self.picture);
+            let figure = super::emf::EmfFigure::try_parse(&bytes);
             self.ensure_paragraph();
             let fmt = self.fmt;
             self.para.as_mut().unwrap().runs.push(RtfRun {
@@ -1145,11 +1153,18 @@ impl<'a> RtfParser<'a> {
                 font_size: fmt.size,
                 alignment: fmt.align,
                 has_image: true,
+                image: if figure.is_none() {
+                    Some(bytes)
+                } else {
+                    None
+                },
+                figure,
                 image_width: width,
                 image_height: height,
                 ..RtfRun::default()
             });
         }
+        self.picture.clear();
         self.pic_has_bytes = false;
         self.dest = Dest::Body;
     }

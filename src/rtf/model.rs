@@ -1,3 +1,5 @@
+use super::emf::VectorFigure;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HAlign {
     #[default]
@@ -118,7 +120,8 @@ pub struct RtfRun {
     #[allow(dead_code)]
     pub alignment: HAlign,
     pub has_image: bool,
-    #[allow(dead_code)]
+    pub image: Option<Vec<u8>>,
+    pub figure: Option<VectorFigure>,
     pub image_width: f64,
     pub image_height: f64,
 }
@@ -139,6 +142,8 @@ impl Default for RtfRun {
             background_index: 0,
             alignment: HAlign::Left,
             has_image: false,
+            image: None,
+            figure: None,
             image_width: 0.0,
             image_height: 0.0,
         }
@@ -281,6 +286,20 @@ pub struct RtfDocument {
     pub sections: Vec<RtfSection>,
     pub default_font_number: i32,
     pub default_font_size: f64,
+}
+
+impl RtfDocument {
+    pub fn color(&self, index: i32) -> i32 {
+        if index <= 0 {
+            return 0;
+        }
+        let idx = index as usize;
+        if idx < self.colors.len() {
+            self.colors[idx]
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for RtfDocument {

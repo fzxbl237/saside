@@ -2,10 +2,12 @@
 //! 以及按分节符 `\sect` 计算计划页码。
 
 mod breaker;
+mod emf;
 mod font;
 mod layout;
 mod model;
 mod parser;
+mod pdf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RtfPageCount {
@@ -122,7 +124,16 @@ pub fn count_scheduled_pages(rtf: &[u8]) -> usize {
 pub fn count_actual_pages(rtf: &[u8]) -> Result<usize, String> {
     let doc = parser::RtfParser::new(rtf).parse();
     let fonts = font::FontSet::load(&doc)?;
-    Ok(layout::layout_page_count(&doc, &fonts))
+    Ok(layout::layout_pages(&doc, &fonts).len())
+}
+
+/// 使用自研 RTF 解析、排版与 PDF 写出引擎将 RTF 转为 PDF 字节。
+pub fn convert_to_pdf(rtf: &[u8]) -> Result<Vec<u8>, String> {
+    let doc = parser::RtfParser::new(rtf).parse();
+    let fonts = font::FontSet::load(&doc)?;
+    let mut pages = layout::layout_pages(&doc, &fonts);
+    breaker::append_soft_break_spaces(&mut pages, &fonts);
+    Ok(pdf::write_pdf(&pages, &fonts, &doc))
 }
 
 /// 同时计算 RTF 的真实页码与计划页码。
@@ -158,6 +169,32 @@ mod tests {
         // Ignorable destination \* should not count.
         let ignored = br"{\rtf1\ansi {\*\foo \sect}{\pard only one\par}}";
         assert_eq!(count_scheduled_pages(ignored), 1);
+    }
+
+    #[test]
+    fn convert_to_pdf_writes_valid_pdf() {
+        let rtf = br"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}\paperw12240\paperh15840\margl1440\margr1440\margt1440\margb1440\pard\fs24 Hello RTF to PDF\par}";
+        let pdf = convert_to_pdf(rtf).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.7"), "missing PDF header");
+        assert!(pdf.ends_with(b"%%EOF\n") || pdf.ends_with(b"%%EOF"), "missing EOF");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Type /Catalog"));
+        assert!(text.contains("/Type /Pages"));
+        assert!(text.contains("/Type /Page"));
+        assert!(text.contains("/Count 1"));
+        assert!(text.contains("/Type /Font"));
+        assert!(text.contains("/Contents"));
+        assert!(text.contains("/Filter /FlateDecode"));
+    }
+
+    #[test]
+    fn convert_to_pdf_handles_table_and_unicode() {
+        let rtf = br"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}{\f1 SimSun;}}\paperw12240\paperh15840\margl1440\margr1440\margt1440\margb1440\trowd\cellx3000\cellx6000\pard\intbl\f1\fs24 \u20320?\u22909?\cell\pard\intbl A2\cell\row\pard After table\par}";
+        let pdf = convert_to_pdf(rtf).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.7"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Subtype /CIDFontType2") || text.contains("/Type /Font"));
+        assert!(text.contains("/Count 1"));
     }
 
     #[test]

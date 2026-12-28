@@ -121,6 +121,7 @@ pub enum EngineEvent {
     },
     RunFailed(String),
     OutputFileFetched { path: String, result: Result<PathBuf, String> },
+    RtfPdfConverted { path: String, result: Result<PathBuf, String> },
     DatasetLoaded { lib: String, name: String, result: Result<DatasetPayload, String> },
     DiffLoaded {
         seq: u64,
@@ -138,6 +139,7 @@ pub(crate) enum Command {
     LoadDataset { lib: String, name: String, max_rows: u64 },
     LoadDiff { seq: u64, req: crate::diff::CompareRequest, max_rows: u64 },
     FetchOutputFile { path: String },
+    ConvertRtfToPdf { path: String },
     RefreshLibraries,
     LoadLibrary { lib: String },
     Cancel,
@@ -209,6 +211,12 @@ impl EngineHandle {
             .map_err(|_| "SAS 引擎已停止".to_string())
     }
 
+    pub fn convert_rtf_to_pdf(&self, path: &str) -> Result<(), String> {
+        self.tx
+            .send(Command::ConvertRtfToPdf { path: path.to_string() })
+            .map_err(|_| "SAS 引擎已停止".to_string())
+    }
+
     pub fn cancel(&self) {
         let _ = self.tx.send(Command::Cancel);
     }
@@ -266,6 +274,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
         let mut config = ConnectionConfig::from_env();
         let mut deferred: VecDeque<Command> = VecDeque::new();
         let mut fetch_seq: u64 = 0;
+        let mut pdf_seq: u64 = 0;
         while let Some(cmd) = deferred.pop_front().or_else(|| cmd_rx.recv().ok()) {
             match cmd {
                 Command::Start => match ensure_workspace(&mut ws, &config) {
@@ -391,6 +400,15 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     };
                     let _ = ev_tx.send_blocking(EngineEvent::OutputFileFetched { path, result });
                 }
+                Command::ConvertRtfToPdf { path } => {
+                    pdf_seq = pdf_seq.wrapping_add(1);
+                    let result = convert_rtf_to_pdf(
+                        ws.as_ref().map(|w| &w.workspace),
+                        &path,
+                        pdf_seq,
+                    );
+                    let _ = ev_tx.send_blocking(EngineEvent::RtfPdfConverted { path, result });
+                }
                 Command::RefreshLibraries => {
                     let result = query_libraries(ws.as_ref());
                     let _ = ev_tx.send_blocking(EngineEvent::LibrariesRefreshed(result));
@@ -491,6 +509,45 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
         .and_then(com::DataMemberSubscription::attach)
         .ok();
     Ok(Workspace { workspace, language, event_sub, ods_sub, data_mem_sub })
+}
+
+fn convert_rtf_to_pdf(
+    workspace: Option<&IDispatch>,
+    path: &str,
+    seq: u64,
+) -> Result<PathBuf, String> {
+    let local = std::path::Path::new(path);
+    let bytes = if local.is_file() {
+        std::fs::read(local).map_err(|e| format!("读取 RTF 文件失败: {e}"))?
+    } else {
+        let ws = workspace.ok_or_else(|| "SAS 工作区尚未连接".to_string())?;
+        com::read_remote_file(ws, path, MAX_REMOTE_OUTPUT_BYTES)?
+    };
+    let pdf = crate::rtf::convert_to_pdf(&bytes)?;
+    let raw_name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output.rtf");
+    let stem = raw_name
+        .rsplit_once('.')
+        .map_or(raw_name, |(name, _)| name);
+    let pdf_name = format!("{stem}.pdf");
+    let safe_name: String = pdf_name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let dir = std::env::temp_dir()
+        .join("saside-rtf-pdf")
+        .join(format!("{}_{}", std::process::id(), seq));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let local_path = dir.join(safe_name);
+    std::fs::write(&local_path, pdf).map_err(|e| format!("写入 PDF 文件失败: {e}"))?;
+    Ok(local_path)
 }
 
 fn fetch_remote_output_file(
@@ -1997,6 +2054,7 @@ pub fn run_engine_cli(code: String) -> i32 {
                     }
                 }
             }
+            Ok(EngineEvent::RtfPdfConverted { .. }) => {}
             Ok(EngineEvent::ProcCompareDetected(reqs)) => {
                 for r in reqs {
                     println!("[engine] 检测到 PROC COMPARE: {} vs {}", r.base_label(), r.comp_label());
@@ -2075,6 +2133,22 @@ mod tests {
         assert_eq!(user_code_arg(&with_bom).as_bstr().unwrap(), code);
         assert_eq!(user_code_arg(code).as_bstr().unwrap(), code);
         assert_eq!(user_code_arg("\u{feff}").as_bstr().unwrap(), "");
+    }
+
+    #[test]
+    fn convert_rtf_to_pdf_writes_local_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let rtf_path = dir.path().join("report.rtf");
+        std::fs::write(
+            &rtf_path,
+            br"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}\pard\fs24 Hello\par}",
+        )
+        .unwrap();
+        let pdf_path = super::convert_rtf_to_pdf(None, rtf_path.to_str().unwrap(), 7).unwrap();
+        assert_eq!(pdf_path.file_name().unwrap(), "report.pdf");
+        let bytes = std::fs::read(&pdf_path).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.7"));
+        let _ = std::fs::remove_dir_all(pdf_path.parent().unwrap());
     }
 
     #[test]
