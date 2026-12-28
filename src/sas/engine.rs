@@ -1,19 +1,38 @@
 //! 在独立 STA 线程上托管 SAS 9.4 工作区（经 COM 对象管理器），
 //! 并通过通道与 UI 线程通信。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender as AsyncSender};
+use regex::Regex;
 use windows::Win32::System::Com::IDispatch;
 
 use super::com::{self, Var};
 
 // ILanguageService::FlushLog / FlushList 的参数为 NumCharsRequested（单次最多拉取字符数）。
 const FLUSH_CHARS: i32 = 32_768;
+const MAX_REMOTE_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputFileInfo {
+    pub path: String,
+    pub kind: String,
+}
+
+impl OutputFileInfo {
+    pub fn file_name(&self) -> &str {
+        self.path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.path)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DatasetInfo {
@@ -83,6 +102,7 @@ pub enum EngineEvent {
     ConnectFailed { error: String, still_connected: Option<String> },
     RunStarted,
     LogChunk(String),
+    OutputFiles(Vec<OutputFileInfo>),
     RunFinished {
         log: String,
         listing: String,
@@ -91,6 +111,7 @@ pub enum EngineEvent {
         libraries: Result<Vec<LibraryInfo>, String>,
     },
     RunFailed(String),
+    OutputFileFetched { path: String, result: Result<PathBuf, String> },
     DatasetLoaded { lib: String, name: String, result: Result<DatasetPayload, String> },
     LibraryMembers { lib: String, result: Result<Vec<DatasetInfo>, String> },
     Stopped,
@@ -101,6 +122,7 @@ pub(crate) enum Command {
     Connect { config: ConnectionConfig },
     Submit { code: String },
     LoadDataset { lib: String, name: String, max_rows: u64 },
+    FetchOutputFile { path: String },
     RefreshLibraries,
     LoadLibrary { lib: String },
     Cancel,
@@ -162,6 +184,12 @@ impl EngineHandle {
             .map_err(|_| "SAS 引擎已停止".to_string())
     }
 
+    pub fn fetch_output_file(&self, path: &str) -> Result<(), String> {
+        self.tx
+            .send(Command::FetchOutputFile { path: path.to_string() })
+            .map_err(|_| "SAS 引擎已停止".to_string())
+    }
+
     pub fn cancel(&self) {
         let _ = self.tx.send(Command::Cancel);
     }
@@ -188,7 +216,18 @@ struct DatasetMeta {
 struct Workspace {
     workspace: IDispatch,
     language: IDispatch,
+    // 在工作区生命周期内只 Advise/Unadvise 一次，避免每次 Submit 竞态或死锁。
+    event_sub: Option<com::LanguageEventSubscription>,
+    ods_sub: Option<com::OdsFileSubscription>,
     datasets: Vec<DatasetMeta>,
+}
+
+impl Workspace {
+    fn close(mut self) {
+        self.ods_sub.take();
+        self.event_sub.take();
+        let _ = com::call_method(&self.workspace, "Close", &[]);
+    }
 }
 
 fn user_code_arg(code: &str) -> Var {
@@ -205,6 +244,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
         let mut ws: Option<Workspace> = None;
         let mut config = ConnectionConfig::from_env();
         let mut deferred: VecDeque<Command> = VecDeque::new();
+        let mut fetch_seq: u64 = 0;
         while let Some(cmd) = deferred.pop_front().or_else(|| cmd_rx.recv().ok()) {
             match cmd {
                 Command::Start => match ensure_workspace(&mut ws, &config) {
@@ -223,7 +263,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         Ok(created) => {
                             clear_startup_output(&created.language);
                             if let Some(old) = ws.take() {
-                                let _ = com::call_method(&old.workspace, "Close", &[]);
+                                old.close();
                             }
                             ws = Some(created);
                             config = new_config;
@@ -260,7 +300,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let shutdown_requested = run_submit(w, &code, &cmd_rx, &mut deferred, &ev_tx);
                     if shutdown_requested {
                         if let Some(w) = ws.take() {
-                            let _ = com::call_method(&w.workspace, "Close", &[]);
+                            w.close();
                         }
                         let _ = ev_tx.send_blocking(EngineEvent::Stopped);
                         break;
@@ -285,6 +325,16 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let result = read_dataset(&w.workspace, &lib, &name, max_rows);
                     let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded { lib, name, result });
                 }
+                Command::FetchOutputFile { path } => {
+                    let result = match ws.as_ref() {
+                        Some(w) => {
+                            fetch_seq = fetch_seq.wrapping_add(1);
+                            fetch_remote_output_file(&w.workspace, &path, fetch_seq)
+                        }
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::OutputFileFetched { path, result });
+                }
                 Command::RefreshLibraries => {
                     let result = query_libraries(ws.as_ref());
                     let _ = ev_tx.send_blocking(EngineEvent::LibrariesRefreshed(result));
@@ -297,13 +347,14 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let _ = ev_tx.send_blocking(EngineEvent::LibraryMembers { lib, result });
                 }
                 Command::Cancel => {
+                    deferred.retain(|c| !matches!(c, Command::Submit { .. }));
                     if let Some(w) = ws.as_ref() {
                         let _ = com::call_method(&w.language, "Cancel", &[]);
                     }
                 }
                 Command::Shutdown => {
                     if let Some(w) = ws.take() {
-                        let _ = com::call_method(&w.workspace, "Close", &[]);
+                        w.close();
                     }
                     let _ = ev_tx.send_blocking(EngineEvent::Stopped);
                     break;
@@ -373,7 +424,212 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
     })?;
     let workspace = ws_var.as_dispatch()?;
     let language = com::get_property(&workspace, "LanguageService")?.as_dispatch()?;
-    Ok(Workspace { workspace, language, datasets: Vec::new() })
+    let _ = com::put_property(&language, "SuspendOnError", Var::boolean(false));
+    let event_sub = com::LanguageEventSubscription::attach(&language).ok();
+    let ods_sub = com::get_property(&workspace, "ODS")
+        .and_then(|v| v.as_dispatch())
+        .and_then(|ods| com::OdsFileSubscription::attach(&ods))
+        .ok();
+    Ok(Workspace { workspace, language, event_sub, ods_sub, datasets: Vec::new() })
+}
+
+fn fetch_remote_output_file(
+    workspace: &IDispatch,
+    remote_path: &str,
+    seq: u64,
+) -> Result<PathBuf, String> {
+    let bytes = com::read_remote_file(workspace, remote_path, MAX_REMOTE_OUTPUT_BYTES)?;
+    let raw_name = remote_path
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let dir = std::env::temp_dir()
+        .join("saside-outputs")
+        .join(format!("{}_{}", std::process::id(), seq));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let local_path = dir.join(safe_name);
+    std::fs::write(&local_path, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    Ok(local_path)
+}
+
+fn normalize_output_key(path: &str) -> String {
+    let trimmed = path.trim();
+    let is_windows = trimmed.starts_with(r"\\")
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
+    if is_windows {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn output_extension(path: &str) -> Option<String> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    let (_, ext) = name.rsplit_once('.')?;
+    if !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Some(ext.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn is_known_output_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "RTF" | "PDF" | "XLSX" | "XLS" | "XLSM" | "HTML" | "HTM" | "DOCX" | "DOC"
+            | "PPTX" | "PPT" | "PNG" | "SVG" | "JPG" | "JPEG" | "BMP" | "TIF" | "TIFF"
+            | "CSV" | "TXT" | "XML" | "JSON" | "XPT"
+    )
+}
+
+fn output_kind(path: &str, dest: &str, sub_type: &str) -> String {
+    let sub = sub_type.trim();
+    if !sub.is_empty() {
+        return sub.to_ascii_uppercase();
+    }
+    if let Some(ext) = output_extension(path) {
+        return ext;
+    }
+    let d = dest.trim().to_ascii_uppercase();
+    if !d.is_empty() && d != "PRINTER" {
+        d
+    } else {
+        "FILE".to_string()
+    }
+}
+
+fn is_valid_output_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() || p.contains("@SI:") {
+        return false;
+    }
+    if p.contains('\n') || p.contains('\r') {
+        return false;
+    }
+    let Some(name) = p.rsplit(['\\', '/']).next() else {
+        return false;
+    };
+    !name.is_empty()
+}
+
+/// 汇总 `CIODSFileEvents` 与日志中的输出文件路径（如 PROC EXPORT、SGPLOT PNG 或兜底 ODS 日志）。
+fn extract_output_files(ods_events: &[com::OdsFileEvent], run_log: &str) -> Vec<OutputFileInfo> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<OutputFileInfo> = Vec::new();
+    let mut push = |raw_path: &str, dest: &str, sub_type: &str, require_known_ext: bool| {
+        let cleaned = raw_path
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '。' | '.'));
+        let path = cleaned.trim_end_matches(|c| matches!(c, '。' | '.')).trim();
+        if !is_valid_output_path(path) {
+            return;
+        }
+        let Some(ext) = output_extension(path) else {
+            return;
+        };
+        if require_known_ext && !is_known_output_ext(&ext) {
+            return;
+        }
+        let key = normalize_output_key(path);
+        if seen.insert(key) {
+            out.push(OutputFileInfo {
+                path: path.to_string(),
+                kind: output_kind(path, dest, sub_type),
+            });
+        }
+    };
+
+    for ev in ods_events {
+        push(&ev.path, &ev.dest, &ev.sub_type, false);
+    }
+
+    // 把 NOTE: 及其续行拼成单行（SAS 日志会按行宽强行折断长路径）。
+    let mut notes: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in run_log.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("NOTE:") || trimmed.starts_with("注意:") || trimmed.starts_with("注意：") {
+            if let Some(prev) = current.take() {
+                notes.push(prev);
+            }
+            current = Some(trimmed.to_string());
+        } else if let Some(buf) = current.as_mut() {
+            if line.starts_with(char::is_whitespace) && !trimmed.is_empty() {
+                let needs_space = !trimmed.starts_with(['\\', '/'])
+                    && buf.ends_with([':', '：', ',', '，'])
+                    || trimmed.starts_with("location")
+                    || trimmed.starts_with("to ");
+                if needs_space && !buf.ends_with(' ') {
+                    buf.push(' ');
+                }
+                buf.push_str(trimmed);
+            } else {
+                notes.push(current.take().unwrap());
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        notes.push(last);
+    }
+
+    static RE_EXPORT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:"([^"]+)"|'([^']+)')\s+file\s+was\s+successfully\s+created"#).unwrap()
+    });
+    static RE_SGPLOT_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"列出写入\s+(.+?)\s+的图像输出").unwrap()
+    });
+    static RE_SGPLOT_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:Listing|Writing)\s+image\s+output\s+(?:written\s+)?to\s+(.+)$").unwrap()
+    });
+    static RE_ODS_WRITING: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:Writing\s+([A-Z]+).*?file:|正在写入\s+([A-Z]+).*?文件[:：])\s*(.+)$").unwrap()
+    });
+    static RE_ODS_PDF_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"ODS\s+PDF.*?位置[:：]\s*(.+)$").unwrap()
+    });
+    static RE_ODS_PDF_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)ODS\s+PDF\s+printed.*?to\s+(.+)$").unwrap()
+    });
+
+    for note in &notes {
+        if let Some(caps) = RE_EXPORT.captures(note) {
+            if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                push(m.as_str(), "", "", true);
+            }
+        }
+        if let Some(caps) = RE_SGPLOT_ZH.captures(note) {
+            push(&caps[1], "IMAGE", "", true);
+        }
+        if let Some(caps) = RE_SGPLOT_EN.captures(note) {
+            push(&caps[1], "IMAGE", "", true);
+        }
+        if let Some(caps) = RE_ODS_WRITING.captures(note) {
+            let dest = caps.get(1).or_else(|| caps.get(2)).map_or("", |m| m.as_str());
+            push(&caps[3], dest, "", true);
+        }
+        if let Some(caps) = RE_ODS_PDF_ZH.captures(note) {
+            push(&caps[1], "PRINTER", "PDF", true);
+        }
+        if let Some(caps) = RE_ODS_PDF_EN.captures(note) {
+            push(&caps[1], "PRINTER", "PDF", true);
+        }
+    }
+
+    out
 }
 
 /// 确保离开作用域时把 LanguageService::Async 恢复为 false（元数据查询依赖同步模式）。
@@ -385,8 +641,17 @@ impl Drop for AsyncGuard<'_> {
     }
 }
 
-/// 优先以 Async=true + CILanguageEvents 流式执行并实时推送 LogChunk；
-/// 若连接点或 Async 设置失败，则自动回退到同步 Submit。
+/// 离开作用域时关闭异步完成信号门控，避免后续同步元数据提交干扰状态。
+struct SubmitGuard<'a>(&'a com::SubmitSignal);
+
+impl Drop for SubmitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end_submit();
+    }
+}
+
+/// 优先以 Async=true + 复用的 CILanguageEvents 订阅流式执行并实时推送 LogChunk；
+/// 若未挂接连接点或 Async 设置失败，则自动回退到同步 Submit。
 /// 返回是否收到 Shutdown 命令。
 fn run_submit(
     w: &mut Workspace,
@@ -396,52 +661,77 @@ fn run_submit(
     ev_tx: &AsyncSender<EngineEvent>,
 ) -> bool {
     let start = Instant::now();
-    let async_setup = com::LanguageEventSubscription::attach(&w.language).and_then(|sub| {
-        if let Err(e) = com::put_property(&w.language, "Async", Var::boolean(true)) {
-            return Err(e);
-        }
-        Ok(sub)
-    });
+    let ods_collector = w.ods_sub.as_ref().map(|sub| sub.collector().clone());
+    if let Some(collector) = &ods_collector {
+        collector.begin_run();
+    }
+    let can_async = w.event_sub.is_some()
+        && com::put_property(&w.language, "Async", Var::boolean(true)).is_ok();
 
-    match async_setup {
-        Ok(sub) => {
-            let async_guard = AsyncGuard(&w.language);
-            if let Err(e) = com::call_method(&w.language, "Submit", &[user_code_arg(code)]) {
+    if can_async {
+        let sub = w.event_sub.as_ref().expect("checked above");
+        let _ = com::put_property(&w.language, "SuspendOnError", Var::boolean(false));
+        let async_guard = AsyncGuard(&w.language);
+        let submit_guard = SubmitGuard(sub.signal());
+
+        com::pump_messages();
+        sub.signal().begin_submit();
+        if let Err(e) = com::call_method(&w.language, "Submit", &[user_code_arg(code)]) {
+            drop(submit_guard);
+            drop(async_guard);
+            if let Some(collector) = &ods_collector {
+                let _ = collector.end_run();
+            }
+            let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
+            return false;
+        }
+
+        let mut run_log = String::new();
+        let mut listing = String::new();
+        let mut cancel_at: Option<Instant> = None;
+        let mut shutdown_requested = false;
+        let mut flush_errors = 0u32;
+        let mut last_flush_err = String::new();
+        let mut last_list_poll = Instant::now();
+
+        while !sub.signal().is_done() {
+            com::pump_messages();
+
+            let mut got_log = false;
+            for _ in 0..16 {
+                match com::call_method(&w.language, "FlushLog", &[Var::i4(FLUSH_CHARS)]) {
+                    Ok(v) => {
+                        flush_errors = 0;
+                        let chunk = v.as_bstr().unwrap_or_default();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        got_log = true;
+                        run_log.push_str(&chunk);
+                        let _ = ev_tx.send_blocking(EngineEvent::LogChunk(chunk));
+                    }
+                    Err(e) => {
+                        // SAS 正在写入日志瞬间偶发转换异常；若连续失败约 1 秒则视为连接中断。
+                        flush_errors += 1;
+                        last_flush_err = e;
+                        break;
+                    }
+                }
+            }
+            if flush_errors >= 25 {
+                drop(submit_guard);
                 drop(async_guard);
-                drop(sub);
-                let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
+                if let Some(collector) = &ods_collector {
+                    let _ = collector.end_run();
+                }
+                let _ = ev_tx.send_blocking(EngineEvent::RunFailed(format!(
+                    "读取 SAS 日志连接中断: {last_flush_err}"
+                )));
                 return false;
             }
 
-            let mut listing = String::new();
-            let mut cancel_at: Option<Instant> = None;
-            let mut shutdown_requested = false;
-            let mut flush_errors = 0u32;
-
-            while !sub.signal().is_done() {
-                com::pump_messages();
-
-                let mut got_log = false;
-                for _ in 0..16 {
-                    match com::call_method(&w.language, "FlushLog", &[Var::i4(FLUSH_CHARS)]) {
-                        Ok(v) => {
-                            flush_errors = 0;
-                            let chunk = v.as_bstr().unwrap_or_default();
-                            if chunk.is_empty() {
-                                break;
-                            }
-                            got_log = true;
-                            let _ = ev_tx.send_blocking(EngineEvent::LogChunk(chunk));
-                        }
-                        Err(_) => {
-                            // SAS 正在写入日志瞬间偶发转换异常，下一轮继续拉取。
-                            flush_errors += 1;
-                            break;
-                        }
-                    }
-                }
-                let _ = flush_errors;
-
+            if last_list_poll.elapsed() >= Duration::from_millis(500) {
+                last_list_poll = Instant::now();
                 for _ in 0..8 {
                     match com::call_method(&w.language, "FlushList", &[Var::i4(FLUSH_CHARS)]) {
                         Ok(v) => {
@@ -454,107 +744,122 @@ fn run_submit(
                         Err(_) => break,
                     }
                 }
+            }
 
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        Command::Cancel => {
-                            if cancel_at.is_none() {
-                                let _ = com::call_method(&w.language, "Cancel", &[]);
-                                cancel_at = Some(Instant::now());
-                            }
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    Command::Cancel => {
+                        deferred.retain(|c| !matches!(c, Command::Submit { .. }));
+                        if cancel_at.is_none() {
+                            let _ = com::call_method(&w.language, "Cancel", &[]);
+                            cancel_at = Some(Instant::now());
                         }
-                        Command::Shutdown => {
-                            if cancel_at.is_none() {
-                                let _ = com::call_method(&w.language, "Cancel", &[]);
-                                cancel_at = Some(Instant::now());
-                            }
-                            shutdown_requested = true;
-                        }
-                        other => deferred.push_back(other),
                     }
-                }
-
-                if cancel_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
-                    break;
-                }
-                if !got_log && !sub.signal().is_done() {
-                    com::wait_for_messages(40);
+                    Command::Shutdown => {
+                        deferred.retain(|c| !matches!(c, Command::Submit { .. }));
+                        if cancel_at.is_none() {
+                            let _ = com::call_method(&w.language, "Cancel", &[]);
+                            cancel_at = Some(Instant::now());
+                        }
+                        shutdown_requested = true;
+                    }
+                    other => deferred.push_back(other),
                 }
             }
 
-            let elapsed = start.elapsed();
-            com::pump_messages();
+            if cancel_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) {
+                break;
+            }
+            if !got_log && !sub.signal().is_done() {
+                com::wait_for_messages(40);
+            }
+        }
 
-            // 冲刷完成前最后残留的日志与 Listing。
-            let mut idle = 0;
-            for _ in 0..600 {
-                match call_retry(&w.language, "FlushLog", FLUSH_CHARS) {
-                    Ok(chunk) if chunk.is_empty() => {
-                        idle += 1;
-                        if idle >= 2 {
-                            break;
-                        }
-                    }
-                    Ok(chunk) => {
-                        idle = 0;
-                        let _ = ev_tx.send_blocking(EngineEvent::LogChunk(chunk));
-                    }
-                    Err(e) => {
-                        let _ = ev_tx.send_blocking(EngineEvent::LogChunk(format!(
-                            "[SASIDE] 读取 SAS 日志失败: {e}\n"
-                        )));
+        let elapsed = start.elapsed();
+        drop(submit_guard);
+        com::pump_messages();
+
+        // 冲刷完成前最后残留的日志与 Listing。
+        let mut idle = 0;
+        for _ in 0..600 {
+            match call_retry(&w.language, "FlushLog", FLUSH_CHARS) {
+                Ok(chunk) if chunk.is_empty() => {
+                    idle += 1;
+                    if idle >= 2 {
                         break;
                     }
                 }
-            }
-            for _ in 0..200 {
-                match call_retry(&w.language, "FlushList", FLUSH_CHARS) {
-                    Ok(chunk) if chunk.is_empty() => break,
-                    Ok(chunk) => listing.push_str(&chunk),
-                    Err(_) => break,
-                }
-            }
-
-            // 必须在元数据查询前恢复同步模式并注销事件回调。
-            drop(async_guard);
-            drop(sub);
-
-            if shutdown_requested {
-                return true;
-            }
-            let libraries = query_libraries(Some(w));
-            let datasets = refresh_datasets(&w.language, &mut w.datasets);
-            let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
-                log: String::new(),
-                listing,
-                elapsed,
-                datasets,
-                libraries,
-            });
-            false
-        }
-        Err(_) => {
-            let _ = com::put_property(&w.language, "Async", Var::boolean(false));
-            match com::call_method(&w.language, "Submit", &[user_code_arg(code)]) {
-                Ok(_) => {
-                    let elapsed = start.elapsed();
-                    let (log, listing) = collect_output(&w.language);
-                    let libraries = query_libraries(Some(w));
-                    let datasets = refresh_datasets(&w.language, &mut w.datasets);
-                    let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
-                        log,
-                        listing,
-                        elapsed,
-                        datasets,
-                        libraries,
-                    });
+                Ok(chunk) => {
+                    idle = 0;
+                    run_log.push_str(&chunk);
+                    let _ = ev_tx.send_blocking(EngineEvent::LogChunk(chunk));
                 }
                 Err(e) => {
-                    let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
+                    let _ = ev_tx.send_blocking(EngineEvent::LogChunk(format!(
+                        "[SASIDE] 读取 SAS 日志失败: {e}\n"
+                    )));
+                    break;
                 }
             }
-            false
         }
+        for _ in 0..200 {
+            match call_retry(&w.language, "FlushList", FLUSH_CHARS) {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(chunk) => listing.push_str(&chunk),
+                Err(_) => break,
+            }
+        }
+
+        // 元数据查询前恢复同步模式；保留 w.event_sub 与 w.ods_sub 供下次运行复用。
+        drop(async_guard);
+        let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
+
+        if shutdown_requested {
+            return true;
+        }
+        let output_files = extract_output_files(&ods_events, &run_log);
+        if !output_files.is_empty() {
+            let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
+        }
+        let libraries = query_libraries(Some(w));
+        let datasets = refresh_datasets(&w.language, &mut w.datasets);
+        let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
+            log: String::new(),
+            listing,
+            elapsed,
+            datasets,
+            libraries,
+        });
+        false
+    } else {
+        let _ = com::put_property(&w.language, "Async", Var::boolean(false));
+        match com::call_method(&w.language, "Submit", &[user_code_arg(code)]) {
+            Ok(_) => {
+                let elapsed = start.elapsed();
+                let (log, listing) = collect_output(&w.language);
+                let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
+                let output_files = extract_output_files(&ods_events, &log);
+                if !output_files.is_empty() {
+                    let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
+                }
+                let libraries = query_libraries(Some(w));
+                let datasets = refresh_datasets(&w.language, &mut w.datasets);
+                let _ = ev_tx.send_blocking(EngineEvent::RunFinished {
+                    log,
+                    listing,
+                    elapsed,
+                    datasets,
+                    libraries,
+                });
+            }
+            Err(e) => {
+                if let Some(collector) = &ods_collector {
+                    let _ = collector.end_run();
+                }
+                let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
+            }
+        }
+        false
     }
 }
 
@@ -1014,6 +1319,15 @@ pub fn run_engine_cli(code: String) -> i32 {
                 handle.shutdown();
                 return 0;
             }
+            Ok(EngineEvent::OutputFiles(files)) => {
+                if !files.is_empty() {
+                    println!("===== OUTPUT FILES =====");
+                    for f in &files {
+                        println!("[{}] {}", f.kind, f.path);
+                    }
+                }
+            }
+            Ok(EngineEvent::OutputFileFetched { .. }) => {}
             Ok(EngineEvent::DatasetLoaded { .. }) => {}
             Ok(EngineEvent::LibrariesRefreshed(_) | EngineEvent::LibraryMembers { .. }) => {}
             Ok(EngineEvent::RunFailed(e)) => {
@@ -1190,6 +1504,139 @@ mod tests {
             "取消耗时过长: {:?}",
             cancel_start.elapsed()
         );
+
+        // 连续 10 次复用同一连接点订阅提交（含全局语句、错误步与流式步），不应卡住或丢失完成信号。
+        let cases = [
+            "%let stress_x = 1;",
+            "data _null_; putlog 'STRESS_1'; run;",
+            "data bad_ds; set work.no_such_table_xyz; run;",
+            "data _null_; do i=1 to 2; putlog 'STRESS_SLEEP ' i; rc=sleep(0.15,1); end; run;",
+            "/* comment only */",
+            "data _null_; putlog 'STRESS_2'; run;",
+            "data bad_syntax; set ;;; run;",
+            "%put STRESS_MACRO=&stress_x;",
+            "data _null_; putlog 'STRESS_3'; run;",
+            "proc means data=sashelp.class n; var age; run;",
+        ];
+        for (idx, code) in cases.iter().enumerate() {
+            engine.submit((*code).to_string());
+            assert!(matches!(next(), EngineEvent::RunStarted), "case {idx}");
+            let mut finished = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                match events.recv_blocking() {
+                    Ok(EngineEvent::LogChunk(_)) => {}
+                    Ok(EngineEvent::RunFinished { .. }) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(event) => panic!("case {idx}: unexpected {event:?}"),
+                    Err(e) => panic!("case {idx}: channel error {e}"),
+                }
+            }
+            assert!(finished, "case {idx} ({code}) 未收到 RunFinished");
+        }
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    fn extract_output_files_deduplicates_ods_events_and_parses_log_fallbacks() {
+        use super::{com::OdsFileEvent, extract_output_files};
+
+        let ods = vec![
+            OdsFileEvent {
+                dest: "RTF".into(),
+                sub_type: String::new(),
+                path: r"C:\Reports\Table1.rtf".into(),
+            },
+            OdsFileEvent {
+                dest: "RTF".into(),
+                sub_type: String::new(),
+                path: r"c:\reports\table1.rtf".into(),
+            },
+            OdsFileEvent {
+                dest: "PRINTER".into(),
+                sub_type: "PDF".into(),
+                path: r"C:\Reports\Summary 1.pdf".into(),
+            },
+        ];
+        let log = concat!(
+            "NOTE: 正在写入 RTF Body（主体）文件: \r\n",
+            "      C:\\Reports\\Table1.rtf\r\n",
+            "NOTE: ODS PDF 打印了 1 页，\r\n",
+            "      位置: \r\n",
+            "      C:\\Reports\\very_long_folder_name_\r\n",
+            "      continued\\report.pdf。\r\n",
+            "NOTE: \"C:\\Exports\\out.csv\" file was successfully created.\r\n",
+            "NOTE: 列出写入 C:\\Plots\\fig1.png 的图像输出。\r\n",
+        );
+        let files = extract_output_files(&ods, log);
+        assert_eq!(files.len(), 5);
+        assert_eq!((files[0].kind.as_str(), files[0].file_name()), ("RTF", "Table1.rtf"));
+        assert_eq!((files[1].kind.as_str(), files[1].file_name()), ("PDF", "Summary 1.pdf"));
+        assert_eq!(
+            (files[2].kind.as_str(), files[2].path.as_str()),
+            ("PDF", r"C:\Reports\very_long_folder_name_continued\report.pdf")
+        );
+        assert_eq!((files[3].kind.as_str(), files[3].file_name()), ("CSV", "out.csv"));
+        assert_eq!((files[4].kind.as_str(), files[4].file_name()), ("PNG", "fig1.png"));
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_detects_ods_rtf_and_pdf_outputs_and_fetches_binary() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let dir = tempfile::tempdir().unwrap();
+        let rtf = dir.path().join("t1.rtf");
+        let pdf = dir.path().join("r1.pdf");
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let code = format!(
+            "ods rtf file='{}'; ods pdf file='{}'; \
+             proc print data=sashelp.class(obs=2); run; \
+             ods _all_ close;",
+            rtf.display(),
+            pdf.display()
+        );
+        engine.submit(code);
+        assert!(matches!(next(), EngineEvent::RunStarted));
+        let mut found = Vec::new();
+        loop {
+            match next() {
+                EngineEvent::LogChunk(_) => {}
+                EngineEvent::OutputFiles(files) => found = files,
+                EngineEvent::RunFinished { .. } => break,
+                event => panic!("{event:?}"),
+            }
+        }
+        assert!(found.iter().any(|f| f.kind == "RTF" && f.file_name().eq_ignore_ascii_case("t1.rtf")), "{found:?}");
+        assert!(found.iter().any(|f| f.kind == "PDF" && f.file_name().eq_ignore_ascii_case("r1.pdf")), "{found:?}");
+
+        // 通过 IFileService 远程读取刚生成的 RTF 文件并校验 RTF 文件头。
+        let rtf_path = found.iter().find(|f| f.kind == "RTF").unwrap().path.clone();
+        engine.fetch_output_file(&rtf_path).unwrap();
+        match next() {
+            EngineEvent::OutputFileFetched { path, result } => {
+                assert_eq!(path, rtf_path);
+                let local = result.unwrap();
+                let bytes = std::fs::read(&local).unwrap();
+                assert!(bytes.starts_with(br"{\rtf"), "unexpected header: {:?}", &bytes[..bytes.len().min(16)]);
+                let _ = std::fs::remove_dir_all(local.parent().unwrap());
+            }
+            event => panic!("{event:?}"),
+        }
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));

@@ -31,6 +31,7 @@ use crate::projects::{
 use crate::sas::eg_config::{self, EgIomProfile};
 use crate::sas::engine::{
     ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
+    OutputFileInfo,
 };
 use crate::sas::log::{LogKind, LogLine, LogStreamParser, LogSummary, export_log_bytes};
 #[cfg(test)]
@@ -216,7 +217,7 @@ const ICON_CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.sv
 const ICON_CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.svg");
 const ICON_CLOSE: &[u8] = include_bytes!("../assets/icons/close.svg");
 const ICON_PLAY: &[u8] = include_bytes!("../assets/icons/play.svg");
-const ICON_STOP: &[u8] = include_bytes!("../assets/icons/debug-stop.svg");
+const ICON_STOP_ROUNDED: &[u8] = br#"<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2.5" ry="2.5"/></svg>"#;
 const ICON_ELLIPSIS: &[u8] = include_bytes!("../assets/icons/ellipsis.svg");
 const ICON_TABLE: &[u8] = include_bytes!("../assets/icons/table.svg");
 const ICON_LIBRARY: &[u8] = include_bytes!("../assets/icons/library.svg");
@@ -1642,6 +1643,8 @@ pub struct IdeApp {
     log_selection: LogSelection,
     summary: LogSummary,
     listing_lines: Vec<String>,
+    output_files: Vec<OutputFileInfo>,
+    fetching_output_file: Option<String>,
     datasets: Vec<DatasetInfo>,
     libraries: Vec<LibraryInfo>,
     library_error: Option<String>,
@@ -2297,6 +2300,8 @@ impl IdeApp {
             log_selection: LogSelection::default(),
             summary: LogSummary::default(),
             listing_lines: Vec::new(),
+            output_files: Vec::new(),
+            fetching_output_file: None,
             datasets: Vec::new(),
             libraries: Vec::new(),
             library_error: None,
@@ -2486,6 +2491,8 @@ impl IdeApp {
                 self.status = EngineStatus::Running;
                 self.status_detail = "正在执行 SAS 程序...".to_string();
                 self.listing_lines.clear();
+                self.output_files.clear();
+                self.fetching_output_file = None;
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
                 self.summary = LogSummary::default();
@@ -2497,6 +2504,31 @@ impl IdeApp {
                     self.run_log_lines += lines.len();
                     self.log_lines.extend(lines);
                     self.follow_log();
+                }
+            }
+            EngineEvent::OutputFiles(files) => {
+                self.output_files = files;
+            }
+            EngineEvent::OutputFileFetched { path, result } => {
+                if self.fetching_output_file.as_deref() == Some(path.as_str()) {
+                    self.fetching_output_file = None;
+                }
+                match result {
+                    Ok(local_path) => match crate::sas::com::open_with_default_app(&local_path) {
+                        Ok(()) => {
+                            self.status_detail =
+                                format!("已打开输出文件：{}", local_path.display());
+                        }
+                        Err(e) => {
+                            self.push_error(format!(
+                                "无法打开输出文件 {}: {e}",
+                                local_path.display()
+                            ));
+                        }
+                    },
+                    Err(e) => {
+                        self.push_error(format!("获取远程输出文件失败 ({path}): {e}"));
+                    }
                 }
             }
             EngineEvent::RunFinished {
@@ -2648,6 +2680,8 @@ impl IdeApp {
         self.expanded_libs.clear();
         self.library_members.clear();
         self.datasets.clear();
+        self.output_files.clear();
+        self.fetching_output_file = None;
         // 同名库（特别是 WORK）在新会话中可能完全不同。只移除数据集，保留编辑器及未保存内容。
         let mut empty_groups = Vec::new();
         for group in &mut self.groups {
@@ -5934,6 +5968,7 @@ impl IdeApp {
     fn cancel_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.status == EngineStatus::Running {
             self.pending_runs.clear();
+            self.submitted_files.truncate(1);
             self.run_load_seq = self.run_load_seq.wrapping_add(1);
             self.pending_run_load = None;
             self.engine.cancel();
@@ -5944,9 +5979,33 @@ impl IdeApp {
 
     fn clear_output(&mut self, cx: &mut Context<Self>) {
         self.listing_lines.clear();
+        self.output_files.clear();
+        self.fetching_output_file = None;
         self.summary = LogSummary::default();
         self.last_elapsed_ms = None;
         self.clear_log(cx);
+    }
+
+    fn open_output_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let local = Path::new(&path);
+        if local.exists() {
+            match crate::sas::com::open_with_default_app(local) {
+                Ok(()) => self.status_detail = format!("已打开输出文件：{path}"),
+                Err(e) => self.push_error(format!("无法打开输出文件 {path}: {e}")),
+            }
+            cx.notify();
+            return;
+        }
+        if self.fetching_output_file.is_some() {
+            return;
+        }
+        self.fetching_output_file = Some(path.clone());
+        self.status_detail = format!("正在获取远程输出文件 {path}...");
+        if let Err(e) = self.engine.fetch_output_file(&path) {
+            self.fetching_output_file = None;
+            self.push_error(e);
+        }
+        cx.notify();
     }
 
     fn clear_log(&mut self, cx: &mut Context<Self>) {
@@ -7435,6 +7494,7 @@ impl IdeApp {
 
         let right_controls: Option<AnyElement> = if is_active_group {
             let can_run = self.active_tab().is_some_and(Tab::is_sas);
+            let running = self.status == EngineStatus::Running;
             let run_btn = {
                 let app = entity.clone();
                 icon_action(
@@ -7451,13 +7511,13 @@ impl IdeApp {
                 let app = entity.clone();
                 icon_action(
                     format!("tab-bar-stop-{gid}"),
-                    svg_icon(ICON_STOP, 16., hsla(FG)),
+                    svg_icon(ICON_STOP_ROUNDED, 16., hsla(ERROR_FG)),
                     26.,
                     15.,
-                    hsla(FG),
+                    hsla(ERROR_FG),
                     hsla(HOVER_BG),
                     move |_, window, cx| app.update(cx, |this, cx| this.cancel_run(window, cx)),
-                )
+                ).test_support()
             };
             let panel_btn = {
                 let app = entity.clone();
@@ -7514,8 +7574,8 @@ impl IdeApp {
                     .h_full()
                     .items_center()
                     .gap_0p5()
-                    .when(can_run, |s| s.child(run_btn))
-                    .child(stop_btn)
+                    .when(running, |s| s.child(stop_btn))
+                    .when(!running && can_run, |s| s.child(run_btn))
                     .child(panel_btn)
                     .child(more_btn)
                     .into_any_element(),
@@ -9775,6 +9835,11 @@ impl IdeApp {
         } else {
             format!("数据集 ({})", self.datasets.len())
         };
+        let listing_label = if self.output_files.is_empty() {
+            "结果 (Listing)".to_string()
+        } else {
+            format!("结果 ({})", self.output_files.len())
+        };
         let active_panel_label = match self.bottom_tab {
             BottomTab::Log => "SAS 日志",
             BottomTab::Listing => "结果 (Listing)",
@@ -9817,7 +9882,7 @@ impl IdeApp {
             ))
             .child(panel_tab(
                 "bottom-tab-listing",
-                "结果 (Listing)".to_string(),
+                listing_label,
                 self.bottom_tab == BottomTab::Listing,
                 BottomTab::Listing,
             ))
@@ -9933,7 +9998,7 @@ impl IdeApp {
                 }
             }
             BottomTab::Listing => {
-                if self.listing_lines.is_empty() {
+                if self.output_files.is_empty() && self.listing_lines.is_empty() {
                     v_flex()
                         .size_full()
                         .items_center()
@@ -9942,59 +10007,188 @@ impl IdeApp {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(hsla(MUTED_DIM))
-                                .child("尚无结果输出。执行 PROC PRINT 等过程后，LISTING 结果将显示在这里。"),
+                                .child("尚无结果输出。运行生成 RTF/PDF 等输出文件或 PROC PRINT 的程序后，结果将显示在这里。"),
                         )
                         .into_any_element()
                 } else {
-                    let count = self.listing_lines.len();
-                    div()
-                        .size_full()
-                        .child(
-                            uniform_list(
-                                "listing-lines",
-                                count,
-                                cx.processor(
-                                    move |this, range: std::ops::Range<usize>, _window, cx| {
-                                        let mono = cx.theme().mono_font_family.clone();
-                                        let mut items: Vec<AnyElement> =
-                                            Vec::with_capacity(range.len());
-                                        for ix in range {
-                                            let Some(line) = this.listing_lines.get(ix) else {
-                                                continue;
-                                            };
-                                            let text = if line.is_empty() {
-                                                " ".to_string()
+                    let has_listing = !self.listing_lines.is_empty();
+                    let file_count = self.output_files.len();
+                    let files_section: Option<AnyElement> = if !self.output_files.is_empty() {
+                        let mut list = v_flex()
+                            .id("output-files-list")
+                            .w_full()
+                            .overflow_y_scroll()
+                            .py_1();
+                        for (ix, file) in self.output_files.iter().enumerate() {
+                            let (badge_fg, badge_bg) = match file.kind.as_str() {
+                                "PDF" => (ERROR_FG, ERROR_BG),
+                                "RTF" | "DOCX" | "DOC" | "WORD" => (INFO_FG, INFO_BG),
+                                "XLSX" | "XLS" | "XLSM" | "EXCEL" | "CSV" => (SUCCESS_FG, SUCCESS_BG),
+                                "HTML" | "HTM" | "PPTX" | "PPT" | "POWERPOINT" | "PNG" | "SVG"
+                                | "JPG" | "JPEG" => (WARNING_FG, WARNING_BG),
+                                _ => (MUTED, HOVER_BG),
+                            };
+                            let fetching = self.fetching_output_file.as_deref()
+                                == Some(file.path.as_str());
+                            let open_path = file.path.clone();
+                            let app = entity.clone();
+                            list = list.child(
+                                h_flex()
+                                    .id(("output-file-row", ix))
+                                    .test_support()
+                                    .w_full()
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .gap_2()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(HOVER_BG)))
+                                    .on_click(move |_, _, cx| {
+                                        let p = open_path.clone();
+                                        app.update(cx, |this, cx| this.open_output_file(p, cx));
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hsla(badge_fg))
+                                            .bg(hsla(badge_bg))
+                                            .child(file.kind.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hsla(FG_BRIGHT))
+                                            .child(file.file_name().to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.5))
+                                            .text_color(hsla(MUTED))
+                                            .child(file.path.clone()),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .gap_1()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(hsla(if fetching { INFO_FG } else { MUTED }))
+                                            .child(if fetching {
+                                                loading_icon(("output-fetch", ix), 13., hsla(INFO_FG))
+                                                    .into_any_element()
                                             } else {
-                                                line.clone()
-                                            };
-                                            items.push(
-                                                h_flex()
-                                                    .h(px(18.))
-                                                    .px(px(12.))
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .font_family(mono.clone())
-                                                            .text_size(px(12.5))
-                                                            .text_color(hsla(FG))
-                                                            .whitespace_nowrap()
+                                                svg_icon(ICON_OPEN_NEW, 13., hsla(MUTED))
+                                                    .into_any_element()
+                                            })
+                                            .child(if fetching { "获取中…" } else { "打开" }),
+                                    ),
+                            );
+                        }
+                        let section = v_flex()
+                            .w_full()
+                            .min_h_0()
+                            .when(has_listing, |s| {
+                                s.max_h(px(160.))
+                                    .border_b_1()
+                                    .border_color(hsla(BORDER))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(12.))
+                                            .py(px(4.))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hsla(MUTED))
+                                            .child(format!("输出文件 ({file_count})")),
+                                    )
+                            })
+                            .when(!has_listing, |s| s.flex_1())
+                            .child(list.flex_1().min_h_0())
+                            .into_any_element();
+                        Some(section)
+                    } else {
+                        None
+                    };
+
+                    let listing_section: Option<AnyElement> = if has_listing {
+                        let count = self.listing_lines.len();
+                        Some(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    uniform_list(
+                                        "listing-lines",
+                                        count,
+                                        cx.processor(
+                                            move |this,
+                                                  range: std::ops::Range<usize>,
+                                                  _window,
+                                                  cx| {
+                                                let mono = cx.theme().mono_font_family.clone();
+                                                let mut items: Vec<AnyElement> =
+                                                    Vec::with_capacity(range.len());
+                                                for ix in range {
+                                                    let Some(line) = this.listing_lines.get(ix)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let text = if line.is_empty() {
+                                                        " ".to_string()
+                                                    } else {
+                                                        line.clone()
+                                                    };
+                                                    items.push(
+                                                        h_flex()
+                                                            .h(px(18.))
+                                                            .px(px(12.))
+                                                            .items_center()
                                                             .child(
-                                                                SelectableText::new(
-                                                                    ("listing-line", ix),
-                                                                    text,
-                                                                )
-                                                                .in_paint_order(),
-                                                            ),
-                                                    )
-                                                    .into_any_element(),
-                                            );
-                                        }
-                                        items
-                                    },
-                                ),
-                            )
-                            .h_full(),
+                                                                div()
+                                                                    .font_family(mono.clone())
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(hsla(FG))
+                                                                    .whitespace_nowrap()
+                                                                    .child(
+                                                                        SelectableText::new(
+                                                                            ("listing-line", ix),
+                                                                            text,
+                                                                        )
+                                                                        .in_paint_order(),
+                                                                    ),
+                                                            )
+                                                            .into_any_element(),
+                                                    );
+                                                }
+                                                items
+                                            },
+                                        ),
+                                    )
+                                    .h_full(),
+                                )
+                                .into_any_element(),
                         )
+                    } else {
+                        None
+                    };
+
+                    v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .children(files_section)
+                        .children(listing_section)
                         .into_any_element()
                 }
             }
@@ -11228,12 +11422,37 @@ mod search_tests {
             cx.update(|_, cx| editor.update(cx, |state, cx| state.set_selected_range(range, cx)));
             press(cx, "f3");
             assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            // 执行期间绿色播放按钮应切换为红色停止按钮。
             cx.update(|w, cx| {
                 let gid = view.read(cx).active_group_id;
+                w.render_frame(cx);
+                assert!(w.try_find(format!("tab-bar-run-{gid}")).is_none());
+                assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_some());
+                view.update(cx, |app, cx| app.finish_run(None, cx));
+                w.render_frame(cx);
+                assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_none());
                 w.click(format!("tab-bar-run-{gid}"), cx);
             });
             assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            cx.update(|_, cx| {
+                view.update(cx, |app, cx| app.finish_run(None, cx));
+            });
         }
+        // 点击红色停止按钮应发送 Cancel 并裁剪排队的 submitted_files。
+        press(cx, "f3");
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        cx.update(|w, cx| {
+            let gid = view.read(cx).active_group_id;
+            assert_eq!(view.read(cx).submitted_files.len(), 2);
+            w.render_frame(cx);
+            w.click(format!("tab-bar-stop-{gid}"), cx);
+            assert_eq!(view.read(cx).submitted_files.len(), 1);
+            view.update(cx, |app, cx| app.finish_run(None, cx));
+            assert!(view.read(cx).status == super::EngineStatus::Ready);
+        });
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
         press(cx, "f8");
         assert!(commands.try_recv().is_err());
         press(cx, "ctrl-shift-h");
@@ -13150,6 +13369,56 @@ mod search_tests {
             assert_eq!((app.summary.errors, app.summary.warnings, app.summary.notes), (1, 1, 2));
             assert!(matches!(app.run_issues.get(&file), Some(super::RunIssue::Error)));
             assert!(app.log_lines.iter().all(|l| !l.text.contains("没有日志输出")));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn results_tab_lists_output_files_and_fetches_remote_on_click(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("out.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        let remote_rtf = r"\\nonexistent-saside-host\share\table1.rtf".to_string();
+        let remote_pdf = r"\\nonexistent-saside-host\share\report1.pdf".to_string();
+        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::OutputFiles(vec![
+            super::OutputFileInfo { path: remote_rtf.clone(), kind: "RTF".into() },
+            super::OutputFileInfo { path: remote_pdf.clone(), kind: "PDF".into() },
+        ])).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: "NOTE: ok".into(),
+            listing: String::new(),
+            elapsed: std::time::Duration::from_millis(20),
+            datasets: Ok(vec![]),
+            libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            w.click("bottom-tab-listing", cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("output-file-row", 0usize)).is_some());
+            assert!(w.try_find(("output-file-row", 1usize)).is_some());
+            w.click(("output-file-row", 1usize), cx);
+            assert_eq!(
+                view.read(cx).fetching_output_file.as_deref(),
+                Some(remote_pdf.as_str())
+            );
+        });
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::FetchOutputFile { path }) if path == remote_pdf
+        ));
+
+        // 新一次运行或清空输出应清空列表。
+        events.try_send(EngineEvent::RunStarted).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).output_files.is_empty());
+            assert!(view.read(cx).fetching_output_file.is_none());
         });
     }
 }

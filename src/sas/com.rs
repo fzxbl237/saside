@@ -2,8 +2,9 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{
     DISP_E_PARAMNOTFOUND, E_NOINTERFACE, E_POINTER, S_OK, VARIANT_BOOL,
@@ -12,20 +13,22 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance,
     CoInitializeEx, CoUninitialize, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
     DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO, IConnectionPoint, IConnectionPointContainer,
-    IDispatch,
+    IDispatch, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetDim,
+    SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_ERROR, VT_I4,
-    VT_NULL, VT_UNKNOWN, VT_VARIANT, VariantClear, VariantToBoolean, VariantToInt32,
+    VARIANT, VARIANT_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_EMPTY, VT_ERROR,
+    VT_I4, VT_NULL, VT_UI1, VT_UNKNOWN, VT_VARIANT, VariantClear, VariantToBoolean, VariantToInt32,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    TranslateMessage,
+    SW_SHOWNORMAL, TranslateMessage,
 };
-use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface as _, PCWSTR};
+use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface as _, PCWSTR, w};
 
 const DISPID_PROPERTYPUT: i32 = -3;
 
@@ -398,8 +401,9 @@ pub fn wait_for_messages(timeout_ms: u32) {
     }
 }
 
-// 来自 sas.tlb：CILanguageEvents (TKIND_INTERFACE, IUnknown 派生)。
+// 来自 sas.tlb：LanguageService_1_2 默认事件源为 CILanguageEvents_1_1（派生自 CILanguageEvents）。
 const IID_CILANGUAGE_EVENTS: GUID = GUID::from_u128(0xedbf0702_8b5a_11d0_9f3e_00a024bb830c);
+const IID_CILANGUAGE_EVENTS_1_1: GUID = GUID::from_u128(0x66660702_8b5a_11d0_9f3e_00a024bb830c);
 
 #[repr(C)]
 struct CILanguageEventsVtbl {
@@ -412,10 +416,14 @@ struct CILanguageEventsVtbl {
     datastep_start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
     datastep_complete: unsafe extern "system" fn(*mut c_void) -> HRESULT,
     step_error: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    globalstmt_complete: unsafe extern "system" fn(*mut c_void, *mut u16) -> HRESULT,
+    globalstmt_error: unsafe extern "system" fn(*mut c_void, *mut u16) -> HRESULT,
 }
 
 /// 异步 Submit 完成状态信号，由 `CILanguageEvents::SubmitComplete` 置位。
+/// 通过 `active` 门控忽略同步 `metadata_log` 等非异步提交触发的回调。
 pub struct SubmitSignal {
+    active: AtomicBool,
     done: AtomicBool,
     sasrc: AtomicI32,
 }
@@ -423,9 +431,19 @@ pub struct SubmitSignal {
 impl SubmitSignal {
     fn new() -> Self {
         Self {
+            active: AtomicBool::new(false),
             done: AtomicBool::new(false),
             sasrc: AtomicI32::new(0),
         }
+    }
+
+    pub fn begin_submit(&self) {
+        self.done.store(false, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    pub fn end_submit(&self) {
+        self.active.store(false, Ordering::SeqCst);
     }
 
     pub fn is_done(&self) -> bool {
@@ -455,6 +473,8 @@ static LANGUAGE_EVENTS_VTBL: CILanguageEventsVtbl = CILanguageEventsVtbl {
     datastep_start: sink_void_event,
     datastep_complete: sink_void_event,
     step_error: sink_void_event,
+    globalstmt_complete: sink_proc_event,
+    globalstmt_error: sink_proc_event,
 };
 
 impl LanguageEventSink {
@@ -480,7 +500,7 @@ unsafe extern "system" fn sink_query_interface(
         return E_NOINTERFACE;
     }
     let iid = unsafe { *riid };
-    if iid == IUnknown::IID || iid == IID_CILANGUAGE_EVENTS {
+    if iid == IUnknown::IID || iid == IID_CILANGUAGE_EVENTS || iid == IID_CILANGUAGE_EVENTS_1_1 {
         unsafe {
             sink_add_ref(this);
             *ppv = this;
@@ -511,8 +531,10 @@ unsafe extern "system" fn sink_release(this: *mut c_void) -> u32 {
 
 unsafe extern "system" fn sink_submit_complete(this: *mut c_void, sasrc: i32) -> HRESULT {
     let sink = unsafe { &*(this as *const LanguageEventSink) };
-    sink.signal.sasrc.store(sasrc, Ordering::Release);
-    sink.signal.done.store(true, Ordering::Release);
+    if sink.signal.active.load(Ordering::Acquire) {
+        sink.signal.sasrc.store(sasrc, Ordering::Release);
+        sink.signal.done.store(true, Ordering::Release);
+    }
     S_OK
 }
 
@@ -524,7 +546,7 @@ unsafe extern "system" fn sink_void_event(_this: *mut c_void) -> HRESULT {
     S_OK
 }
 
-/// 持有 `CILanguageEvents` 连接点订阅，Drop 时自动调用 `Unadvise`。
+/// 持有 `CILanguageEvents_1_1` / `CILanguageEvents` 连接点订阅，在工作区生命周期内复用，Drop 时自动调用 `Unadvise`。
 pub struct LanguageEventSubscription {
     cp: IConnectionPoint,
     cookie: u32,
@@ -536,8 +558,12 @@ impl LanguageEventSubscription {
         let container: IConnectionPointContainer = language
             .cast()
             .map_err(|e| format!("LanguageService 不支持 IConnectionPointContainer: {e}"))?;
-        let cp = unsafe { container.FindConnectionPoint(&IID_CILANGUAGE_EVENTS) }
-            .map_err(|e| format!("未找到 CILanguageEvents 连接点: {e}"))?;
+        let cp = unsafe {
+            container
+                .FindConnectionPoint(&IID_CILANGUAGE_EVENTS_1_1)
+                .or_else(|_| container.FindConnectionPoint(&IID_CILANGUAGE_EVENTS))
+        }
+        .map_err(|e| format!("未找到 CILanguageEvents 连接点: {e}"))?;
         let signal = Arc::new(SubmitSignal::new());
         let raw = LanguageEventSink::new_raw(signal.clone());
         // 移交初始引用计数 1 给 IUnknown；Advise 内部会再次 AddRef。
@@ -557,6 +583,423 @@ impl Drop for LanguageEventSubscription {
         unsafe {
             let _ = self.cp.Unadvise(self.cookie);
         }
+    }
+}
+
+/// 读取 COM 回调传入的 BSTR 裸指针但不释放其所有权。
+fn bstr_ptr_to_string(ptr: *mut u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let bstr = ManuallyDrop::new(unsafe { BSTR::from_raw(ptr.cast()) });
+    String::from_utf16_lossy(&bstr)
+}
+
+// 来自 sas.tlb：ODS_1_2 默认事件源为 CIODSFileEvents_1_1（派生自 CIODSFileEvents）。
+const IID_CIODS_FILE_EVENTS: GUID = GUID::from_u128(0x055d93c0_67da_11d4_87ba_00c04f422c57);
+const IID_CIODS_FILE_EVENTS_1_1: GUID = GUID::from_u128(0x891fe3a3_e72a_403d_addf_69404500a2ac);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OdsFileEvent {
+    pub dest: String,
+    pub sub_type: String,
+    pub path: String,
+}
+
+/// 收集单次 SAS 运行期间由 `CIODSFileEvents` 上报的输出文件路径。
+pub struct OdsFileCollector {
+    active: AtomicBool,
+    files: Mutex<Vec<OdsFileEvent>>,
+}
+
+impl OdsFileCollector {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            files: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn begin_run(&self) {
+        if let Ok(mut files) = self.files.lock() {
+            files.clear();
+        }
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    pub fn end_run(&self) -> Vec<OdsFileEvent> {
+        self.active.store(false, Ordering::SeqCst);
+        self.files
+            .lock()
+            .map(|mut files| std::mem::take(&mut *files))
+            .unwrap_or_default()
+    }
+}
+
+#[repr(C)]
+struct CIODSFileEventsVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    file_open: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16, i16, *mut u16) -> HRESULT,
+    file_close: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16, i16, *mut u16) -> HRESULT,
+    directory_begin: unsafe extern "system" fn(*mut c_void, i32, i32, *mut u16, *mut u16) -> HRESULT,
+    directory_end: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    output_element: unsafe extern "system" fn(*mut c_void, i32, *mut u16, *mut u16, i16, *mut u16) -> HRESULT,
+    anchor_element: unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16, i32, *mut u16, *mut u16) -> HRESULT,
+    ods_complete: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct OdsFileSink {
+    vtbl: &'static CIODSFileEventsVtbl,
+    ref_count: AtomicU32,
+    collector: Arc<OdsFileCollector>,
+}
+
+static ODS_FILE_EVENTS_VTBL: CIODSFileEventsVtbl = CIODSFileEventsVtbl {
+    query_interface: ods_sink_query_interface,
+    add_ref: ods_sink_add_ref,
+    release: ods_sink_release,
+    file_open: ods_sink_record_file,
+    file_close: ods_sink_record_file,
+    directory_begin: ods_sink_dir_begin,
+    directory_end: ods_sink_dir_end,
+    output_element: ods_sink_output_element,
+    anchor_element: ods_sink_anchor_element,
+    ods_complete: ods_sink_complete,
+};
+
+impl OdsFileSink {
+    fn new_raw(collector: Arc<OdsFileCollector>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            vtbl: &ODS_FILE_EVENTS_VTBL,
+            ref_count: AtomicU32::new(1),
+            collector,
+        }))
+    }
+}
+
+unsafe extern "system" fn ods_sink_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if riid.is_null() {
+        unsafe { *ppv = std::ptr::null_mut() };
+        return E_NOINTERFACE;
+    }
+    let iid = unsafe { *riid };
+    if iid == IUnknown::IID || iid == IID_CIODS_FILE_EVENTS || iid == IID_CIODS_FILE_EVENTS_1_1 {
+        unsafe {
+            ods_sink_add_ref(this);
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn ods_sink_add_ref(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const OdsFileSink) };
+    sink.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn ods_sink_release(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const OdsFileSink) };
+    let prev = sink.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this as *mut OdsFileSink)) };
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn ods_sink_record_file(
+    this: *mut c_void,
+    dest: *mut u16,
+    sub_type: *mut u16,
+    _stream_type: i16,
+    path_name: *mut u16,
+) -> HRESULT {
+    let sink = unsafe { &*(this as *const OdsFileSink) };
+    if sink.collector.active.load(Ordering::Acquire) {
+        let path = bstr_ptr_to_string(path_name);
+        if !path.trim().is_empty() {
+            let dest = bstr_ptr_to_string(dest);
+            let sub_type = bstr_ptr_to_string(sub_type);
+            if let Ok(mut files) = sink.collector.files.lock() {
+                files.push(OdsFileEvent { dest, sub_type, path });
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ods_sink_dir_begin(
+    _this: *mut c_void,
+    _dir_id: i32,
+    _parent_id: i32,
+    _name: *mut u16,
+    _label: *mut u16,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ods_sink_dir_end(_this: *mut c_void, _dir_id: i32) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ods_sink_output_element(
+    _this: *mut c_void,
+    _dir_id: i32,
+    _name: *mut u16,
+    _label: *mut u16,
+    _element_type: i16,
+    _output_template: *mut u16,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ods_sink_anchor_element(
+    _this: *mut c_void,
+    _dest: *mut u16,
+    _sub_type: *mut u16,
+    _dir_id: i32,
+    _href: *mut u16,
+    _label: *mut u16,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ods_sink_complete(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+/// 持有 `CIODSFileEvents_1_1` / `CIODSFileEvents` 连接点订阅，Drop 时自动 `Unadvise`。
+pub struct OdsFileSubscription {
+    cp: IConnectionPoint,
+    cookie: u32,
+    collector: Arc<OdsFileCollector>,
+}
+
+impl OdsFileSubscription {
+    pub fn attach(ods: &IDispatch) -> Result<Self, String> {
+        let container: IConnectionPointContainer = ods
+            .cast()
+            .map_err(|e| format!("ODS 不支持 IConnectionPointContainer: {e}"))?;
+        let cp = unsafe {
+            container
+                .FindConnectionPoint(&IID_CIODS_FILE_EVENTS_1_1)
+                .or_else(|_| container.FindConnectionPoint(&IID_CIODS_FILE_EVENTS))
+        }
+        .map_err(|e| format!("未找到 CIODSFileEvents 连接点: {e}"))?;
+        let collector = Arc::new(OdsFileCollector::new());
+        let raw = OdsFileSink::new_raw(collector.clone());
+        let sink = unsafe { IUnknown::from_raw(raw.cast()) };
+        let cookie = unsafe { cp.Advise(&sink) }
+            .map_err(|e| format!("注册 CIODSFileEvents 回调失败: {e}"))?;
+        Ok(Self { cp, cookie, collector })
+    }
+
+    pub fn collector(&self) -> &Arc<OdsFileCollector> {
+        &self.collector
+    }
+}
+
+impl Drop for OdsFileSubscription {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.cp.Unadvise(self.cookie);
+        }
+    }
+}
+
+fn invoke_with_raw_args(obj: &IDispatch, name: &str, argv: &mut [VARIANT]) -> Result<Var, String> {
+    let id = dispid(obj, name)?;
+    let params = DISPPARAMS {
+        rgvarg: if argv.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            argv.as_mut_ptr()
+        },
+        rgdispidNamedArgs: std::ptr::null_mut(),
+        cArgs: argv.len() as u32,
+        cNamedArgs: 0,
+    };
+    let mut result = Var::zeroed();
+    let mut excep: EXCEPINFO = unsafe { std::mem::zeroed() };
+    let null_guid = GUID::zeroed();
+    let hr = unsafe {
+        obj.Invoke(
+            id,
+            &null_guid,
+            0,
+            DISPATCH_METHOD,
+            &params,
+            Some(&mut result.0),
+            Some(&mut excep),
+            None,
+        )
+    };
+    match hr {
+        Ok(()) => Ok(result),
+        Err(e) => {
+            let detail = take_excep_info(&mut excep);
+            drop(result);
+            if detail.is_empty() {
+                Err(format!("调用 SAS 成员 {name} 失败: {e}"))
+            } else {
+                Err(format!("调用 SAS 成员 {name} 失败: {detail} ({e})"))
+            }
+        }
+    }
+}
+
+/// 通过 SAS `IFileService` + `IBinaryStream` 读取远程服务器上的输出文件字节。
+pub fn read_remote_file(
+    workspace: &IDispatch,
+    remote_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let file_service = get_property(workspace, "FileService")?.as_dispatch()?;
+
+    // AssignFileref(RequestedName, AccessMethodOrDevice, ExternalFile, HostOptions, out AssignedName)
+    let mut assigned_raw: *mut u16 = std::ptr::null_mut();
+    let mut assigned_var = Var::zeroed();
+    {
+        let inner = assigned_var.raw();
+        inner.vt = VT_BYREF | VT_BSTR;
+        inner.Anonymous.pbstrVal = (&raw mut assigned_raw).cast();
+    }
+    let req_name = Var::bstr("");
+    let device = Var::bstr("DISK");
+    let ext_file = Var::bstr(remote_path);
+    let host_opts = Var::bstr("");
+    // IDispatch::Invoke 实参按逆序排列。
+    let mut argv = [
+        assigned_var.0.clone(),
+        host_opts.0.clone(),
+        ext_file.0.clone(),
+        device.0.clone(),
+        req_name.0.clone(),
+    ];
+    let fileref_res = invoke_with_raw_args(&file_service, "AssignFileref", &mut argv);
+    // 防止 assigned_var 在 Drop 时错误释放栈上指针。
+    assigned_var.raw().vt = VT_EMPTY;
+    let assigned_name = if assigned_raw.is_null() {
+        String::new()
+    } else {
+        let bstr = unsafe { BSTR::from_raw(assigned_raw.cast()) };
+        let s = String::from_utf16_lossy(&bstr);
+        drop(bstr);
+        s
+    };
+    let fileref = fileref_res?.as_dispatch()?;
+
+    let result = (|| {
+        const STREAM_OPEN_MODE_FOR_READING: i32 = 1;
+        const CHUNK_SIZE: i32 = 65_536;
+        let stream = call_method(&fileref, "OpenBinaryStream", &[Var::i4(STREAM_OPEN_MODE_FOR_READING)])?
+            .as_dispatch()?;
+        let read_res = (|| {
+            let mut bytes = Vec::new();
+            loop {
+                let mut psa: *mut SAFEARRAY = unsafe { SafeArrayCreateVector(VT_UI1, 0, 0) };
+                if psa.is_null() {
+                    return Err("无法分配 SAFEARRAY 缓冲区".to_string());
+                }
+                let mut data_var = Var::zeroed();
+                {
+                    let inner = data_var.raw();
+                    inner.vt = VT_BYREF | VT_ARRAY | VT_UI1;
+                    inner.Anonymous.pparray = &raw mut psa;
+                }
+                let req_len = Var::i4(CHUNK_SIZE);
+                let mut read_argv = [data_var.0.clone(), req_len.0.clone()];
+                let call_res = invoke_with_raw_args(&stream, "Read", &mut read_argv);
+                data_var.raw().vt = VT_EMPTY;
+                if let Err(e) = call_res {
+                    if !psa.is_null() {
+                        unsafe { let _ = SafeArrayDestroy(psa); }
+                    }
+                    return Err(e);
+                }
+                let chunk_res = if psa.is_null() {
+                    Ok(0usize)
+                } else {
+                    unsafe {
+                        let lb = SafeArrayGetLBound(psa, 1);
+                        let ub = SafeArrayGetUBound(psa, 1);
+                        let out = match (lb, ub) {
+                            (Ok(l), Ok(u)) if u >= l => {
+                                let len = (u - l + 1) as usize;
+                                if len > max_bytes.saturating_sub(bytes.len()) {
+                                    Err(format!("输出文件超过 {} MiB，无法下载打开", max_bytes / (1024 * 1024)))
+                                } else {
+                                    let mut ptr: *mut c_void = std::ptr::null_mut();
+                                    SafeArrayAccessData(psa, &mut ptr)
+                                        .map_err(|e| format!("读取远程文件数据失败: {e}"))?;
+                                    let slice = std::slice::from_raw_parts(ptr as *const u8, len);
+                                    bytes.extend_from_slice(slice);
+                                    let _ = SafeArrayUnaccessData(psa);
+                                    Ok(len)
+                                }
+                            }
+                            _ => Ok(0usize),
+                        };
+                        let _ = SafeArrayDestroy(psa);
+                        out
+                    }
+                };
+                if chunk_res? == 0 {
+                    break;
+                }
+            }
+            Ok(bytes)
+        })();
+        let _ = call_method(&stream, "Close", &[]);
+        read_res
+    })();
+
+    if !assigned_name.is_empty() {
+        let _ = call_method(&file_service, "DeassignFileref", &[Var::bstr(&assigned_name)]);
+    }
+    result
+}
+
+/// 调用 Windows 默认关联程序打开指定文件（如 RTF、PDF、XLSX、HTML、PNG 等）。
+pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    let path_w = wide(&path.to_string_lossy());
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path_w.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = hinst.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        let reason = match code {
+            2 => "找不到文件",
+            3 => "找不到路径",
+            5 => "拒绝访问",
+            31 => "系统未配置该文件类型的默认打开方式",
+            _ => "ShellExecuteW 调用失败",
+        };
+        Err(format!("{reason} (错误码 {code})"))
     }
 }
 
@@ -585,12 +1028,74 @@ mod tests {
             assert_eq!(out, raw);
             assert_eq!(sink_release(out), 1);
 
+            assert_eq!(sink_query_interface(raw, &IID_CILANGUAGE_EVENTS_1_1, &mut out), S_OK);
+            assert_eq!(out, raw);
+            assert_eq!(sink_release(out), 1);
+
+            // 非激活状态下（如同步 metadata_log），SubmitComplete 必须被忽略。
+            assert_eq!(sink_submit_complete(raw, 99), S_OK);
+            assert!(!signal.is_done());
+
+            // 激活后应正常记录完成信号与返回码。
+            signal.begin_submit();
             assert!(!signal.is_done());
             assert_eq!(sink_submit_complete(raw, 2), S_OK);
             assert!(signal.is_done());
             assert_eq!(signal.sasrc(), 2);
 
+            signal.end_submit();
+            signal.begin_submit();
+            assert!(!signal.is_done());
+            signal.end_submit();
+            assert_eq!(sink_submit_complete(raw, 7), S_OK);
+            assert!(!signal.is_done());
+
             assert_eq!(sink_release(raw), 0);
+        }
+    }
+
+    #[test]
+    fn ods_file_sink_handles_qi_gating_and_recording() {
+        let collector = Arc::new(OdsFileCollector::new());
+        let raw = OdsFileSink::new_raw(collector.clone()) as *mut c_void;
+        let dest = wide("PRINTER");
+        let sub = wide("PDF");
+        let path = wide(r"C:\out\report.pdf");
+        let mut dest_bstr = BSTR::from_wide(&dest[..dest.len() - 1]);
+        let mut sub_bstr = BSTR::from_wide(&sub[..sub.len() - 1]);
+        let mut path_bstr = BSTR::from_wide(&path[..path.len() - 1]);
+        let unknown_iid = GUID::from_u128(0x22222222_3333_4444_5555_666666666666);
+        unsafe {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(ods_sink_query_interface(raw, &unknown_iid, std::ptr::null_mut()), E_POINTER);
+            assert_eq!(ods_sink_query_interface(raw, &unknown_iid, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+
+            assert_eq!(ods_sink_query_interface(raw, &IUnknown::IID, &mut out), S_OK);
+            assert_eq!(ods_sink_release(out), 1);
+            assert_eq!(ods_sink_query_interface(raw, &IID_CIODS_FILE_EVENTS, &mut out), S_OK);
+            assert_eq!(ods_sink_release(out), 1);
+            assert_eq!(ods_sink_query_interface(raw, &IID_CIODS_FILE_EVENTS_1_1, &mut out), S_OK);
+            assert_eq!(ods_sink_release(out), 1);
+
+            let dp = (&raw mut dest_bstr).cast::<*mut u16>().read();
+            let sp = (&raw mut sub_bstr).cast::<*mut u16>().read();
+            let pp = (&raw mut path_bstr).cast::<*mut u16>().read();
+            // 非激活期不应记录。
+            assert_eq!(ods_sink_record_file(raw, dp, sp, 1, pp), S_OK);
+            assert!(collector.end_run().is_empty());
+
+            // 激活后应记录并在 end_run 返回。
+            collector.begin_run();
+            assert_eq!(ods_sink_record_file(raw, dp, sp, 1, pp), S_OK);
+            let files = collector.end_run();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].dest, "PRINTER");
+            assert_eq!(files[0].sub_type, "PDF");
+            assert_eq!(files[0].path, r"C:\out\report.pdf");
+            assert!(collector.end_run().is_empty());
+
+            assert_eq!(ods_sink_release(raw), 0);
         }
     }
 
