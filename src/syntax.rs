@@ -8,24 +8,7 @@ use gpui_kit::base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
     InputHighlighterFactory, Rope,
 };
-use gpui_kit::{Context, HighlightStyle, Hsla, SharedString, Window, rgb};
-
-/// VS Code Dark+ 语法配色。
-fn token_color(name: &str) -> Hsla {
-    let hex = match name {
-        "keyword" => 0x569cd6,
-        "comment" => 0x6a9955,
-        "string" => 0xce9178,
-        "number" => 0xb5cea8,
-        "function" => 0xdcdcaa,
-        "type" => 0x4ec9b0,
-        "variable" | "variable.special" => 0x9cdcfe,
-        "preproc" => 0xc586c0,
-        "operator" => 0xd4d4d4,
-        _ => 0xcccccc,
-    };
-    rgb(hex).into()
-}
+use gpui_kit::{Context, HighlightStyle, SharedString, Window};
 
 pub fn sas_highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|language: &str| -> Option<Box<dyn InputHighlighter>> {
@@ -63,7 +46,7 @@ impl InputHighlighter for SasHighlighter {
     fn styles(
         &self,
         range: &Range<usize>,
-        _resolver: &dyn HighlightStyleResolver,
+        resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         let highlights = self.highlights.borrow();
         let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -83,10 +66,7 @@ impl InputHighlighter for SasHighlighter {
             if start > pos {
                 out.push((pos..start, HighlightStyle::default()));
             }
-            let style = HighlightStyle {
-                color: Some(token_color(name)),
-                ..Default::default()
-            };
+            let style = resolver.style(name).unwrap_or_default();
             out.push((start..end, style));
             pos = end;
         }

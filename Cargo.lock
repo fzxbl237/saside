@@ -6391,9 +6391,10 @@ dependencies = [
 
 [[package]]
 name = "saside"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-channel",
+ "embed-resource",
  "globset",
  "gpui-kit",
  "regex",

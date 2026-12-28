@@ -1,5 +1,4 @@
-//! SAS IDE 主界面（参照 rscode / VS Code Dark Modern）：自定义标题栏、活动栏、资源管理器、
-//! 圆角标签、面包屑、VS Code 配色编辑器、日志/结果面板与状态栏。
+//! SAS IDE 主界面：工作台主题、标题栏、活动栏、资源管理器、编辑器、日志/结果面板与状态栏。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -27,7 +26,7 @@ use crate::projects::{
     DetectedKind, DetectedProject, Project, ProjectSettings, ProjectSort, display_path_for_save,
     ensure_projects_file, ensure_settings_file, git_branch, load_projects,
     load_settings, normalize_path, now_unix, path_key, projects_file, resolve_path, save_projects,
-    save_settings, scan_projects, search, settings_file,
+    save_color_theme, save_settings, scan_projects, search, settings_file,
 };
 use crate::sas::eg_config::{self, EgIomProfile};
 use crate::sas::engine::{
@@ -39,7 +38,6 @@ use crate::syntax::sas_highlighter_factory;
 gpui_kit::actions!(
     saside,
     [
-        RunAll,
         RunSelection,
         NewFile,
         OpenFile,
@@ -49,30 +47,159 @@ gpui_kit::actions!(
         EditorReplace,
         WorkspaceFind,
         WorkspaceReplace,
-        GoToLine
+        GoToLine,
+        SelectColorTheme
     ]
 );
 
-// ---------- VS Code Dark Modern 配色 ----------
-fn hsla(hex: u32) -> Hsla {
-    rgb(hex).into()
+// ---------- 工作台颜色主题 ----------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Palette {
+    Dark, Light, OneDark, Solarized, ContrastDark, ContrastLight, OneDarkPro,
 }
 
-const CHROME_BG: u32 = 0x181818;
-const EDITOR_BG: u32 = 0x1f1f1f;
-const BORDER: u32 = 0x2b2b2b;
-const FG: u32 = 0xcccccc;
-const FG_BRIGHT: u32 = 0xffffff;
-const MUTED: u32 = 0x9d9d9d;
-const MUTED_DIM: u32 = 0x868686;
-const ICON_IDLE: u32 = 0x868686;
-const ICON_ACTIVE: u32 = 0xffffff;
-const HOVER_BG: u32 = 0x2a2d2e;
-const SELECTED_BG: u32 = 0x37373d;
-const ACCENT: u32 = 0x0078d4;
-const SAS_FILE_ICON: u32 = 0x519aba;
-const DATASET_ICON: u32 = 0x4fc1ff;
+impl Palette {
+    fn mode(self) -> ThemeMode {
+        match self {
+            Self::Light | Self::Solarized | Self::ContrastLight => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ColorTheme {
+    id: &'static str,
+    group: &'static str,
+    palette: Option<Palette>,
+}
+
+const THEMES: &[ColorTheme] = &[
+    ColorTheme { id: "System", group: "跟随系统", palette: None },
+    ColorTheme { id: "Light Modern", group: "浅色", palette: Some(Palette::Light) },
+    ColorTheme { id: "Solarized Light", group: "浅色", palette: Some(Palette::Solarized) },
+    ColorTheme { id: "Dark Modern", group: "深色", palette: Some(Palette::Dark) },
+    ColorTheme { id: "One Dark", group: "深色", palette: Some(Palette::OneDark) },
+    ColorTheme { id: "One Dark Pro", group: "深色", palette: Some(Palette::OneDarkPro) },
+    ColorTheme { id: "Dark High Contrast", group: "高对比度", palette: Some(Palette::ContrastDark) },
+    ColorTheme { id: "Light High Contrast", group: "高对比度", palette: Some(Palette::ContrastLight) },
+];
+
+impl ColorTheme {
+    fn lookup(id: &str) -> &'static Self {
+        THEMES.iter().find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+            .unwrap_or_else(|| THEMES.iter().find(|t| t.palette == Some(Palette::Dark)).unwrap())
+    }
+
+    fn resolve(&self, appearance: WindowAppearance) -> Palette {
+        self.palette.unwrap_or(match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::Dark,
+            _ => Palette::Light,
+        })
+    }
+}
+
+struct ThemePicker {
+    input: Entity<InputState>,
+    _sub: Subscription,
+    previous_focus: Option<FocusHandle>,
+    selected: Option<&'static ColorTheme>,
+    error: Option<String>,
+}
+
+impl ThemePicker {
+    fn matches(&self, cx: &App) -> Vec<&'static ColorTheme> {
+        let query = self.input.read(cx).value().to_ascii_lowercase();
+        THEMES.iter().filter(|theme| {
+            query.split_whitespace().all(|word| {
+                theme.group.contains(word) || theme.id.to_ascii_lowercase().contains(word)
+            })
+        }).collect()
+    }
+}
+
+// 与 GPUI 的应用级 Theme 同步，供没有 App 参数的绘制回调（图标、悬停、拖动等）使用。
+thread_local! {
+    static ACTIVE_PALETTE: std::cell::Cell<Palette> = const { std::cell::Cell::new(Palette::Dark) };
+}
+
+#[derive(Clone, Copy)]
+struct Swatch([u32; 7]);
+
+impl Swatch {
+    const fn with(mut self, palette: Palette, color: u32) -> Self {
+        self.0[palette as usize] = color;
+        self
+    }
+
+    fn color(self, palette: Palette) -> Hsla {
+        let value = self.0[palette as usize];
+        if value > 0xffffff { rgba(value).into() } else { rgb(value).into() }
+    }
+}
+
+fn hsla(color: Swatch) -> Hsla {
+    color.color(ACTIVE_PALETTE.get())
+}
+
+// 每行一个语义色，列顺序同 Palette：Dark、Light、One Dark、Solarized、深/浅高对比度、One Dark Pro。
+// One Dark Pro 参考 Binaryify 的 themes/OneDark-Pro.json（MIT），半透明色使用 RRGGBBAA。
+const CHROME_BG: Swatch = Swatch([0x181818, 0xf8f8f8, 0x21252b, 0xeee8d5, 0x000000, 0xffffff, 0x21252b]);
+const TITLE_ACTIVITY_BG: Swatch = CHROME_BG.with(Palette::OneDarkPro, 0x282c34);
+const EDITOR_BG: Swatch = Swatch([0x1f1f1f, 0xffffff, 0x282c34, 0xfdf6e3, 0x000000, 0xffffff, 0x282c34]);
+const SURFACE: Swatch = Swatch([0x252526, 0xffffff, 0x2c313a, 0xfffaee, 0x080808, 0xffffff, 0x21252b]);
+const BORDER: Swatch = Swatch([0x2b2b2b, 0xe0e0e0, 0x3b4049, 0xd6cfb9, 0xffffff, 0x000000, 0x181a1f]);
+const PANEL_BORDER: Swatch = BORDER.with(Palette::OneDarkPro, 0x3e4452);
+const STRONG_BORDER: Swatch = Swatch([0x454545, 0xb9b9b9, 0x515865, 0xb1aa96, 0xffffff, 0x000000, 0x3e4452]);
+const FG: Swatch = Swatch([0xcccccc, 0x333333, 0xabb2bf, 0x40575d, 0xffffff, 0x000000, 0xabb2bf]);
+const STATUS_FG: Swatch = FG.with(Palette::OneDarkPro, 0x9da5b4);
+const FG_BRIGHT: Swatch = Swatch([0xffffff, 0x171717, 0xf0f3fa, 0x002b36, 0xffffff, 0x000000, 0xd7dae0]);
+const TAB_ACTIVE_FG: Swatch = FG_BRIGHT.with(Palette::OneDarkPro, 0xdcdcdc);
+const MUTED: Swatch = Swatch([0x9d9d9d, 0x565656, 0x9ca5b5, 0x52676b, 0xf2f2f2, 0x161616, 0x9da5b4]);
+const MUTED_DIM: Swatch = Swatch([0x909090, 0x656565, 0x939daf, 0x57696c, 0xdddddd, 0x252525, 0x7f848e]);
+const LINE_NUMBER: Swatch = MUTED_DIM.with(Palette::OneDarkPro, 0x495162);
+const ICON_IDLE: Swatch = MUTED_DIM;
+const ICON_ACTIVE: Swatch = FG_BRIGHT;
+const HOVER_BG: Swatch = Swatch([0x2a2d2e, 0xeaecef, 0x323842, 0xe6e0cc, 0x242424, 0xe2e2e2, 0x2c313a]);
+const SELECTED_BG: Swatch = Swatch([0x37373d, 0xdceafa, 0x3b4353, 0xd6e4dd, 0x16394e, 0xc6e5ff, 0x2c313a]);
+const ACCENT: Swatch = Swatch([0x0078d4, 0x005fb8, 0x61afef, 0x1169a0, 0x00ffff, 0x000080, 0x4d78cc]);
+const ACCENT_HOVER: Swatch = Swatch([0x026ec1, 0x0052a0, 0x82c6ff, 0x095786, 0x89ffff, 0x000060, 0x528bff]);
+const ACCENT_PRESSED: Swatch = Swatch([0x005fb8, 0x00478b, 0x4796d6, 0x054566, 0x00cccc, 0x000040, 0x4067ad]);
+const ON_ACCENT: Swatch = Swatch([0xffffff, 0xffffff, 0x10151b, 0xffffff, 0x000000, 0xffffff, 0xf8fafd]);
+const SAS_FILE_ICON: Swatch = Swatch([0x519aba, 0x176997, 0x61afef, 0x146495, 0x00ffff, 0x000080, 0x61afef]);
+const DATASET_ICON: Swatch = Swatch([0x4fc1ff, 0x006a98, 0x56b6c2, 0x087471, 0x00ffff, 0x000080, 0x56b6c2]);
+const FOLDER_ICON: Swatch = Swatch([0xdcb67a, 0x915908, 0xe5c07b, 0x865a08, 0xffff00, 0x592600, 0xe5c07b]);
+const INPUT_BG: Swatch = Swatch([0x313131, 0xf1f1f1, 0x343a45, 0xf6efdb, 0x141414, 0xf5f5f5, 0x1d1f23]);
+const BUTTON_BG: Swatch = INPUT_BG.with(Palette::OneDarkPro, 0x404754);
+const INPUT_HOVER: Swatch = Swatch([0x3c3c3c, 0xe5e5e5, 0x414854, 0xe6dec9, 0x252525, 0xe5e5e5, 0x343a45]);
+const SELECTION: Swatch = Swatch([0x264f78, 0xadd6ff, 0x394b63, 0xc7dfda, 0x003567, 0xbaddff, 0x67769660]);
+const CARET: Swatch = Swatch([0xaeafad, 0x111111, 0x61afef, 0x073642, 0xffff00, 0x000080, 0x528bff]);
+const ROW_ALT: Swatch = Swatch([0x232323, 0xf7f8fa, 0x2b303a, 0xf6efda, 0x101010, 0xf5f5f5, 0x2c313c]);
+const TAB_HOVER_BG: Swatch = ROW_ALT.with(Palette::OneDarkPro, 0x323842);
+const ACTIVE_LINE: Swatch = Swatch([0x282828, 0xf5f5f5, 0x303641, 0xeee8d5, 0x181818, 0xeeeeee, 0x2c313c]);
+const SCROLL_THUMB: Swatch = Swatch([0x424242, 0xc1c1c1, 0x505766, 0xcac4b3, 0xffffff, 0x000000, 0x4e566660]);
+const SCROLL_HOVER: Swatch = Swatch([0x555555, 0xa0a0a0, 0x626b7e, 0xaba694, 0x00ffff, 0x000080, 0x5a637580]);
+const LINK: Swatch = Swatch([0x4daafc, 0x005fb8, 0x77c1ff, 0x106496, 0x00ffff, 0x000080, 0x61afef]);
+const ERROR_FG: Swatch = Swatch([0xff6969, 0xb42318, 0xf5838d, 0xb42328, 0xff8787, 0x8b0000, 0xe06c75]);
+const WARNING_FG: Swatch = Swatch([0xcca700, 0x825000, 0xe5c07b, 0x805700, 0xffff00, 0x572d00, 0xd19a66]);
+const INFO_FG: Swatch = Swatch([0x58a6ff, 0x005fb8, 0x61afef, 0x09659c, 0x00ffff, 0x000080, 0x61afef]);
+const SUCCESS_FG: Swatch = Swatch([0x89d185, 0x166b31, 0x98c379, 0x447000, 0x68ff68, 0x004000, 0x98c379]);
+const ERROR_BG: Swatch = Swatch([0x391f20, 0xffecea, 0x402831, 0xffe7d8, 0x300000, 0xffeded, 0x402831]);
+const WARNING_BG: Swatch = Swatch([0x332b21, 0xfff6da, 0x393428, 0xffefbf, 0x242000, 0xfffacd, 0x393428]);
+const INFO_BG: Swatch = Swatch([0x1b2b3a, 0xe8f2ff, 0x273746, 0xe4efe8, 0x002039, 0xe1f2ff, 0x273746]);
+const SUCCESS_BG: Swatch = Swatch([0x1f3a2a, 0xe4f8ea, 0x253b34, 0xe7efcf, 0x002000, 0xe1ffe1, 0x253b34]);
+const DANGER_BG: Swatch = Swatch([0xc42b1c; 7]);
+const DANGER_HOVER: Swatch = Swatch([0xaa241b; 7]);
+const DANGER_ACTIVE: Swatch = Swatch([0x931c13; 7]);
+const MATCH_BG: Swatch = Swatch([0x604621, 0xffedab, 0x584525, 0xffec97, 0x493d00, 0xffef75, 0xffffff22]);
+const CURRENT_MATCH_BG: Swatch = Swatch([0x784211, 0xffca70, 0x6a3618, 0xffcd77, 0x632900, 0xffc45e, 0xd19a6644]);
+const MATCH_FILL: Swatch = Swatch([0xd99737, 0xffcf46, 0xd19a66, 0xffcd33, 0xe7cb00, 0xffda00, 0xffffff22]);
+const MATCH_OUTLINE: Swatch = Swatch([0xffb454, 0x9b4a00, 0xe5c07b, 0x8a4b00, 0xffff00, 0x6a2800, 0xffffff5a]);
 const MAX_DATASET_ROWS: u64 = 50_000;
+
+static APP_LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
+    Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../assets/saside.svg").to_vec()))
+});
 
 // 内嵌 codicon SVG（来源于 @vscode/codicons）
 const ICON_FILES: &[u8] = include_bytes!("../assets/icons/files.svg");
@@ -96,6 +223,9 @@ const ICON_PROJECT: &[u8] = include_bytes!("../assets/icons/project.svg");
 const ICON_ADD: &[u8] = include_bytes!("../assets/icons/add.svg");
 const ICON_REFRESH: &[u8] = include_bytes!("../assets/icons/refresh.svg");
 const ICON_OPEN_NEW: &[u8] = include_bytes!("../assets/icons/open-new.svg");
+const ICON_NEW_FILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round"><path d="M6.5 14.5H2.5v-13H9l4 4V7M8.5 1.5v5H13"/><circle cx="11.5" cy="11.5" r="4"/><path d="M9 11.5h5M11.5 9v5"/></svg>"#;
+const ICON_NEW_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round"><path d="M6 13.5H1.5v-11H6l2 2h6.5V7M1.5 6.5h8"/><circle cx="11.5" cy="11.5" r="4"/><path d="M9 11.5h5M11.5 9v5"/></svg>"#;
+const ICON_COLLAPSE_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor"><rect x="1.5" y="1.5" width="10" height="10" rx="1.5"/><path d="M4 6.5h5M4.5 13q0 1.5 1.5 1.5h7q1.5 0 1.5-1.5V6q0-1.5-1.5-1.5"/></svg>"#;
 const ICON_LOADING: &[u8] = include_bytes!("../assets/icons/loading.svg");
 
 fn svg_icon(data: &'static [u8], size: f32, color: Hsla) -> Icon {
@@ -122,18 +252,18 @@ fn parent_dir_name(root: &str) -> String {
 
 fn source_icon(source: ProjectSource, size: f32) -> Icon {
     match source {
-        ProjectSource::Saved => svg_icon(ICON_PROJECT, size, hsla(0xdcb67a)),
+        ProjectSource::Saved => svg_icon(ICON_PROJECT, size, hsla(FOLDER_ICON)),
         ProjectSource::Detected(DetectedKind::Git) => {
-            svg_icon(ICON_SOURCE_CONTROL, size, hsla(0xf05033))
+            svg_icon(ICON_SOURCE_CONTROL, size, hsla(ERROR_FG))
         }
         ProjectSource::Detected(DetectedKind::VsCode) => {
-            svg_icon(ICON_EXTENSIONS, size, hsla(0x3794ff))
+            svg_icon(ICON_EXTENSIONS, size, hsla(INFO_FG))
         }
         ProjectSource::Detected(DetectedKind::Mercurial) => {
-            svg_icon(ICON_FOLDER, size, hsla(0x4fc1ff))
+            svg_icon(ICON_FOLDER, size, hsla(DATASET_ICON))
         }
-        ProjectSource::Detected(DetectedKind::Svn) => svg_icon(ICON_FOLDER, size, hsla(0x89d185)),
-        ProjectSource::Detected(DetectedKind::Any) => svg_icon(ICON_FOLDER, size, hsla(0xdcb67a)),
+        ProjectSource::Detected(DetectedKind::Svn) => svg_icon(ICON_FOLDER, size, hsla(SUCCESS_FG)),
+        ProjectSource::Detected(DetectedKind::Any) => svg_icon(ICON_FOLDER, size, hsla(FOLDER_ICON)),
     }
 }
 
@@ -150,24 +280,26 @@ fn dataset_icon(size: f32) -> Icon {
 fn library_icon(name: &str, size: f32) -> Icon {
     let up = name.to_ascii_uppercase();
     match up.as_str() {
-        "WORK" => svg_icon(ICON_LIB_WORK, size, hsla(0x4fc1ff)),
-        "SASHELP" | "SASUSER" => svg_icon(ICON_FOLDER, size, hsla(0xdcb67a)),
-        _ => svg_icon(ICON_LIBRARY, size, hsla(0x4fc1ff)),
+        "WORK" => svg_icon(ICON_LIB_WORK, size, hsla(DATASET_ICON)),
+        "SASHELP" | "SASUSER" => svg_icon(ICON_FOLDER, size, hsla(FOLDER_ICON)),
+        _ => svg_icon(ICON_LIBRARY, size, hsla(DATASET_ICON)),
     }
 }
 
-fn apply_vscode_theme(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
+fn apply_color_theme(choice: &ColorTheme, appearance: WindowAppearance, cx: &mut App) {
+    let palette = choice.resolve(appearance);
+    ACTIVE_PALETTE.set(palette);
+    Theme::change(palette.mode(), None, cx);
     Theme::update(cx, |theme| {
         let c = &mut theme.colors;
         c.background = hsla(EDITOR_BG);
         c.foreground = hsla(FG);
-        c.muted = hsla(0x2a2d2e);
+        c.muted = hsla(HOVER_BG);
         c.muted_foreground = hsla(MUTED);
         c.border = hsla(BORDER);
-        c.input = hsla(0x313131);
-        c.caret = hsla(0xaeafad);
-        c.selection = hsla(0x264f78);
+        c.input = hsla(INPUT_BG);
+        c.caret = hsla(CARET);
+        c.selection = hsla(SELECTION);
 
         c.sidebar = hsla(CHROME_BG);
         c.sidebar_foreground = hsla(FG);
@@ -175,14 +307,14 @@ fn apply_vscode_theme(cx: &mut App) {
         c.sidebar_accent = hsla(SELECTED_BG);
         c.sidebar_accent_foreground = hsla(FG_BRIGHT);
         c.sidebar_primary = hsla(ACCENT);
-        c.sidebar_primary_foreground = hsla(FG_BRIGHT);
+        c.sidebar_primary_foreground = hsla(ON_ACCENT);
 
-        c.title_bar = hsla(CHROME_BG);
+        c.title_bar = hsla(TITLE_ACTIVITY_BG);
         c.title_bar_border = hsla(BORDER);
         c.tab_bar = hsla(CHROME_BG);
         c.tab = hsla(CHROME_BG);
         c.tab_active = hsla(EDITOR_BG);
-        c.tab_active_foreground = hsla(FG_BRIGHT);
+        c.tab_active_foreground = hsla(TAB_ACTIVE_FG);
         c.tab_foreground = hsla(MUTED);
         c.status_bar = hsla(CHROME_BG);
         c.status_bar_border = hsla(BORDER);
@@ -194,56 +326,56 @@ fn apply_vscode_theme(cx: &mut App) {
         c.list_head = hsla(CHROME_BG);
 
         c.table = hsla(EDITOR_BG);
-        c.table_head = hsla(0x252526);
+        c.table_head = hsla(SURFACE);
         c.table_head_foreground = hsla(FG);
         c.table_hover = hsla(HOVER_BG);
         c.table_active = hsla(SELECTED_BG);
         c.table_active_border = hsla(ACCENT);
-        c.table_even = hsla(0x232323);
+        c.table_even = hsla(ROW_ALT);
         c.table_row_border = hsla(BORDER);
 
         c.primary = hsla(ACCENT);
-        c.primary_hover = hsla(0x026ec1);
-        c.primary_active = hsla(0x005fb8);
-        c.primary_foreground = hsla(FG_BRIGHT);
+        c.primary_hover = hsla(ACCENT_HOVER);
+        c.primary_active = hsla(ACCENT_PRESSED);
+        c.primary_foreground = hsla(ON_ACCENT);
         c.button_primary = hsla(ACCENT);
-        c.button_primary_hover = hsla(0x026ec1);
-        c.button_primary_active = hsla(0x005fb8);
-        c.button_primary_foreground = hsla(FG_BRIGHT);
+        c.button_primary_hover = hsla(ACCENT_HOVER);
+        c.button_primary_active = hsla(ACCENT_PRESSED);
+        c.button_primary_foreground = hsla(ON_ACCENT);
 
         c.accent = hsla(HOVER_BG);
         c.accent_foreground = hsla(FG_BRIGHT);
         c.ring = hsla(ACCENT);
 
-        c.secondary = hsla(0x313131);
-        c.secondary_hover = hsla(0x3c3c3c);
-        c.secondary_active = hsla(0x454545);
+        c.secondary = hsla(INPUT_BG);
+        c.secondary_hover = hsla(INPUT_HOVER);
+        c.secondary_active = hsla(SELECTED_BG);
         c.secondary_foreground = hsla(FG);
-        c.button = hsla(0x313131);
-        c.button_hover = hsla(0x3c3c3c);
-        c.button_active = hsla(0x454545);
+        c.button = hsla(BUTTON_BG);
+        c.button_hover = hsla(INPUT_HOVER);
+        c.button_active = hsla(SELECTED_BG);
         c.button_foreground = hsla(FG);
 
-        c.danger = hsla(0xf14c4c);
-        c.danger_foreground = hsla(FG_BRIGHT);
-        c.danger_hover = hsla(0xe51400);
-        c.danger_active = hsla(0xc42b1c);
-        c.button_danger = hsla(0xd13438);
-        c.button_danger_hover = hsla(0xe51400);
-        c.button_danger_active = hsla(0xc42b1c);
-        c.button_danger_foreground = hsla(FG_BRIGHT);
-        c.warning = hsla(0xcca700);
-        c.info = hsla(0x3794ff);
-        c.success = hsla(0x89d185);
+        c.danger = hsla(ERROR_FG);
+        c.danger_foreground = white();
+        c.danger_hover = hsla(DANGER_HOVER);
+        c.danger_active = hsla(DANGER_ACTIVE);
+        c.button_danger = hsla(DANGER_BG);
+        c.button_danger_hover = hsla(DANGER_HOVER);
+        c.button_danger_active = hsla(DANGER_ACTIVE);
+        c.button_danger_foreground = white();
+        c.warning = hsla(WARNING_FG);
+        c.info = hsla(INFO_FG);
+        c.success = hsla(SUCCESS_FG);
 
-        c.popover = hsla(0x252526);
+        c.popover = hsla(SURFACE);
         c.popover_foreground = hsla(FG);
         c.scrollbar = hsla(EDITOR_BG);
-        c.scrollbar_thumb = hsla(0x424242);
-        c.scrollbar_thumb_hover = hsla(0x4f4f4f);
-        c.link = hsla(0x4daafc);
-        c.link_hover = hsla(0x4daafc);
-        c.link_active = hsla(0x4daafc);
+        c.scrollbar_thumb = hsla(SCROLL_THUMB);
+        c.scrollbar_thumb_hover = hsla(SCROLL_HOVER);
+        c.link = hsla(LINK);
+        c.link_hover = hsla(LINK);
+        c.link_active = hsla(LINK);
 
         theme.radius = px(4.);
         theme.radius_lg = px(8.);
@@ -251,14 +383,37 @@ fn apply_vscode_theme(cx: &mut App) {
         theme.mono_font_size = px(14.);
 
         let mut hl = (*theme.highlight_theme).clone();
-        hl.name = "SAS Dark Modern".to_string();
+        hl.name = format!("SAS {}", choice.id);
+        hl.appearance = palette.mode();
         hl.style.editor_background = Some(hsla(EDITOR_BG));
         hl.style.editor_foreground = Some(hsla(FG));
-        hl.style.editor_active_line = Some(hsla(0x282828));
-        hl.style.editor_line_number = Some(hsla(0x858585));
-        hl.style.editor_active_line_number = Some(hsla(0xc6c6c6));
-        hl.style.editor_invisible = Some(hsla(0x404040));
+        hl.style.editor_active_line = Some(hsla(ACTIVE_LINE));
+        hl.style.editor_line_number = Some(hsla(LINE_NUMBER));
+        hl.style.editor_active_line_number = Some(hsla(FG));
+        hl.style.editor_invisible = Some(hsla(SCROLL_THUMB));
         hl.style.editor_gutter_background = Some(hsla(EDITOR_BG));
+        let syntax = &mut hl.style.syntax;
+        // ThemeStyle 为非穷尽结构，使用 GPUI 的主题配置格式构造空样式。
+        let plain: gpui_kit::component::highlighter::ThemeStyle =
+            serde_json::from_str("{}").expect("empty token style");
+        let token = |swatch| {
+            let mut style = plain;
+            style.color = Some(hsla(swatch));
+            Some(style)
+        };
+        syntax.keyword = token(Swatch([0x569cd6, 0x0000ff, 0xc678dd, 0x155e9a, 0x64caff, 0x000080, 0xc678dd]));
+        syntax.comment = token(Swatch([0x6a9955, 0x008000, 0x92a0ad, 0x607367, 0x91ff91, 0x004500, 0x7f848e]));
+        if palette == Palette::OneDarkPro && let Some(comment) = &mut syntax.comment {
+            comment.font_style = Some(gpui_kit::component::highlighter::FontStyle::Italic);
+        }
+        syntax.string = token(Swatch([0xce9178, 0xa31515, 0x98c379, 0x08746b, 0xffb584, 0x800000, 0x98c379]));
+        syntax.number = token(Swatch([0xb5cea8, 0x086653, 0xd19a66, 0x9c4714, 0xbdff9e, 0x004040, 0xd19a66]));
+        syntax.function = token(Swatch([0xdcdcaa, 0x795e26, 0x61afef, 0x805600, 0xffff80, 0x5a3500, 0x61afef]));
+        syntax.type_ = token(Swatch([0x4ec9b0, 0x237268, 0xe5c07b, 0x506900, 0x5affdf, 0x004040, 0xe5c07b]));
+        syntax.variable = token(Swatch([0x9cdcfe, 0x001080, 0xe88c94, 0x45598b, 0xa6ddff, 0x000064, 0xe06c75]));
+        syntax.preproc = token(Swatch([0xc586c0, 0x871094, 0x56b6c2, 0xa62c68, 0xff91ff, 0x630063, 0xd19a66]));
+        syntax.variable_special = if palette == Palette::OneDarkPro { syntax.preproc } else { syntax.variable };
+        syntax.operator = token(FG);
         theme.highlight_theme = Arc::new(hl);
     });
 }
@@ -293,6 +448,12 @@ enum EngineStatus {
     Ready,
     Running,
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunIssue {
+    Error,
+    Warning,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -354,6 +515,8 @@ const ACTIVITY_BAR_WIDTH: f32 = 48.;
 const SIDEBAR_DEFAULT_WIDTH: f32 = 240.;
 const SIDEBAR_MIN_WIDTH: f32 = 160.;
 const SIDEBAR_MAX_WIDTH: f32 = 560.;
+const LIBRARIES_DEFAULT_HEIGHT: f32 = 226.;
+const SIDEBAR_SECTION_MIN_HEIGHT: f32 = 72.;
 const PANEL_DEFAULT_HEIGHT: f32 = 210.;
 const PANEL_MIN_HEIGHT: f32 = 96.;
 const PANEL_DEFAULT_WIDTH: f32 = 360.;
@@ -382,9 +545,11 @@ impl DockTarget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResizeDrag {
     Sidebar,
+    LibrariesHeight,
     PanelHeight,
     PanelWidthLeft,
     PanelWidthRight,
+    FindWidth,
 }
 
 impl Render for ResizeDrag {
@@ -406,7 +571,7 @@ impl Render for PanelDrag {
             .gap_1p5()
             .items_center()
             .rounded(px(6.))
-            .bg(hsla(0x252526))
+            .bg(hsla(SURFACE))
             .border_1()
             .border_color(hsla(ACCENT))
             .text_size(px(12.))
@@ -433,7 +598,7 @@ impl Render for TabDrag {
             .gap_1p5()
             .items_center()
             .rounded(px(6.))
-            .bg(hsla(0x252526))
+            .bg(hsla(SURFACE))
             .border_1()
             .border_color(hsla(ACCENT))
             .text_size(px(12.))
@@ -675,7 +840,7 @@ fn resize_sash(
     let line_color = if active {
         hsla(ACCENT)
     } else {
-        hsla(0x000000).opacity(0.)
+        black().opacity(0.)
     };
     let root = div()
         .id(id)
@@ -1103,17 +1268,210 @@ fn search_preview(text: &str, hit: &search::Hit) -> StyledText {
     let right = snippet.len();
     snippet.extend(text[end..].chars().take(60).take_while(|ch| !matches!(ch, '\r' | '\n')));
     StyledText::new(snippet).with_highlights([(left..right, HighlightStyle {
-        background_color: Some(hsla(0x674b26)),
+        background_color: Some(hsla(MATCH_BG)),
         color: Some(hsla(FG_BRIGHT)),
         ..Default::default()
     })])
+}
+
+// 编辑器和只读日志共用查找控件。绑定具体的编辑器，防止切换标签后误替换。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FindTarget {
+    Editor(EntityId),
+    Log,
+}
+
+const FIND_LIMIT: usize = 50_000;
+const FIND_DEFAULT_WIDTH: f32 = 419.;
+const FIND_MIN_WIDTH: f32 = 320.;
+const FIND_RIGHT_MARGIN: f32 = 6.;
+
+#[derive(Default)]
+struct FindResults {
+    pattern: Option<regex::Regex>,
+    error: Option<String>,
+    // 日志按行保存行内字节范围，编辑器使用整篇文档的字节范围。
+    hits: Vec<search::Hit>,
+    current: usize,
+    limited: bool,
+    scanned_rows: usize,
+}
+
+impl FindResults {
+    fn compile(query: &search::Query) -> Self {
+        let mut results = Self::default();
+        if !query.text.is_empty() {
+            match query.pattern() {
+                Ok(pattern) => results.pattern = Some(pattern),
+                Err(error) => results.error = Some(error),
+            }
+        }
+        results
+    }
+
+    fn scan(&mut self, line: usize, text: &str) {
+        let Some(pattern) = &self.pattern else { return };
+        for found in pattern.find_iter(text) {
+            if self.hits.len() == FIND_LIMIT {
+                self.limited = true;
+                break;
+            }
+            self.hits.push(search::Hit { line, range: found.range() });
+        }
+    }
+
+    fn append_log(&mut self, lines: &[LogLine], index: &LogIndex) {
+        if self.pattern.is_some() {
+            for row in index.visible_rows(self.scanned_rows..lines.len()) {
+                if self.limited { break; }
+                self.scan(row, &lines[row].text);
+            }
+        }
+        self.scanned_rows = lines.len();
+    }
+
+    fn seek(&mut self, row: usize, byte: usize) {
+        let index = self.hits.partition_point(|hit| (hit.line, hit.range.start) < (row, byte));
+        self.current = if index < self.hits.len() { index } else { 0 };
+    }
+
+    fn step(&mut self, previous: bool) {
+        let n = self.hits.len();
+        if n > 0 {
+            self.current = (self.current + if previous { n - 1 } else { 1 }) % n;
+        }
+    }
+
+    fn active(&self) -> Option<&search::Hit> {
+        self.hits.get(self.current)
+    }
+}
+
+struct FindPanel {
+    target: Option<FindTarget>,
+    width: f32,
+    input: Entity<InputState>,
+    replacement: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
+    replace_mode: bool,
+    query: search::Query,
+    results: FindResults,
+    marks: Option<input::RangeDecorationCollection>,
+    current_mark: Option<input::RangeDecorationCollection>,
+}
+
+impl FindPanel {
+    fn new(window: &mut Window, cx: &mut Context<IdeApp>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("查找"));
+        let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换"));
+        let query_sub = cx.subscribe_in(&input, window, |app, input, event, _, cx| {
+            if app.find.target.is_none() { return; }
+            match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    if app.find.query.text != text {
+                        app.find.query.text = text;
+                        app.refresh_find(true, cx);
+                    }
+                }
+                InputEvent::PressEnter { shift, .. } => app.step_find(*shift, cx),
+                _ => {}
+            }
+        });
+        let replace_sub = cx.subscribe_in(&replacement, window, |app, _, event, window, cx| {
+            if let InputEvent::PressEnter { secondary, .. } = event {
+                app.replace_find(*secondary, window, cx);
+            }
+        });
+        Self {
+            target: None,
+            width: FIND_DEFAULT_WIDTH,
+            input,
+            replacement,
+            _subscriptions: [query_sub, replace_sub],
+            replace_mode: false,
+            query: search::Query::default(),
+            results: FindResults::default(),
+            marks: None,
+            current_mark: None,
+        }
+    }
+
+    fn reset(&mut self, cx: &mut App) {
+        self.target = None;
+        self.replace_mode = false;
+        self.results = FindResults::default();
+        for marks in [self.marks.take(), self.current_mark.take()].into_iter().flatten() {
+            marks.dispose(cx);
+        }
+    }
 }
 
 const LOG_ROW_HEIGHT: f32 = 18.;
 const LOG_PADDING: f32 = 12.;
 const LOG_FONT_SIZE: f32 = 12.5;
 
-// 选区属于整份日志，不依赖 uniform_list 当前挂载的行。列是 UTF-8 字节偏移。
+// 分类索引覆盖全部累计日志；选区、查找和跳行始终保存原始行号，只有列表使用可见位置。
+#[derive(Default)]
+struct LogIndex {
+    indexed: usize,
+    errors: Vec<usize>,
+    warnings: Vec<usize>,
+    notes: Vec<usize>,
+    filter: Option<LogKind>,
+}
+
+impl LogIndex {
+    fn append(&mut self, lines: &[LogLine]) {
+        for (row, line) in lines.iter().enumerate().skip(self.indexed) {
+            match line.kind {
+                LogKind::Error => self.errors.push(row),
+                LogKind::Warning => self.warnings.push(row),
+                LogKind::Note => self.notes.push(row),
+                _ => {}
+            }
+        }
+        self.indexed = lines.len();
+    }
+
+    fn filtered(&self) -> Option<&[usize]> {
+        match self.filter {
+            Some(LogKind::Error) => Some(&self.errors),
+            Some(LogKind::Warning) => Some(&self.warnings),
+            Some(LogKind::Note) => Some(&self.notes),
+            _ => None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.filtered().map_or(self.indexed, |rows| rows.len())
+    }
+
+    fn row(&self, position: usize) -> Option<usize> {
+        match self.filtered() {
+            Some(rows) => rows.get(position).copied(),
+            None => (position < self.indexed).then_some(position),
+        }
+    }
+
+    fn position(&self, row: usize) -> Option<usize> {
+        match self.filtered() {
+            Some(rows) => rows.binary_search(&row).ok(),
+            None => (row < self.indexed).then_some(row),
+        }
+    }
+
+    fn visible_rows(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> {
+        let rows = self.filtered();
+        let positions = match rows {
+            Some(rows) => rows.partition_point(|&r| r < range.start)..rows.partition_point(|&r| r < range.end),
+            None => range,
+        };
+        positions.map(move |i| rows.map_or(i, |rows| rows[i]))
+    }
+}
+
+// 选区不依赖 uniform_list 当前挂载的行。列是 UTF-8 字节偏移。
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct LogPoint {
     row: usize,
@@ -1149,25 +1507,46 @@ impl LogSelection {
         Some((left..right, row < end.row))
     }
 
-    fn styled_line(&self, row: usize, line: &str, color: Hsla) -> StyledText {
+    fn styled_line(&self, row: usize, line: &str, color: Hsla, find: Option<&FindResults>) -> StyledText {
         let mut text = line.to_owned();
-        let Some((mut range, newline)) = self.row_range(row, text.len()) else {
-            return StyledText::new(text);
-        };
-        if newline {
-            text.push(' ');
-            range.end += 1;
+        let mut styles = Vec::new();
+        let selection = self.row_range(row, text.len()).map(|(mut range, newline)| {
+            if newline {
+                text.push(' ');
+                range.end += 1;
+            }
+            range
+        });
+        // StyledText 要求有序且不重叠。鼠标选区优先，不改变复制时的原始文本。
+        if let Some(results) = find {
+            let start = results.hits.partition_point(|hit| hit.line < row);
+            for (i, hit) in results.hits.iter().enumerate().skip(start).take_while(|(_, h)| h.line == row) {
+                let style = HighlightStyle {
+                    background_color: Some(hsla(if i == results.current { CURRENT_MATCH_BG } else { MATCH_BG })),
+                    color: Some(hsla(FG_BRIGHT)),
+                    ..Default::default()
+                };
+                let range = hit.range.clone();
+                if let Some(sel) = &selection && sel.start < range.end && range.start < sel.end {
+                    if range.start < sel.start { styles.push((range.start..sel.start, style)); }
+                    if sel.end < range.end { styles.push((sel.end..range.end, style)); }
+                } else if !range.is_empty() {
+                    styles.push((range, style));
+                }
+            }
         }
-        StyledText::new(text).with_highlights([(range, HighlightStyle {
-            background_color: Some(color),
-            ..Default::default()
-        })])
+        if let Some(sel) = selection && !sel.is_empty() {
+            let at = styles.partition_point(|(range, _)| range.start < sel.start);
+            styles.insert(at, (sel, HighlightStyle { background_color: Some(color), ..Default::default() }));
+        }
+        StyledText::new(text).with_highlights(styles)
     }
 
-    fn text(&self, lines: &[LogLine]) -> String {
+    fn text(&self, lines: &[LogLine], index: &LogIndex) -> String {
         let (start, end) = self.ordered();
         let mut text = String::new();
-        for (row, line) in lines.iter().enumerate().take(end.row + 1).skip(start.row) {
+        for row in index.visible_rows(start.row..(end.row + 1).min(lines.len())) {
+            let line = &lines[row];
             if let Some((range, newline)) = self.row_range(row, line.text.len()) {
                 text.push_str(&line.text[range]);
                 if newline {
@@ -1187,7 +1566,9 @@ pub struct IdeApp {
     explorer: FileTree,
     search: WorkspaceSearch,
     pending_runs: VecDeque<PathBuf>,
-    running_file: Option<PathBuf>,
+    // 引擎按提交顺序返回结果。未命名编辑器也占一位，避免连续 F3 时标错文件。
+    submitted_files: VecDeque<Option<PathBuf>>,
+    run_issues: HashMap<PathBuf, RunIssue>,
     groups: Vec<EditorGroup>,
     layout: Option<LayoutNode>,
     active_group_id: u64,
@@ -1197,6 +1578,7 @@ pub struct IdeApp {
     pending_external_paths: Option<ExternalPaths>,
     split_drag_active: Option<u64>,
     log_lines: Vec<LogLine>,
+    log_index: LogIndex,
     log_scroll: UniformListScrollHandle,
     log_focus: FocusHandle,
     log_selection: LogSelection,
@@ -1215,13 +1597,24 @@ pub struct IdeApp {
     panel_visible: bool,
     panel_dock: DockTarget,
     sidebar_width: f32,
+    libraries_height: f32,
     panel_height: f32,
     panel_width: f32,
     active_resize: Option<ResizeDrag>,
     dock_drop_target: Option<DockTarget>,
-    goto_open: bool,
+    find: FindPanel,
+    edit_menu_log: bool,
+    goto_target: Option<FindTarget>,
+    log_jump: Option<LogPoint>,
+    log_preview: Option<LogPoint>,
+    log_goto_origin: Point<Pixels>,
     goto_input: Entity<InputState>,
     _goto_sub: Subscription,
+    settings_path: PathBuf,
+    theme_picker: Option<ThemePicker>,
+    theme_menu_focus: Option<FocusHandle>,
+    appearance: WindowAppearance,
+    _appearance_sub: Subscription,
     projects: Vec<Project>,
     project_settings: ProjectSettings,
     projects_error: Option<String>,
@@ -1296,8 +1689,77 @@ impl FileRow {
     }
 }
 
+struct ExplorerCreate {
+    parent: PathBuf,
+    index: usize,
+    depth: usize,
+    folder: bool,
+    input: Entity<InputState>,
+    _sub: Subscription,
+    error: Option<String>,
+}
+
+impl ExplorerCreate {
+    // 输入框占一个虚拟行，出错时下一行显示提示，不把临时条目混入文件选择或搜索范围。
+    fn extra_rows(&self, rows: &[FileRow]) -> usize {
+        let empty = rows.get(self.index).is_some_and(|row| row.kind == FileKind::Hint("空文件夹"));
+        1 + usize::from(self.error.is_some()) - usize::from(empty)
+    }
+
+    fn create(&self, root: &Path, value: &str) -> Result<(PathBuf, bool), String> {
+        let folder = self.folder || value.ends_with(['/', '\\']);
+        let name = value.strip_suffix(['/', '\\']).unwrap_or(value);
+        if name.is_empty() {
+            return Err("请输入名称".into());
+        }
+        let mut target = self.parent.clone();
+        for part in name.split(['/', '\\']) {
+            let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+            if part.is_empty() || part.ends_with([' ', '.']) || part.encode_utf16().count() > 255
+                || part.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c))
+                || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+                    .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+            {
+                return Err("名称无效或为系统保留名".into());
+            }
+            target.push(part);
+        }
+        // 逐层检查，避免通过链接、联接点或已被替换的父目录写到工作区外。
+        let relative = target.strip_prefix(root).map_err(|_| "路径不在工作区内")?;
+        let root_meta = std::fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+        if !root_meta.is_dir() || is_link(&root_meta) {
+            return Err("工作区目录不可用或为链接".into());
+        }
+        let mut dir = root.to_owned();
+        for part in relative.parent().ok_or("路径无效")?.iter() {
+            dir.push(part);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
+                Ok(_) => return Err("不能在文件或链接下新建".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.parent.starts_with(&dir) => {
+                    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let result = if folder {
+            std::fs::create_dir(&target)
+        } else {
+            std::fs::File::create_new(&target).map(drop)
+        };
+        result.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "同名文件或文件夹已存在".to_owned(),
+            _ => e.to_string(),
+        })?;
+        Ok((workspace_file_path(root, target), folder))
+    }
+}
+
 struct FileTree {
     rows: Vec<FileRow>,
+    focused: Option<PathBuf>,
+    creating: Option<ExplorerCreate>,
     collapsed: bool,
     selected: HashSet<PathBuf>,
     anchor: Option<PathBuf>,
@@ -1308,6 +1770,8 @@ impl FileTree {
     fn new(root: &Path) -> Self {
         Self {
             rows: Self::children(root, 0),
+            focused: None,
+            creating: None,
             collapsed: false,
             selected: HashSet::new(),
             anchor: None,
@@ -1372,7 +1836,21 @@ impl FileTree {
         }
     }
 
-    fn refresh(&mut self, root: &Path) {
+    fn collapse_folders(&mut self) {
+        self.creating = None;
+        self.focused = None;
+        self.rows.retain(|row| row.depth == 0);
+        for row in &mut self.rows {
+            if let FileKind::Folder { expanded } = &mut row.kind {
+                *expanded = false;
+            }
+        }
+        self.retain_visible_selection();
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
+    fn refresh(&mut self, root: &Path, reveal: Option<&Path>) {
+        self.creating = None;
         let expanded: HashSet<_> = self.rows.drain(..)
             .filter(|row| matches!(row.kind, FileKind::Folder { expanded: true }))
             .map(|row| row.path).collect();
@@ -1380,13 +1858,20 @@ impl FileTree {
         pending.reverse();
         while let Some(mut row) = pending.pop() {
             if let FileKind::Folder { expanded: open } = &mut row.kind {
-                if expanded.contains(&row.path) {
+                if expanded.contains(&row.path) || reveal.is_some_and(|p| p != row.path && p.starts_with(&row.path)) {
                     *open = true;
                     pending.extend(Self::children(&row.path, row.depth + 1).into_iter().rev());
                 }
             }
             self.rows.push(row);
         }
+        self.retain_visible_selection();
+    }
+
+    fn retain_visible_selection(&mut self) {
+        self.focused = self.focused.take().filter(|p| self.rows.iter().any(|r| {
+            r.path == *p && matches!(r.kind, FileKind::File | FileKind::Folder { .. })
+        }));
         let visible: HashSet<_> = self.rows.iter().filter_map(FileRow::file).collect();
         self.selected.retain(|p| visible.contains(p));
         self.anchor = self.anchor.take().filter(|p| visible.contains(p));
@@ -1431,6 +1916,23 @@ fn menu_item(
     })
 }
 
+fn theme_menu_button(button: Button, app: &Entity<IdeApp>) -> Button {
+    let app = app.clone();
+    button.capture_any_mouse_down(move |event, window, cx| {
+        if event.button == MouseButton::Left {
+            window.prevent_default();
+            app.update(cx, |this, cx| this.theme_menu_focus = window.focused(cx));
+        }
+    })
+}
+
+fn theme_menu_item(app: &Entity<IdeApp>) -> PopupMenuItem {
+    menu_item(app, "颜色主题…", |this, window, cx| {
+        let focus = this.theme_menu_focus.take();
+        cx.defer_in(window, move |this, window, cx| this.open_theme_picker(focus, window, cx));
+    }).action(Box::new(SelectColorTheme))
+}
+
 fn icon_action(
     id: impl Into<ElementId>,
     icon: Icon,
@@ -1459,8 +1961,6 @@ impl IdeApp {
         cx: &mut Context<Self>,
         initial_dir: Option<PathBuf>,
     ) -> Self {
-        apply_vscode_theme(cx);
-
         let workspace_dir = initial_dir
             .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
             .or_else(|| std::env::current_dir().ok())
@@ -1468,17 +1968,23 @@ impl IdeApp {
         let explorer = FileTree::new(&workspace_dir);
 
         // 无窗口测试只使用传入的临时工作区，不加载用户项目或连接 SAS。
-        let (projects, projects_error, project_settings) = if cfg!(test) {
-            (Vec::new(), None, ProjectSettings::default())
+        let settings_path = if cfg!(test) { workspace_dir.join("settings.json") } else { settings_file() };
+        let (projects, projects_error) = if cfg!(test) {
+            (Vec::new(), None)
         } else {
             let _ = ensure_projects_file();
             let _ = ensure_settings_file();
-            let (projects, error) = match load_projects() {
+            match load_projects() {
                 Ok(list) => (list, None),
                 Err(e) => (Vec::new(), Some(e)),
-            };
-            (projects, error, load_settings().unwrap_or_default())
+            }
         };
+        let project_settings = load_settings(&settings_path).unwrap_or_default();
+        let appearance = window.appearance();
+        apply_color_theme(ColorTheme::lookup(&project_settings.color_theme), appearance, cx);
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            this.update_appearance(window.appearance(), cx);
+        });
         let detected_projects = scan_projects(&project_settings);
 
         let goto_input = cx.new(|cx| {
@@ -1492,11 +1998,14 @@ impl IdeApp {
              event: &InputEvent,
              window: &mut Window,
              cx: &mut Context<IdeApp>| match event {
-                InputEvent::PressEnter { .. } if this.goto_open => {
+                InputEvent::Change if this.goto_target == Some(FindTarget::Log) => {
+                    this.preview_log_goto(cx);
+                }
+                InputEvent::PressEnter { .. } if this.goto_target.is_some() => {
                     this.apply_goto(window, cx);
                 }
-                InputEvent::Blur if this.goto_open => {
-                    this.goto_open = false;
+                InputEvent::Blur if this.goto_target.is_some() => {
+                    this.cancel_goto();
                     cx.notify();
                 }
                 _ => {}
@@ -1687,7 +2196,8 @@ impl IdeApp {
             explorer,
             search: WorkspaceSearch::new(window, cx),
             pending_runs: VecDeque::new(),
-            running_file: None,
+            submitted_files: VecDeque::new(),
+            run_issues: HashMap::new(),
             groups: Vec::new(),
             layout: None,
             active_group_id: 0,
@@ -1697,6 +2207,7 @@ impl IdeApp {
             pending_external_paths: None,
             split_drag_active: None,
             log_lines: Vec::new(),
+            log_index: LogIndex::default(),
             log_scroll: UniformListScrollHandle::new(),
             log_focus: cx.focus_handle(),
             log_selection: LogSelection::default(),
@@ -1715,13 +2226,24 @@ impl IdeApp {
             panel_visible: true,
             panel_dock: DockTarget::Bottom,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            libraries_height: LIBRARIES_DEFAULT_HEIGHT,
             panel_height: PANEL_DEFAULT_HEIGHT,
             panel_width: PANEL_DEFAULT_WIDTH,
             active_resize: None,
             dock_drop_target: None,
-            goto_open: false,
+            find: FindPanel::new(window, cx),
+            edit_menu_log: false,
+            goto_target: None,
+            log_jump: None,
+            log_preview: None,
+            log_goto_origin: Point::default(),
             goto_input,
             _goto_sub: goto_sub,
+            settings_path,
+            theme_picker: None,
+            theme_menu_focus: None,
+            appearance,
+            _appearance_sub: appearance_sub,
             projects,
             project_settings,
             projects_error,
@@ -1885,32 +2407,29 @@ impl IdeApp {
                         .map(|l| l.trim_end_matches('\r').to_string())
                         .collect();
                 }
-                self.status = EngineStatus::Ready;
-                self.status_detail = if self.summary.errors > 0 {
-                    format!(
-                        "运行结束：{} 个错误，{} 个警告，用时 {} ms",
-                        self.summary.errors,
-                        self.summary.warnings,
-                        elapsed.as_millis()
-                    )
-                } else if self.summary.warnings > 0 {
-                    format!(
-                        "运行结束：{} 个警告，用时 {} ms",
-                        self.summary.warnings,
-                        elapsed.as_millis()
-                    )
+                let issue = if summary.errors > 0 {
+                    Some(RunIssue::Error)
+                } else if summary.warnings > 0 {
+                    Some(RunIssue::Warning)
                 } else {
-                    format!("运行完成，用时 {} ms", elapsed.as_millis())
+                    None
                 };
-                self.running_file = None;
-                self.start_next_pending_run(cx);
+                self.status_detail = match issue {
+                    Some(RunIssue::Error) => format!(
+                        "运行结束：{} 个错误，{} 个警告，用时 {} ms",
+                        summary.errors, summary.warnings, elapsed.as_millis()
+                    ),
+                    Some(RunIssue::Warning) => format!(
+                        "运行结束：{} 个警告，用时 {} ms", summary.warnings, elapsed.as_millis()
+                    ),
+                    None => format!("运行完成，用时 {} ms", elapsed.as_millis()),
+                };
+                self.finish_run(issue, cx);
             }
             EngineEvent::RunFailed(e) => {
-                self.status = EngineStatus::Ready;
                 self.status_detail = "运行时出错".to_string();
                 self.push_error(e);
-                self.running_file = None;
-                self.start_next_pending_run(cx);
+                self.finish_run(Some(RunIssue::Error), cx);
             }
             EngineEvent::DatasetLoaded { lib, name, result } => {
                 for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
@@ -1968,7 +2487,7 @@ impl IdeApp {
                 self.clear_workspace_data();
                 self.status = EngineStatus::Failed("已停止".to_string());
                 self.status_detail = "SAS 引擎已停止".to_string();
-                self.running_file = None;
+                self.submitted_files.clear();
                 self.pending_runs.clear();
             }
         }
@@ -2399,7 +2918,7 @@ impl IdeApp {
 
     fn new_editor(text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
         cx.new(|cx| {
-            let mut state = EditorState::new(window, cx).default_value(text.to_string());
+            let mut state = EditorState::new(window, cx).searchable(false).default_value(text.to_string());
             if sas {
                 state = state.language("sas");
                 state.set_highlighter_factory(sas_highlighter_factory(), cx);
@@ -2425,6 +2944,9 @@ impl IdeApp {
              event: &InputEvent,
              cx: &mut Context<IdeApp>| {
                 if matches!(event, InputEvent::Change) {
+                    if this.find.target == Some(FindTarget::Editor(entity.entity_id())) {
+                        this.refresh_find(false, cx);
+                    }
                     if let Some(tab) = this
                         .groups
                         .iter_mut()
@@ -2507,7 +3029,8 @@ impl IdeApp {
     }
 
     fn accepts_file_drop(&self) -> bool {
-        !self.search.replacing && !self.iom_open && !self.picker_open && !self.save_project_open
+        self.theme_picker.is_none() && !self.search.replacing && !self.iom_open
+            && !self.picker_open && !self.save_project_open
     }
 
     // GPUI 0.3 的 FileDrop 不会切换键盘输入模式。此时窗口内松开也会被判为
@@ -2758,7 +3281,7 @@ impl IdeApp {
                 }
                 self.refresh_files();
                 self.status_detail = format!("已保存 {}", path.display());
-                self.maybe_reload_config_after_save(&path);
+                self.maybe_reload_config_after_save(&path, cx);
             }
             Err(e) => {
                 self.push_error(format!("保存失败: {e}"));
@@ -2806,7 +3329,96 @@ impl IdeApp {
     }
 
     fn refresh_files(&mut self) {
-        self.explorer.refresh(&self.workspace_dir);
+        self.explorer.refresh(&self.workspace_dir, None);
+    }
+
+    fn start_explorer_create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tree = &mut self.explorer;
+        let parent = tree.creating.take().map(|edit| edit.parent).or_else(|| {
+            let path = tree.focused.as_ref()?;
+            let row = tree.rows.iter().find(|r| &r.path == path)?;
+            match row.kind {
+                FileKind::Folder { .. } => Some(path.clone()),
+                FileKind::File => path.parent().map(Path::to_owned),
+                _ => None,
+            }
+        }).unwrap_or_else(|| self.workspace_dir.clone());
+        tree.collapsed = false;
+        let (index, depth) = if let Some(i) = tree.rows.iter().position(|r| {
+            r.path == parent && matches!(r.kind, FileKind::Folder { .. })
+        }) {
+            if tree.rows[i].kind == (FileKind::Folder { expanded: false }) {
+                tree.toggle(i);
+            }
+            (i + 1, tree.rows[i].depth + 1)
+        } else {
+            (0, 0)
+        };
+        let placeholder = if folder { "文件夹名称" } else { "文件名" };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+            let Some(edit) = &mut this.explorer.creating else { return };
+            if edit.input != *input { return; }
+            match event {
+                InputEvent::Change => {
+                    if edit.error.take().is_some() { cx.notify(); }
+                }
+                InputEvent::PressEnter { .. } => this.finish_explorer_create(false, window, cx),
+                InputEvent::Blur if !input.read(cx).focus_handle(cx).is_focused(window) => {
+                    this.finish_explorer_create(true, window, cx);
+                }
+                _ => {}
+            }
+        });
+        tree.creating = Some(ExplorerCreate {
+            parent, index, depth, folder, input: input.clone(), _sub: sub, error: None,
+        });
+        tree.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn cancel_explorer_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.explorer.creating.take()
+            && edit.input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            self.focus_active_editor(window, cx);
+        }
+    }
+
+    fn finish_explorer_create(&mut self, blur: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.explorer.creating.take() else { return };
+        cx.notify();
+        let value = edit.input.read(cx).value();
+        if blur && (value.is_empty() || edit.error.is_some()) { return; }
+        let (path, folder) = match edit.create(&self.workspace_dir, &value) {
+            Ok(created) => created,
+            Err(error) => {
+                if blur {
+                    self.status_detail = format!("未创建：{error}");
+                } else {
+                    edit.error = Some(error);
+                    self.explorer.scroll.scroll_to_item(edit.index + 1, ScrollStrategy::Center);
+                    self.explorer.creating = Some(edit);
+                }
+                return;
+            }
+        };
+        let tree = &mut self.explorer;
+        tree.refresh(&self.workspace_dir, Some(&path));
+        tree.focused = Some(path.clone());
+        tree.selected.clear();
+        tree.anchor = None;
+        if let Some(i) = tree.rows.iter().position(|r| r.path == path) {
+            tree.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        }
+        if folder {
+            if !blur { self.focus_active_editor(window, cx); }
+        } else {
+            tree.selected.insert(path.clone());
+            tree.anchor = Some(path.clone());
+            self.open_path(path, window, cx);
+        }
     }
 
     fn on_explorer_click(
@@ -2816,8 +3428,25 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(row) = self.explorer.rows.get(index) else { return };
+        let path = row.path.clone();
+        // 提交名称会刷新并重排树，仍按点击时的路径操作。
+        let index = if self.explorer.creating.is_some() {
+            self.finish_explorer_create(true, window, cx);
+            let Some(i) = self.explorer.rows.iter().position(|r| r.path == path) else { return };
+            i
+        } else {
+            index
+        };
         let tree = &mut self.explorer;
-        let Some(path) = tree.rows.get(index).and_then(FileRow::file).cloned() else { return };
+        if matches!(tree.rows[index].kind, FileKind::Folder { .. }) {
+            tree.focused = Some(path);
+            tree.toggle(index);
+            cx.notify();
+            return;
+        }
+        if tree.rows[index].kind != FileKind::File { return; }
+        tree.focused = Some(path.clone());
         if mods.shift {
             let anchor = tree.anchor.as_ref()
                 .and_then(|p| tree.rows.iter().position(|r| r.file() == Some(p)))
@@ -2839,6 +3468,7 @@ impl IdeApp {
     }
 
     fn on_explorer_right_click(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.explorer.focused = Some(path.to_owned());
         if !self.explorer.selected.contains(path) {
             self.explorer.selected = [path.to_owned()].into();
             self.explorer.anchor = Some(path.to_owned());
@@ -2858,6 +3488,22 @@ impl IdeApp {
         self.pending_runs = paths.into_iter().collect();
         if self.status != EngineStatus::Running {
             self.start_next_pending_run(cx);
+        }
+    }
+
+    fn finish_run(&mut self, issue: Option<RunIssue>, cx: &mut Context<Self>) {
+        if let Some(Some(path)) = self.submitted_files.pop_front() {
+            if let Some(issue) = issue {
+                self.run_issues.insert(path, issue);
+            } else {
+                self.run_issues.remove(&path);
+            }
+        }
+        if self.submitted_files.is_empty() {
+            self.status = EngineStatus::Ready;
+            self.start_next_pending_run(cx);
+        } else {
+            self.status = EngineStatus::Running;
         }
     }
 
@@ -2881,6 +3527,7 @@ impl IdeApp {
     }
 
     fn activate_view(&mut self, view: ActivityView, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_explorer_create(true, window, cx);
         if self.sidebar_visible && self.active_view == view {
             self.sidebar_visible = false;
             self.focus_active_editor(window, cx);
@@ -2904,8 +3551,20 @@ impl IdeApp {
         self.follow_log();
     }
 
-    fn follow_log(&self) {
-        if self.log_selection.drag.is_none() {
+    fn follow_log(&mut self) {
+        let previous = self.log_index.len();
+        self.log_index.append(&self.log_lines);
+        if self.log_index.len() == previous { return; }
+        if self.find.target == Some(FindTarget::Log) {
+            let results = &mut self.find.results;
+            let first = results.hits.is_empty();
+            results.append_log(&self.log_lines, &self.log_index);
+            if first && let Some(row) = results.active().map(|hit| hit.line) && self.log_selection.drag.is_none() {
+                self.reveal_log_row(row);
+            }
+            return;
+        }
+        if self.log_selection.drag.is_none() && self.goto_target != Some(FindTarget::Log) {
             self.log_scroll.scroll_to_bottom();
         }
     }
@@ -3107,7 +3766,7 @@ impl IdeApp {
     ) {
         self.picker_open = false;
         self.save_project_open = false;
-        self.goto_open = false;
+        self.cancel_goto();
         let root = normalize_path(raw_root);
         let path = resolve_path(&root);
         if !path.is_dir() {
@@ -3222,7 +3881,7 @@ impl IdeApp {
         self.iom_eg_notice = None;
         self.save_project_open = false;
         self.picker_open = false;
-        self.goto_open = false;
+        self.cancel_goto();
 
         let scan = eg_config::scan();
         self.iom_eg_profiles = scan.iom_servers;
@@ -3417,7 +4076,7 @@ impl IdeApp {
             .unwrap_or_default();
         self.save_project_open = true;
         self.picker_open = false;
-        self.goto_open = false;
+        self.cancel_goto();
         self.iom_open = false;
         self.save_name_input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -3508,7 +4167,7 @@ impl IdeApp {
         self.picker_open = true;
         self.picker_new_window = new_window;
         self.save_project_open = false;
-        self.goto_open = false;
+        self.cancel_goto();
         self.iom_open = false;
         self.picker_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -3588,8 +4247,11 @@ impl IdeApp {
                 self.push_error(e);
             }
         }
-        match load_settings() {
-            Ok(settings) => self.project_settings = settings,
+        match load_settings(&self.settings_path) {
+            Ok(settings) => {
+                self.project_settings = settings;
+                self.repaint_theme(cx);
+            }
             Err(e) => {
                 self.status_detail = e.clone();
                 self.push_error(e);
@@ -3602,7 +4264,7 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn maybe_reload_config_after_save(&mut self, path: &Path) {
+    fn maybe_reload_config_after_save(&mut self, path: &Path, cx: &mut Context<Self>) {
         let key = path_key(&path.to_string_lossy());
         if key == path_key(&projects_file().to_string_lossy()) {
             match load_projects() {
@@ -3617,10 +4279,11 @@ impl IdeApp {
                     self.push_error(e);
                 }
             }
-        } else if key == path_key(&settings_file().to_string_lossy()) {
-            match load_settings() {
+        } else if key == path_key(&self.settings_path.to_string_lossy()) {
+            match load_settings(&self.settings_path) {
                 Ok(settings) => {
                     self.project_settings = settings;
+                    self.repaint_theme(cx);
                     self.detected_projects = scan_projects(&self.project_settings);
                     self.status_detail = format!(
                         "settings.json 已保存并重新加载：{} 个自动检测项目",
@@ -3677,8 +4340,132 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn current_theme(&self) -> &'static ColorTheme {
+        self.theme_picker.as_ref().and_then(|picker| picker.selected)
+            .unwrap_or_else(|| ColorTheme::lookup(&self.project_settings.color_theme))
+    }
+
+    fn update_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
+        self.appearance = appearance;
+        if self.current_theme().palette.is_none() {
+            self.repaint_theme(cx);
+        } else if self.theme_picker.is_some() {
+            cx.notify(); // 更新“跟随系统”一行的色块，不覆盖固定主题的预览。
+        }
+    }
+
+    fn repaint_theme(&mut self, cx: &mut Context<Self>) {
+        apply_color_theme(self.current_theme(), self.appearance, cx);
+        self.paint_find_marks(cx);
+        self.show_find_hit(false, cx);
+    }
+
+    fn open_theme_picker(&mut self, previous_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_file_drop() || self.search.confirming || window.has_active_prompt() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索颜色主题（名称或分类）"));
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            let Some(picker) = &this.theme_picker else { return };
+            match event {
+                InputEvent::Change => {
+                    let matches = picker.matches(cx);
+                    let saved = ColorTheme::lookup(&this.project_settings.color_theme);
+                    let selected = if matches.contains(&saved) { Some(saved) } else { matches.first().copied() };
+                    this.preview_theme(selected, cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.confirm_theme(window, cx),
+                _ => {}
+            }
+        });
+        self.theme_picker = Some(ThemePicker {
+            input: input.clone(),
+            _sub: sub,
+            previous_focus,
+            selected: Some(self.current_theme()),
+            error: None,
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn preview_theme(&mut self, choice: Option<&'static ColorTheme>, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.theme_picker else { return };
+        if picker.selected != choice {
+            picker.selected = choice;
+            picker.error = None;
+            self.repaint_theme(cx);
+        }
+    }
+
+    fn step_theme(&mut self, previous: bool, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let Some(picker) = &self.theme_picker else { return };
+        let choices = picker.matches(cx);
+        let Some(i) = choices.iter().position(|&t| Some(t) == picker.selected) else { return };
+        let next = if previous { i + choices.len() - 1 } else { i + 1 };
+        self.preview_theme(Some(choices[next % choices.len()]), cx);
+    }
+
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.theme_picker.take() else { return };
+        if picker.selected.is_some_and(|choice| choice != self.current_theme()) {
+            self.repaint_theme(cx);
+        }
+        if let Some(focus) = picker.previous_focus {
+            focus.focus(window, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.theme_picker else { return };
+        let Some(choice) = picker.selected else { return };
+        let key = path_key(&display_path_for_save(&self.settings_path));
+        let mut editors = Vec::new();
+        for tab in self.groups.iter().flat_map(|g| &g.tabs) {
+            let Some(path) = &tab.path else { continue };
+            if !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("settings.json"))
+                || path_key(&display_path_for_save(path)) != key {
+                continue;
+            }
+            if tab.dirty {
+                picker.error = Some("settings.json 有未保存的修改，请先保存再切换主题。".into());
+                cx.notify();
+                return;
+            }
+            if let Some(editor) = tab.editor() { editors.push(editor.clone()); }
+        }
+        let updated = match save_color_theme(&self.settings_path, choice.id) {
+            Ok(text) => text,
+            Err(e) => {
+                picker.error = Some(format!("主题未保存：{e}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.project_settings.color_theme = choice.id.into();
+        for editor in editors {
+            editor.update(cx, |state, cx| {
+                let range = state.selected_range();
+                let reversed = state.is_selection_reversed();
+                state.set_value(updated.clone(), window, cx);
+                state.set_selected_range_with_direction(range, reversed, cx);
+            });
+            if self.find.target == Some(FindTarget::Editor(editor.entity_id())) {
+                self.refresh_find(false, cx);
+            }
+        }
+        self.close_theme_picker(window, cx);
+    }
+
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.iom_open {
+        if self.theme_picker.is_some() {
+            self.close_theme_picker(window, cx);
+        } else if self.iom_open {
             self.close_iom_connect_modal(window, cx);
         } else if self.save_project_open {
             self.close_save_project_modal(window, cx);
@@ -3687,8 +4474,13 @@ impl IdeApp {
         } else if self.search.confirming {
             self.search.confirming = false;
             cx.notify();
-        } else {
+        } else if self.goto_target.is_some() {
             self.close_goto(window, cx);
+        } else if self.find.target.is_some() && self.find.target == self.focused_target(window, cx) {
+            self.close_find(window, cx);
+        } else if self.log_focus.is_focused(window) {
+            self.log_jump = None;
+            cx.notify();
         }
     }
 
@@ -3705,7 +4497,9 @@ impl IdeApp {
 
     fn reset_resize(&mut self, drag: ResizeDrag) {
         match drag {
+            ResizeDrag::FindWidth => self.find.width = FIND_DEFAULT_WIDTH,
             ResizeDrag::Sidebar => self.sidebar_width = SIDEBAR_DEFAULT_WIDTH,
+            ResizeDrag::LibrariesHeight => self.libraries_height = LIBRARIES_DEFAULT_HEIGHT,
             ResizeDrag::PanelHeight => self.panel_height = PANEL_DEFAULT_HEIGHT,
             ResizeDrag::PanelWidthLeft | ResizeDrag::PanelWidthRight => {
                 self.panel_width = PANEL_DEFAULT_WIDTH;
@@ -3735,12 +4529,29 @@ impl IdeApp {
         let mut changed = self.active_resize != Some(drag);
         self.active_resize = Some(drag);
         match drag {
+            ResizeDrag::FindWidth => {
+                let available = (width - FIND_RIGHT_MARGIN).max(FIND_MIN_WIDTH);
+                // 鼠标位于 6px 拖动条中心，右边缘保持不动。
+                let new = (left + width - FIND_RIGHT_MARGIN - x + 3.).clamp(FIND_MIN_WIDTH, available);
+                if (new - self.find.width).abs() > 0.5 {
+                    self.find.width = new;
+                    changed = true;
+                }
+            }
             ResizeDrag::Sidebar => {
                 let max = (width - ACTIVITY_BAR_WIDTH - EDITOR_MIN_WIDTH)
                     .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
                 let new = (x - left - ACTIVITY_BAR_WIDTH).clamp(SIDEBAR_MIN_WIDTH, max);
                 if (new - self.sidebar_width).abs() > 0.5 {
                     self.sidebar_width = new;
+                    changed = true;
+                }
+            }
+            ResizeDrag::LibrariesHeight => {
+                let min = SIDEBAR_SECTION_MIN_HEIGHT;
+                let new = (top + height - y + 3.).clamp(min, (height - min).max(min));
+                if (new - self.libraries_height).abs() > 0.5 {
+                    self.libraries_height = new;
                     changed = true;
                 }
             }
@@ -3820,21 +4631,203 @@ impl IdeApp {
         window.dispatch_action(action, cx);
     }
 
-    fn open_editor_search(
-        &mut self,
-        replace_mode: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(editor) = self.active_tab().and_then(|tab| tab.editor().cloned()) else {
+    fn focused_target(&self, window: &Window, cx: &App) -> Option<FindTarget> {
+        if self.panel_visible && self.bottom_tab == BottomTab::Log
+            && (self.log_focus.is_focused(window)
+                || (self.find.target == Some(FindTarget::Log)
+                    && self.find.input.read(cx).focus_handle(cx).is_focused(window))
+                || (self.goto_target == Some(FindTarget::Log)
+                    && self.goto_input.read(cx).focus_handle(cx).is_focused(window)))
+        {
+            return Some(FindTarget::Log);
+        }
+        self.active_tab().and_then(Tab::editor).map(|e| FindTarget::Editor(e.entity_id()))
+    }
+
+    fn target_visible(&self, target: FindTarget) -> bool {
+        match target {
+            FindTarget::Log => self.panel_visible && self.bottom_tab == BottomTab::Log,
+            FindTarget::Editor(id) => self.active_tab().and_then(Tab::editor).is_some_and(|e| e.entity_id() == id),
+        }
+    }
+
+    fn focus_target(&self, target: FindTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if target == FindTarget::Log {
+            self.log_focus.focus(window, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+    }
+
+    fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.focused_target(window, cx) else { return };
+        if target == FindTarget::Log && replace { return; }
+        self.cancel_goto();
+        // 面板内重复按 Ctrl+F 或 Ctrl+H 时只选中输入内容，保留当前命中位置。
+        if self.find.target == Some(target)
+            && (self.find.input.read(cx).focus_handle(cx).is_focused(window)
+                || self.find.replacement.read(cx).focus_handle(cx).is_focused(window))
+        {
+            self.find.replace_mode = replace;
+            self.focus_find_input(false, window, cx);
+            cx.notify();
             return;
-        };
-        self.goto_open = false;
-        editor.update(cx, |state, cx| {
+        }
+        let mut seed = None;
+        match target {
+            FindTarget::Log => {
+                self.log_selection.stop_drag();
+                self.log_jump = None;
+                let (start, end) = self.log_selection.ordered();
+                if start.row == end.row && self.log_focus.is_focused(window) {
+                    seed = Some(self.log_selection.text(&self.log_lines, &self.log_index));
+                }
+            }
+            FindTarget::Editor(_) => {
+                let editor = self.active_tab().and_then(Tab::editor).unwrap().read(cx);
+                if editor.focus_handle(cx).is_focused(window) && editor.selected_range().len() <= 4096 {
+                    seed = Some(editor.selected_text().to_string());
+                }
+            }
+        }
+        if self.find.target != Some(target) {
+            self.find.reset(cx);
+            self.find.target = Some(target);
+            if let FindTarget::Editor(_) = target {
+                let editor = self.active_tab().and_then(Tab::editor).unwrap();
+                let (marks, current) = editor.update(cx, |state, cx| (
+                    state.create_range_decorations_collection(Vec::new(), cx),
+                    state.create_range_decorations_collection(Vec::new(), cx),
+                ));
+                self.find.marks = Some(marks);
+                self.find.current_mark = Some(current);
+            }
+        }
+        self.find.replace_mode = replace;
+        if let Some(text) = seed.filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(['\n', '\r', '\t'])) {
+            let text = if self.find.query.regex { regex::escape(&text) } else { text };
+            self.find.input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+            self.find.query.text = text;
+        }
+        self.refresh_find(true, cx);
+        self.focus_find_input(false, window, cx);
+    }
+
+    fn focus_find_input(&self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = if replace { &self.find.replacement } else { &self.find.input };
+        input.update(cx, |state, cx| {
             state.focus(window, cx);
-            state.open_search(replace_mode, cx);
+            state.select_all(window, cx);
         });
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.find.target {
+            self.find.reset(cx);
+            self.focus_target(target, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn refresh_find(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Some(target) = self.find.target.filter(|t| self.target_visible(*t)) else { return };
+        let mut results = FindResults::compile(&self.find.query);
+        match target {
+            FindTarget::Log => {
+                results.append_log(&self.log_lines, &self.log_index);
+                let (start, end) = self.log_selection.ordered();
+                if start != end { results.seek(start.row, start.byte); }
+            }
+            FindTarget::Editor(_) => {
+                let editor = self.active_tab().and_then(Tab::editor).unwrap().read(cx);
+                if results.pattern.is_some() {
+                    results.scan(0, &editor.text().to_string());
+                    results.seek(0, editor.selected_range().start);
+                }
+            }
+        }
+        self.find.results = results;
+        self.paint_find_marks(cx);
+        self.show_find_hit(reveal, cx);
+    }
+
+    fn paint_find_marks(&self, cx: &mut Context<Self>) {
+        if let Some(marks) = &self.find.marks {
+            let fill = if ACTIVE_PALETTE.get() == Palette::OneDarkPro {
+                hsla(MATCH_FILL)
+            } else {
+                hsla(MATCH_FILL).opacity(0.35)
+            };
+            marks.set(self.find.results.hits.iter().map(|hit| {
+                input::RangeDecoration::new(hit.range.clone())
+                    .with_style(input::RangeDecorationStyle::Fill)
+                    .with_color(fill)
+            }).collect(), cx);
+        }
+    }
+
+    fn show_find_hit(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let hit = self.find.results.active();
+        if let Some(mark) = &self.find.current_mark {
+            mark.set(hit.into_iter().map(|h| {
+                input::RangeDecoration::new(h.range.clone()).with_color(hsla(MATCH_OUTLINE))
+            }).collect(), cx);
+        }
+        if reveal && let Some(hit) = hit {
+            match self.find.target {
+                Some(FindTarget::Log) => self.reveal_log_row(hit.line),
+                Some(FindTarget::Editor(id)) => {
+                    if let Some(editor) = self.active_tab().and_then(Tab::editor).filter(|e| e.entity_id() == id) {
+                        editor.update(cx, |state, cx| state.set_selected_range(hit.range.clone(), cx));
+                    }
+                }
+                None => {}
+            }
+        }
         cx.notify();
+    }
+
+    fn step_find(&mut self, previous: bool, cx: &mut Context<Self>) {
+        self.find.results.step(previous);
+        self.show_find_hit(true, cx);
+    }
+
+    fn replace_find(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FindTarget::Editor(id)) = self.find.target else { return };
+        let Some(editor) = self.active_tab().and_then(Tab::editor).filter(|e| e.entity_id() == id).cloned() else { return };
+        if !self.find.replace_mode || !editor.read(cx).is_replaceable() { return; }
+        let results = &self.find.results;
+        let (Some(pattern), Some(hit)) = (&results.pattern, results.active()) else { return };
+        let text = editor.read(cx).text().to_string();
+        let replacement = self.find.replacement.read(cx).value().to_string();
+        if all {
+            if results.limited { return; }
+            let new_text = if self.find.query.regex {
+                pattern.replace_all(&text, replacement.as_str())
+            } else {
+                pattern.replace_all(&text, regex::NoExpand(&replacement))
+            };
+            editor.update(cx, |state, cx| state.replace_all(new_text.into_owned(), window, cx));
+        } else {
+            let range = hit.range.clone();
+            let Some(captures) = pattern.captures_at(&text, range.start) else { return };
+            if captures.get(0).unwrap().range() != range { return; }
+            let replacement = if self.find.query.regex {
+                let mut expanded = String::new();
+                captures.expand(&replacement, &mut expanded);
+                expanded
+            } else { replacement };
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(range, cx);
+                state.replace(replacement, window, cx);
+            });
+        }
+        // Change 订阅更新匹配范围，替换后再定位，普通编辑则不能移动用户的光标。
+        cx.defer_in(window, move |app, _, cx| {
+            if app.find.target == Some(FindTarget::Editor(id)) {
+                app.show_find_hit(true, cx);
+            }
+        });
     }
 
     fn open_workspace_search(
@@ -3846,7 +4839,9 @@ impl IdeApp {
         if self.search.replacing {
             return;
         }
-        self.goto_open = false;
+        self.finish_explorer_create(true, window, cx);
+        self.cancel_goto();
+        self.find.reset(cx);
         self.sidebar_visible = true;
         self.active_view = ActivityView::Search;
         self.search.replace_mode = replace;
@@ -4097,10 +5092,14 @@ impl IdeApp {
     }
 
     fn open_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab().and_then(|t| t.editor()).is_none() {
-            return;
+        let Some(target) = self.focused_target(window, cx) else { return };
+        self.cancel_goto();
+        self.find.reset(cx);
+        if target == FindTarget::Log {
+            self.log_selection.stop_drag();
+            self.log_goto_origin = self.log_scroll.0.borrow().base_handle.offset();
         }
-        self.goto_open = true;
+        self.goto_target = Some(target);
         self.goto_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -4108,8 +5107,68 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn log_goto_point(&self, raw: &str) -> Option<LogPoint> {
+        let raw = raw.trim();
+        let mut parts = raw.strip_prefix(':').unwrap_or(raw).split(':');
+        let row = parts.next()?.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        let text = &self.log_lines.get(row)?.text;
+        let col = match parts.next() {
+            None => 0,
+            Some(col) => col.trim().parse::<usize>().ok()?.checked_sub(1)?,
+        };
+        if parts.next().is_some() { return None; }
+        let byte = text.char_indices().nth(col).map_or(text.len(), |(byte, _)| byte);
+        Some(LogPoint { row, byte })
+    }
+
+    fn reveal_log_row(&self, row: usize) {
+        if let Some(position) = self.log_index.position(row) {
+            self.log_scroll.scroll_to_item_strict(position, ScrollStrategy::Center);
+        }
+    }
+
+    fn preview_log_goto(&mut self, cx: &mut Context<Self>) {
+        self.log_preview = self.log_goto_point(&self.goto_input.read(cx).value())
+            .filter(|point| self.log_index.position(point.row).is_some());
+        if let Some(point) = self.log_preview {
+            self.reveal_log_row(point.row);
+        } else {
+            self.restore_log_scroll();
+        }
+        cx.notify();
+    }
+
+    fn restore_log_scroll(&self) {
+        let mut scroll = self.log_scroll.0.borrow_mut();
+        scroll.deferred_scroll_to_item = None;
+        scroll.base_handle.set_offset(self.log_goto_origin);
+    }
+
+    fn cancel_goto(&mut self) {
+        if self.goto_target.take() == Some(FindTarget::Log) {
+            self.log_preview = None;
+            self.restore_log_scroll();
+        }
+    }
+
     fn apply_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.goto_target.filter(|t| self.target_visible(*t)) else { return };
         let raw = self.goto_input.read(cx).value().to_string();
+        if target == FindTarget::Log {
+            let Some(point) = self.log_goto_point(&raw) else { return };
+            self.goto_target = None;
+            self.log_preview = None;
+            // 预览不改变筛选，确认跳到隐藏行时才恢复完整日志。
+            if self.log_index.position(point.row).is_none() {
+                self.log_index.filter = None;
+            }
+            self.log_jump = Some(point);
+            self.log_selection = LogSelection { anchor: point, head: point, ..Default::default() };
+            self.reveal_log_row(point.row);
+            self.log_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let mut parts = raw.trim().splitn(2, ':');
         let line = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
         let col = parts
@@ -4124,7 +5183,7 @@ impl IdeApp {
         let Some(editor) = self.active_tab().and_then(|tab| tab.editor().cloned()) else {
             return;
         };
-        self.goto_open = false;
+        self.goto_target = None;
         editor.update(cx, |state, cx| {
             let lines = state.text().chars().filter(|c| *c == '\n').count() + 1;
             let target_line = line.clamp(1, lines) as u32;
@@ -4139,13 +5198,9 @@ impl IdeApp {
     }
 
     fn close_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.goto_open {
-            return;
-        }
-        self.goto_open = false;
-        if let Some(editor) = self.active_tab().and_then(|tab| tab.editor().cloned()) {
-            editor.update(cx, |state, cx| state.focus(window, cx));
-        }
+        let Some(target) = self.goto_target else { return };
+        self.cancel_goto();
+        self.focus_target(target, window, cx);
         cx.notify();
     }
 
@@ -4158,8 +5213,9 @@ impl IdeApp {
         self.panel_visible = true;
         self.log_lines.push(LogLine {
             kind: LogKind::Note,
-            text: "[SASIDE] 快捷键：F8 运行全部 · F3 运行选中 · Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+H 替换 · Ctrl+Shift+F 全局搜索 · Ctrl+Shift+H 全局替换 · Ctrl+G 跳转到行 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Ctrl+A 全选".to_string(),
+            text: "[SASIDE] 快捷键：F3 运行选中代码（未选中时运行整个 SAS 文件） · Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+F 编辑器/日志查找 · Ctrl+H 替换 · Ctrl+Shift+F 全局搜索 · Ctrl+Shift+H 全局替换 · Ctrl+G 编辑器/日志跳转到行 · Ctrl+K Ctrl+T 颜色主题 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Ctrl+A 全选".to_string(),
         });
+        self.follow_log();
         cx.notify();
     }
 
@@ -4173,6 +5229,7 @@ impl IdeApp {
                 self.workspace_dir.display()
             ),
         });
+        self.follow_log();
         cx.notify();
     }
 
@@ -4180,7 +5237,7 @@ impl IdeApp {
         if code.trim().is_empty() {
             return;
         }
-        self.running_file = running_file;
+        self.submitted_files.push_back(running_file);
         self.status = EngineStatus::Running;
         self.status_detail = "正在执行 SAS 程序...".to_string();
         if self.bottom_tab != BottomTab::Datasets {
@@ -4231,11 +5288,23 @@ impl IdeApp {
     }
 
     fn clear_output(&mut self, cx: &mut Context<Self>) {
-        self.log_lines.clear();
-        self.log_selection = LogSelection::default();
         self.listing_lines.clear();
         self.summary = LogSummary::default();
         self.last_elapsed_ms = None;
+        self.clear_log(cx);
+    }
+
+    fn clear_log(&mut self, cx: &mut Context<Self>) {
+        self.log_lines.clear();
+        self.log_index = LogIndex::default();
+        self.log_selection = LogSelection::default();
+        self.log_jump = None;
+        self.log_preview = None;
+        self.log_goto_origin = Point::default();
+        self.log_scroll = UniformListScrollHandle::new();
+        if self.find.target == Some(FindTarget::Log) {
+            self.find.results = FindResults::compile(&self.find.query);
+        }
         cx.notify();
     }
 
@@ -4408,7 +5477,10 @@ impl IdeApp {
         };
 
         let e = entity.clone();
-        let edit_menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {            menu.item(
+        let edit_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+            let from_log = e.update(cx, |app, _| std::mem::take(&mut app.edit_menu_log));
+            let log = panel_on_log && (!has_editor || from_log);
+            menu.item(
                 menu_item(&e, "撤销", |this, w, cx| {
                     this.editor_command(Box::new(input::Undo), w, cx)
                 })
@@ -4454,18 +5526,19 @@ impl IdeApp {
             )
             .separator()
             .item(
-                menu_item(&e, "查找", |this, w, cx| {
-                    this.open_editor_search(false, w, cx)
+                menu_item(&e, "查找", move |this, w, cx| {
+                    if log { this.log_focus.focus(w, cx); }
+                    this.open_find(false, w, cx)
                 })
                 .action(Box::new(EditorFind))
-                .disabled(!has_editor),
+                .disabled(!has_editor && !log),
             )
             .item(
                 menu_item(&e, "替换", |this, w, cx| {
-                    this.open_editor_search(true, w, cx)
+                    this.open_find(true, w, cx)
                 })
                 .action(Box::new(EditorReplace))
-                .disabled(!has_editor),
+                .disabled(!has_editor || log),
             )
             .item(
                 menu_item(&e, "在文件中查找…", |this, w, cx| {
@@ -4480,9 +5553,12 @@ impl IdeApp {
                 .action(Box::new(WorkspaceReplace)),
             )
             .item(
-                menu_item(&e, "跳转到行…", |this, w, cx| this.open_goto(w, cx))
-                    .action(Box::new(GoToLine))
-                    .disabled(!has_editor),
+                menu_item(&e, "跳转到行…", move |this, w, cx| {
+                    if log { this.log_focus.focus(w, cx); }
+                    this.open_goto(w, cx)
+                })
+                .action(Box::new(GoToLine))
+                .disabled(!has_editor && !log),
             )
         };
 
@@ -4495,9 +5571,10 @@ impl IdeApp {
                 .disabled(!can_run),
             )
             .item(
-                menu_item(&e, "运行选中内容", |this, w, cx| {
+                menu_item(&e, "运行选中代码（未选中时运行全文）", |this, w, cx| {
                     this.run_selection(w, cx)
                 })
+                .action(Box::new(RunSelection))
                 .disabled(!can_run),
             )
             .separator()
@@ -4514,7 +5591,8 @@ impl IdeApp {
         let e = entity.clone();
         let view_menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             menu.item(
-                menu_item(&e, "项目", |this, _, cx| {
+                menu_item(&e, "项目", |this, w, cx| {
+                    this.finish_explorer_create(true, w, cx);
                     this.sidebar_visible = true;
                     this.active_view = ActivityView::Projects;
                     cx.notify();
@@ -4531,9 +5609,10 @@ impl IdeApp {
             )
             .separator()
             .item(
-                menu_item(&e, "SAS 日志", |this, _, cx| {
+                menu_item(&e, "SAS 日志", |this, window, cx| {
                     this.bottom_tab = BottomTab::Log;
                     this.panel_visible = true;
+                    this.log_focus.focus(window, cx);
                     cx.notify();
                 })
                 .checked(panel_on_log),
@@ -4577,6 +5656,8 @@ impl IdeApp {
                 })
                 .checked(panel_on_right),
             )
+            .separator()
+            .item(theme_menu_item(&e))
         };
 
         let e = entity.clone();
@@ -4589,11 +5670,7 @@ impl IdeApp {
             }))
         };
 
-        let menu_btn = |id: &'static str,
-                        label: &'static str,
-                        builder: Box<
-            dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
-        >| {
+        let menu_btn = |id: &'static str, label: &'static str| {
             Button::new(id)
                 .ghost()
                 .label(label)
@@ -4603,8 +5680,19 @@ impl IdeApp {
                 .text_size(px(13.))
                 .text_color(hsla(FG))
                 .dropdown_caret(false)
-                .dropdown_menu(move |menu, window, cx| builder(menu, window, cx))
         };
+        // Popover 在构建菜单前就会抢走焦点，须在鼠标按下的捕获阶段记录原目标。
+        let e = entity.clone();
+        let edit_button = menu_btn("menu-edit", "编辑")
+            .capture_any_mouse_down(move |event, window, cx| {
+                if event.button == MouseButton::Left {
+                    window.prevent_default();
+                    e.update(cx, |app, cx| {
+                        app.edit_menu_log = app.focused_target(window, cx) == Some(FindTarget::Log);
+                    });
+                }
+            })
+            .dropdown_menu(edit_menu);
 
         let left = h_flex()
             .h_full()
@@ -4616,22 +5704,7 @@ impl IdeApp {
                     .gap_1p5()
                     .pl(px(4.))
                     .pr(px(6.))
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .rounded(px(4.))
-                            .bg(hsla(ACCENT))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla(FG_BRIGHT))
-                                    .child("S"),
-                            ),
-                    )
+                    .child(img(APP_LOGO.clone()).size(px(20.)).flex_none())
                     .child(
                         div()
                             .text_size(px(12.))
@@ -4640,11 +5713,11 @@ impl IdeApp {
                             .child("SAS IDE"),
                     ),
             )
-            .child(menu_btn("menu-file", "文件", Box::new(file_menu)))
-            .child(menu_btn("menu-edit", "编辑", Box::new(edit_menu)))
-            .child(menu_btn("menu-run", "运行", Box::new(run_menu)))
-            .child(menu_btn("menu-view", "视图", Box::new(view_menu)))
-            .child(menu_btn("menu-help", "帮助", Box::new(help_menu)));
+            .child(menu_btn("menu-file", "文件").dropdown_menu(file_menu))
+            .child(edit_button)
+            .child(menu_btn("menu-run", "运行").dropdown_menu(run_menu))
+            .child(theme_menu_button(menu_btn("menu-view", "视图"), entity).dropdown_menu(view_menu))
+            .child(menu_btn("menu-help", "帮助").dropdown_menu(help_menu));
 
         let command_center = div()
             .id("command-center")
@@ -4662,19 +5735,19 @@ impl IdeApp {
             .rounded(px(6.))
             .bg(hsla(EDITOR_BG))
             .border_1()
-            .border_color(hsla(0x2f2f2f))
+            .border_color(hsla(BORDER))
             .cursor_pointer()
-            .hover(|s| s.bg(hsla(0x252526)).border_color(hsla(0x3c3c3c)))
+            .hover(|s| s.bg(hsla(SURFACE)).border_color(hsla(INPUT_HOVER)))
             .child(svg_icon(ICON_SEARCH, 13., hsla(MUTED)))
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(hsla(0xd0d0d0))
+                    .text_color(hsla(FG))
                     .child(ws_name),
             );
 
         TitleBar::new()
-            .bg(hsla(CHROME_BG))
+            .bg(hsla(TITLE_ACTIVITY_BG))
             .border_color(hsla(BORDER))
             .child(left)
             .child(command_center)
@@ -4738,15 +5811,12 @@ impl IdeApp {
         };
         let settings = {
             let app = entity.clone();
-            icon_action(
-                "activity-settings",
-                svg_icon(ICON_SETTINGS, 24., hsla(ICON_IDLE)),
-                40.,
-                24.,
-                hsla(ICON_IDLE),
-                hsla(HOVER_BG),
-                move |_, _, cx| app.update(cx, |this, cx| this.show_shortcuts(cx)),
-            )
+            let button = Button::new("activity-settings").ghost().dropdown_caret(false)
+                .size(px(40.)).icon(svg_icon(ICON_SETTINGS, 24., hsla(ICON_IDLE))).tooltip("设置");
+            theme_menu_button(button, entity).dropdown_menu(move |menu, _, _| {
+                menu.item(theme_menu_item(&app))
+                    .item(menu_item(&app, "快捷键说明", |this, _, cx| this.show_shortcuts(cx)))
+            })
         };
 
         v_flex()
@@ -4756,7 +5826,7 @@ impl IdeApp {
             .items_center()
             .py_1()
             .gap_0p5()
-            .bg(hsla(CHROME_BG))
+            .bg(hsla(TITLE_ACTIVITY_BG))
             .border_r_1()
             .border_color(hsla(BORDER))
             .children(top_items)
@@ -4987,7 +6057,7 @@ impl IdeApp {
             names.sort();
             controls = controls.child(
                 h_flex().gap_1()
-                    .child(div().min_w_0().flex_1().truncate().text_color(hsla(0x75beff))
+                    .child(div().min_w_0().flex_1().truncate().text_color(hsla(LINK))
                         .child(format!("仅 {} 个文件：{}", paths.len(), names.join(", "))))
                     .child(Button::new("search-clear-scope").xsmall().ghost().compact()
                         .label("清除").tooltip("恢复工作区搜索")
@@ -5003,7 +6073,7 @@ impl IdeApp {
                 .child(Input::new(&panel.exclude).small().cleanable(true).w_full());
         }
         if !panel.message.is_empty() {
-            controls = controls.child(div().text_color(hsla(0xdeb887)).child(panel.message.clone()));
+            controls = controls.child(div().text_color(hsla(WARNING_FG)).child(panel.message.clone()));
         }
         if panel.searching {
             controls = controls.child(h_flex().gap_1p5()
@@ -5030,7 +6100,7 @@ impl IdeApp {
                     }),
             );
             if result.limited {
-                controls = controls.child(div().text_color(hsla(0xcca700)).child("已达结果上限，请缩小范围。"));
+                controls = controls.child(div().text_color(hsla(WARNING_FG)).child("已达结果上限，请缩小范围。"));
             }
             if result.skipped > 0 {
                 controls = controls.child(format!("跳过 {} 项（非 UTF-8、二进制、超过 8 MiB 或不可读）", result.skipped));
@@ -5087,8 +6157,8 @@ impl IdeApp {
             let delete = panel.replacement.read(cx).value().is_empty();
             let action = if delete { "删除" } else { "替换" };
             controls = controls.child(
-                v_flex().gap_1().p_2().bg(hsla(0x332b21)).rounded(px(4.))
-                    .text_color(hsla(0xf1ce96))
+                v_flex().gap_1().p_2().bg(hsla(WARNING_BG)).rounded(px(4.))
+                    .text_color(hsla(WARNING_FG))
                     .child(format!("{action}已选 {selected} 个文件中的 {hits} 处匹配？有未保存修改的文件只更新编辑器，其余直接写入磁盘。"))
                     .child(h_flex().gap_1().flex_wrap()
                         .child(Button::new("search-cancel").small().compact().label("取消")
@@ -5154,11 +6224,70 @@ impl IdeApp {
     }
 
     // ---------- 侧边栏 ----------
-    fn render_file_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
+    fn render_explorer_actions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let action = |id: &'static str, icon, title: &'static str, click: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            icon_action(id, svg_icon(icon, 16., hsla(FG)), 20., 16., hsla(FG), hsla(INPUT_HOVER),
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    click(this, window, cx);
+                    cx.notify();
+                }))
+                .test_support().flex_none().rounded(px(4.))
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(title).build(w, cx))
+        };
+        h_flex().flex_none().gap(px(4.)).mr(px(6.))
+            .when(self.explorer.creating.is_none(), |s| s.invisible().group_hover("explorer-heading", |s| s.visible()))
+            .child(action("explorer-new-file", ICON_NEW_FILE, "新建文件…", |app, w, cx| {
+                app.start_explorer_create(false, w, cx);
+            }))
+            .child(action("explorer-new-folder", ICON_NEW_FOLDER, "新建文件夹…", |app, w, cx| {
+                app.start_explorer_create(true, w, cx);
+            }))
+            .child(action("explorer-refresh", ICON_REFRESH, "刷新文件树", |app, w, cx| {
+                app.cancel_explorer_create(w, cx);
+                app.refresh_files();
+            }))
+            .child(action("explorer-collapse", ICON_COLLAPSE_ALL, "全部折叠", |app, w, cx| {
+                app.cancel_explorer_create(w, cx);
+                app.explorer.collapse_folders();
+            }))
+    }
+
+    fn render_file_row(&self, mut i: usize, cx: &Context<Self>) -> AnyElement {
+        if let Some(edit) = &self.explorer.creating && i >= edit.index {
+            if i == edit.index {
+                let indent = (30. + edit.depth as f32 * 14.).min(self.sidebar_width - 100.);
+                return h_flex().id("explorer-name").test_support().w_full().h(px(23.))
+                    .items_center().gap_1().pl(px(indent)).pr(px(10.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        cx.stop_propagation();
+                        this.cancel_explorer_create(window, cx);
+                        cx.notify();
+                    }))
+                    .on_action(|_: &RunSelection, _, _| {})
+                    .on_action(|_: &SaveFile, _, _| {})
+                    .child(if edit.folder { svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)) } else { file_icon(15.) })
+                    .child(div().flex_1().min_w_0().h(px(22.)).bg(hsla(INPUT_BG)).border_1()
+                        .border_color(hsla(if edit.error.is_some() { ERROR_FG } else { ACCENT }))
+                        .child(Input::new(&edit.input).xsmall().appearance(false).w_full().h_full()))
+                    .into_any_element();
+            }
+            if i == edit.index + 1 && let Some(message) = edit.error.clone() {
+                let tooltip = message.clone();
+                return div().id("explorer-create-error").test_support().w_full().h(px(23.)).px_2()
+                    .bg(hsla(ERROR_BG)).text_color(hsla(ERROR_FG)).text_size(px(12.)).truncate()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx))
+                    .child(message).into_any_element();
+            }
+            i -= edit.extra_rows(&self.explorer.rows);
+        }
         let row = &self.explorer.rows[i];
         let path = &row.path;
         let indent = (10. + row.depth as f32 * 14.).min(self.sidebar_width - 100.);
-        let base = h_flex().h(px(23.)).pl(px(indent)).pr(px(8.))
+        let base = h_flex().w_full().h(px(23.)).pl(px(indent)).pr(px(8.))
             .items_center().gap_1().text_size(px(13.)).text_color(hsla(FG));
         let label = div().min_w_0().truncate().child(file_title(path));
         match row.kind {
@@ -5170,32 +6299,47 @@ impl IdeApp {
                 .into_any_element(),
             FileKind::Folder { expanded } => base.id(("folder-row", i)).test_support()
                 .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.explorer.toggle(i);
-                    cx.notify();
+                .when(self.explorer.focused.as_ref() == Some(path), |s| s.bg(hsla(SELECTED_BG)))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.on_explorer_click(i, event.modifiers(), window, cx);
                 }))
                 .child(svg_icon(if expanded { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }, 16., hsla(MUTED)))
-                .child(svg_icon(ICON_FOLDER, 16., hsla(0xdcb67a)))
+                .child(svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)))
                 .child(label).into_any_element(),
             FileKind::File => {
                 let active = self.active_tab().and_then(|t| t.path.as_ref()) == Some(path);
-                let running = self.running_file.as_ref() == Some(path);
+                let running = self.submitted_files.front().and_then(Option::as_ref) == Some(path);
+                let issue = if running { None } else { self.run_issues.get(path).copied() };
                 let selected = self.explorer.selected.contains(path);
                 let app = cx.entity();
                 let target = path.clone();
-                base.id(("file-row", i)).test_support().pl(px(indent + 20.))
+                // 窄侧栏下为图标、文件名和完整的 WARNING 标记留出空间。
+                let padding = (indent + 20.).min(self.sidebar_width - if issue.is_some() { 122. } else { 80. });
+                base.id(("file-row", i)).test_support().pl(px(padding))
                     .cursor_pointer()
-                    .when(selected || (active && self.explorer.selected.is_empty()), |s| s.bg(hsla(SELECTED_BG)))
+                    .when(selected || (active && self.explorer.selected.is_empty() && self.explorer.focused.is_none()), |s| s.bg(hsla(SELECTED_BG)))
                     .when(!selected, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
                     .when(active || selected, |s| s.text_color(hsla(FG_BRIGHT)))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
                         this.on_explorer_click(i, event.modifiers(), window, cx)
                     }))
                     .child(if is_sas_path(path) { file_icon(15.) } else { file_icon(15.).text_color(hsla(MUTED)) })
-                    .child(label)
-                    .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(0x3794ff))))
-                    .context_menu(move |menu, _, cx| {
+                    .child(label.when(issue.is_some(), |s| s.flex_1()))
+                    .when_some(issue, |s, issue| {
+                        let (id, text, fg, bg) = match issue {
+                            RunIssue::Error => ("file-error", "ERROR", ERROR_FG, ERROR_BG),
+                            RunIssue::Warning => ("file-warning", "WARNING", WARNING_FG, WARNING_BG),
+                        };
+                        s.child(div().id((id, i)).test_support().flex_none().whitespace_nowrap()
+                            .rounded(px(3.)).px(px(4.)).text_size(px(11.)).font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(fg)).bg(hsla(bg)).child(text))
+                    })
+                    .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(INFO_FG))))
+                    .context_menu(move |menu, window, cx| {
                         let (count, programs) = app.update(cx, |this, cx| {
+                            this.finish_explorer_create(true, window, cx);
                             this.on_explorer_right_click(&target, cx);
                             let selected = &this.explorer.selected;
                             (selected.len(), selected.iter().filter(|p| is_sas_path(p)).count())
@@ -5223,12 +6367,7 @@ impl IdeApp {
         let header_right: AnyElement = if self.active_view == ActivityView::Search {
             self.render_search_actions(cx)
         } else if self.active_view == ActivityView::Explorer {
-            Button::new("explorer-refresh").xsmall().ghost()
-                .icon(svg_icon(ICON_REFRESH, 15., hsla(FG))).tooltip("刷新文件树")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_files();
-                    cx.notify();
-                })).into_any_element()
+            div().into_any_element()
         } else if self.active_view == ActivityView::Projects {
             let save_app = entity.clone();
             let refresh_app = entity.clone();
@@ -5300,37 +6439,51 @@ impl IdeApp {
                 .unwrap_or_else(|| self.workspace_dir.display().to_string());
             let collapsed = self.explorer.collapsed;
             let tree = v_flex().size_full()
-                .child(h_flex().id("explorer-root").test_support()
-                    .h(px(24.)).flex_none().px_2().gap_1().items_center()
-                    .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.explorer.collapsed = !this.explorer.collapsed;
-                        cx.notify();
-                    }))
-                    .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
-                    .child(div().min_w_0().truncate().text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD).text_color(hsla(FG)).child(ws_name)))
+                .child(h_flex().group("explorer-heading").h(px(24.)).flex_none().items_center()
+                    .hover(|s| s.bg(hsla(HOVER_BG)))
+                    .child(h_flex().id("explorer-root").test_support().flex_1().min_w_0().h_full()
+                        .pl_2().pr_1().gap_1().items_center().cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_explorer_create(window, cx);
+                            this.explorer.focused = None;
+                            this.explorer.collapsed = !this.explorer.collapsed;
+                            cx.notify();
+                        }))
+                        .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
+                        .child(div().min_w_0().truncate().text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD).text_color(hsla(FG)).child(ws_name)))
+                    .child(self.render_explorer_actions(cx)))
                 .when(!collapsed, |tree| {
                     let list = uniform_list(
                         "explorer-tree",
-                        self.explorer.rows.len(),
+                        self.explorer.rows.len() + self.explorer.creating.as_ref()
+                            .map_or(0, |edit| edit.extra_rows(&self.explorer.rows)),
                         cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                             range.map(|i| this.render_file_row(i, cx)).collect::<Vec<_>>()
                         }),
                     ).track_scroll(&self.explorer.scroll).h_full();
-                    tree.child(div().relative().flex_1().min_h_0().overflow_hidden()
+                    tree.child(div().id("explorer-body").test_support().relative().flex_1().min_h_0().overflow_hidden()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_explorer_create(true, window, cx);
+                            this.explorer.focused = None;
+                            this.explorer.selected.clear();
+                            this.explorer.anchor = None;
+                            cx.notify();
+                        }))
                         .child(list)
                         .child(div().absolute().top_0().right_0().bottom_0().w(Scrollbar::width())
                             .child(Scrollbar::vertical(&self.explorer.scroll).viewport_from_layout())))
                 });
             let libraries_section = v_flex()
-                .flex_none()
-                .h(px(226.))
-                .border_t_1()
-                .border_color(hsla(BORDER))
+                .id("libraries-section").test_support()
+                .relative()
+                .h(px(self.libraries_height))
+                .min_h(px(SIDEBAR_SECTION_MIN_HEIGHT))
                 .child(
                     h_flex()
-                        .h(px(28.))
+                        .h(px(29.))
+                        .border_t_1()
+                        .border_color(hsla(BORDER))
                         .px_2()
                         .flex_none()
                         .items_center()
@@ -5346,7 +6499,7 @@ impl IdeApp {
                             s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("刷新中"))
                         })
                         .when(!self.refreshing_libraries && self.library_error.is_some() && !self.libraries.is_empty(), |s| {
-                            s.child(div().text_size(px(11.)).text_color(hsla(0xcca700)).child("未更新"))
+                            s.child(div().text_size(px(11.)).text_color(hsla(WARNING_FG)).child("未更新"))
                         })
                         .child(Button::new("libraries-refresh").xsmall().ghost()
                             .icon(svg_icon(ICON_REFRESH, 15., hsla(FG)))
@@ -5366,13 +6519,28 @@ impl IdeApp {
                         .min_h_0()
                         .overflow_hidden()
                         .child(self.render_library_tree(entity, cx)),
+                )
+                .child(
+                    resize_sash(
+                        "sash-libraries", "sash-libraries", SashAxis::Horizontal, true,
+                        self.active_resize == Some(ResizeDrag::LibrariesHeight),
+                        ResizeDrag::LibrariesHeight, entity,
+                    )
+                    .test_support().absolute().top_0().left_0()
+                    .capture_any_mouse_down(|_, window, _| window.prevent_default()),
                 );
             v_flex()
                 .size_full()
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
+                    if *event.drag(cx) == ResizeDrag::LibrariesHeight {
+                        this.on_resize_drag(&ResizeDrag::LibrariesHeight, event, cx);
+                    }
+                }))
                 .child(
                     div()
+                        .id("explorer-section").test_support()
                         .flex_1()
-                        .min_h_0()
+                        .min_h(px(SIDEBAR_SECTION_MIN_HEIGHT))
                         .overflow_hidden()
                         .child(tree),
                 )
@@ -5471,8 +6639,8 @@ impl IdeApp {
                     .cursor_pointer()
                     .rounded_t(px(8.))
                     .when(active, |s| s.bg(hsla(EDITOR_BG)))
-                    .when(selected && !is_active_group, |s| s.bg(hsla(0x2a2d2e)))
-                    .when(!selected, |s| s.hover(|s| s.bg(hsla(0x222222))))
+                    .when(selected && !is_active_group, |s| s.bg(hsla(HOVER_BG)))
+                    .when(!selected, |s| s.hover(|s| s.bg(hsla(TAB_HOVER_BG))))
                     .on_click(move |_, window, cx| {
                         app.update(cx, |this, cx| this.activate_tab(gid, i, window, cx));
                     })
@@ -5529,9 +6697,9 @@ impl IdeApp {
                         div()
                             .text_size(px(13.))
                             .text_color(hsla(if active {
-                                FG_BRIGHT
+                                TAB_ACTIVE_FG
                             } else if selected {
-                                0xbfbfbf
+                                FG
                             } else {
                                 MUTED
                             }))
@@ -5554,7 +6722,7 @@ impl IdeApp {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(hsla(0x3c3c3c)))
+                            .hover(|s| s.bg(hsla(INPUT_HOVER)))
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 closer.update(cx, |this, cx| {
@@ -5614,13 +6782,13 @@ impl IdeApp {
                 let app = entity.clone();
                 icon_action(
                     format!("tab-bar-run-{gid}"),
-                    svg_icon(ICON_PLAY, 16., hsla(0x89d185)),
+                    svg_icon(ICON_PLAY, 16., hsla(SUCCESS_FG)),
                     26.,
                     15.,
-                    hsla(0x89d185),
+                    hsla(SUCCESS_FG),
                     hsla(HOVER_BG),
-                    move |_, window, cx| app.update(cx, |this, cx| this.run_all(window, cx)),
-                )
+                    move |_, window, cx| app.update(cx, |this, cx| this.run_selection(window, cx)),
+                ).test_support()
             };
             let stop_btn = {
                 let app = entity.clone();
@@ -5660,9 +6828,10 @@ impl IdeApp {
                     this.clear_output(cx)
                 }))
                 .separator()
-                .item(menu_item(&e, "SAS 日志", |this, _, cx| {
+                .item(menu_item(&e, "SAS 日志", |this, window, cx| {
                     this.bottom_tab = BottomTab::Log;
                     this.panel_visible = true;
+                    this.log_focus.focus(window, cx);
                     cx.notify();
                 }))
                 .item(menu_item(&e, "结果 (Listing)", |this, _, cx| {
@@ -5851,7 +7020,7 @@ impl IdeApp {
             .items_center()
             .rounded(px(5.))
             .cursor_pointer()
-            .when(is_current, |s| s.bg(hsla(0x2a1715)))
+            .when(is_current, |s| s.bg(hsla(ERROR_BG)))
             .when(!is_current, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
             .on_click(move |_, window, cx| {
                 let root = root.clone();
@@ -5879,7 +7048,7 @@ impl IdeApp {
                                         FontWeight::NORMAL
                                     })
                                     .text_color(hsla(if is_current {
-                                        0xe13015
+                                        ERROR_FG
                                     } else if exists {
                                         FG
                                     } else {
@@ -5893,7 +7062,7 @@ impl IdeApp {
                                         .flex_none()
                                         .px(px(4.))
                                         .rounded(px(3.))
-                                        .bg(hsla(0xe13015))
+                                        .bg(hsla(ERROR_FG))
                                         .text_size(px(9.))
                                         .text_color(hsla(FG_BRIGHT))
                                         .child("当前"),
@@ -5906,7 +7075,7 @@ impl IdeApp {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(10.5))
-                                .text_color(hsla(if !exists { 0xf14c4c } else { MUTED_DIM }))
+                                .text_color(hsla(if !exists { ERROR_FG } else { MUTED_DIM }))
                                 .child(sub),
                         )
                     }),
@@ -6015,14 +7184,14 @@ impl IdeApp {
                     .p_2()
                     .gap_1()
                     .rounded(px(6.))
-                    .bg(hsla(0x3a1d1d))
+                    .bg(hsla(ERROR_BG))
                     .border_1()
-                    .border_color(hsla(0x6b2b2b))
+                    .border_color(hsla(ERROR_FG))
                     .child(
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(0xf48771))
+                            .text_color(hsla(ERROR_FG))
                             .child("projects.json 解析失败"),
                     )
                     .child(
@@ -6037,9 +7206,9 @@ impl IdeApp {
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(4.))
-                            .bg(hsla(0x5a2a2a))
+                            .bg(hsla(ERROR_BG))
                             .cursor_pointer()
-                            .hover(|s| s.bg(hsla(0x6e3333)))
+                            .hover(|s| s.bg(hsla(INPUT_HOVER)))
                             .text_size(px(11.))
                             .text_color(hsla(FG_BRIGHT))
                             .child("编辑 projects.json")
@@ -6235,12 +7404,12 @@ impl IdeApp {
                         .cursor_pointer()
                         .text_size(px(10.5))
                         .when(selected, |s| {
-                            s.bg(hsla(ACCENT)).text_color(hsla(FG_BRIGHT))
+                            s.bg(hsla(ACCENT)).text_color(hsla(ON_ACCENT))
                         })
                         .when(!selected, |s| {
-                            s.bg(hsla(0x2d2d30))
+                            s.bg(hsla(INPUT_BG))
                                 .text_color(hsla(MUTED))
-                                .hover(|s| s.bg(hsla(0x3a3a3d)))
+                                .hover(|s| s.bg(hsla(INPUT_HOVER)))
                         })
                         .on_click(move |_, _, cx| {
                             let tag_c = tag_c.clone();
@@ -6312,13 +7481,13 @@ impl IdeApp {
                 .gap_0p5()
                 .p(px(8.))
                 .rounded(px(5.))
-                .bg(hsla(0x1b2b3a))
+                .bg(hsla(INFO_BG))
                 .border_1()
-                .border_color(hsla(0x2b4b66))
+                .border_color(hsla(INFO_FG))
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(hsla(0x9cdcfe))
+                        .text_color(hsla(LINK))
                         .child(notice.clone()),
                 )
                 .into_any_element()
@@ -6398,20 +7567,20 @@ impl IdeApp {
                 .gap_0p5()
                 .p(px(8.))
                 .rounded(px(5.))
-                .bg(hsla(0x5a1d1d))
+                .bg(hsla(ERROR_BG))
                 .border_1()
-                .border_color(hsla(0xbe1100))
+                .border_color(hsla(ERROR_FG))
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(hsla(0xf48771))
+                        .text_color(hsla(ERROR_FG))
                         .child(short),
                 )
                 .when(error_from_engine, |this| {
                     this.child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(hsla(0xd16969))
+                            .text_color(hsla(ERROR_FG))
                             .child("详细错误已写入底部 SAS 日志"),
                     )
                 })
@@ -6424,7 +7593,7 @@ impl IdeApp {
             .left_0()
             .size_full()
             .occlude()
-            .bg(hsla(0x000000).opacity(0.45))
+            .bg(black().opacity(0.45))
             .child(
                 v_flex()
                     .id("iom-connect-dialog")
@@ -6436,15 +7605,15 @@ impl IdeApp {
                     .gap_2()
                     .p(px(16.))
                     .rounded(px(10.))
-                    .bg(hsla(0x252526))
+                    .bg(hsla(SURFACE))
                     .border_1()
-                    .border_color(hsla(0x454545))
+                    .border_color(hsla(STRONG_BORDER))
                     .on_action(cx.listener(Self::on_escape))
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(svg_icon(ICON_SETTINGS, 16., hsla(0x4fc1ff)))
+                    .child(svg_icon(ICON_SETTINGS, 16., hsla(DATASET_ICON)))
                     .child(
                         div()
                             .flex_1()
@@ -6602,7 +7771,7 @@ impl IdeApp {
             .left_0()
             .size_full()
             .occlude()
-            .bg(hsla(0x000000).opacity(0.45))
+            .bg(black().opacity(0.45))
             .child(
                 v_flex()
                     .id("save-project-dialog")
@@ -6614,15 +7783,15 @@ impl IdeApp {
                     .gap_2()
                     .p(px(16.))
                     .rounded(px(10.))
-                    .bg(hsla(0x252526))
+                    .bg(hsla(SURFACE))
                     .border_1()
-                    .border_color(hsla(0x454545))
+                    .border_color(hsla(STRONG_BORDER))
                     .on_action(cx.listener(Self::on_escape))
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(svg_icon(ICON_PROJECT, 16., hsla(0xdcb67a)))
+                            .child(svg_icon(ICON_PROJECT, 16., hsla(FOLDER_ICON)))
                             .child(
                                 div()
                                     .flex_1()
@@ -6714,6 +7883,75 @@ impl IdeApp {
             .into_any_element()
     }
 
+    fn render_theme_picker(&self, picker: &ThemePicker, cx: &Context<Self>) -> AnyElement {
+        let saved = ColorTheme::lookup(&self.project_settings.color_theme);
+        let mut list = v_flex().gap_0p5();
+        let mut group = "";
+        for choice in picker.matches(cx) {
+            if group != choice.group {
+                group = choice.group;
+                list = list.child(div().px_2().pt_1().text_size(px(11.)).text_color(hsla(MUTED)).child(group));
+            }
+            let palette = choice.resolve(self.appearance);
+            let selected = Some(choice) == picker.selected;
+            list = list.child(
+                h_flex().id(choice.id).test_support().h(px(29.)).items_center().gap_2().px_2()
+                    .rounded(px(4.)).cursor_pointer().border_1().border_color(transparent_black())
+                    .when(selected, |s| s.bg(hsla(SELECTED_BG)).border_color(hsla(ACCENT)))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| this.preview_theme(Some(choice), cx)))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.preview_theme(Some(choice), cx);
+                        this.confirm_theme(window, cx);
+                    }))
+                    .child(div().flex_1().text_color(hsla(FG_BRIGHT)).child(choice.id))
+                    .when(choice == saved, |s| s.child(div().text_size(px(12.)).text_color(hsla(MUTED)).child("当前")))
+                    .child(h_flex().gap_0p5().children([EDITOR_BG, FG, ACCENT, SUCCESS_FG, ERROR_FG].map(|color| {
+                        div().size(px(13.)).rounded(px(2.)).bg(color.color(palette))
+                    }))),
+            );
+        }
+        if picker.selected.is_none() {
+            list = list.child(div().p_2().text_color(hsla(MUTED)).child("没有匹配的颜色主题"));
+        }
+        div().id("theme-backdrop").absolute().top_0().left_0().size_full().occlude()
+            .child(v_flex().id("theme-dialog").test_support().absolute().top(px(42.)).left(relative(0.5))
+                .ml(px(-230.)).w(px(460.)).gap_1().p_2().rounded(px(8.)).shadow_lg()
+                .bg(hsla(SURFACE)).border_1().border_color(hsla(STRONG_BORDER)).text_size(px(13.))
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.close_theme_picker(window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &input::MoveUp, _, cx| this.step_theme(true, cx)))
+                .capture_action(cx.listener(|this, _: &input::MoveDown, _, cx| this.step_theme(false, cx)))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    cx.stop_propagation();
+                    this.close_theme_picker(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &input::IndentInline, _, cx| this.step_theme(false, cx)))
+                .on_action(cx.listener(|this, _: &input::OutdentInline, _, cx| this.step_theme(true, cx)))
+                // 输入框仍可剪切、粘贴和撤销，但不能操作背后的文件和工作台。
+                .on_action(|_: &RunSelection, _, _| {})
+                .on_action(|_: &SaveFile, _, _| {})
+                .on_action(|_: &NewFile, _, _| {})
+                .on_action(|_: &OpenFile, _, _| {})
+                .on_action(|_: &GoToLine, _, _| {})
+                .on_action(|_: &EditorFind, _, _| {})
+                .on_action(|_: &EditorReplace, _, _| {})
+                .on_action(|_: &input::Search, _, _| {})
+                .on_action(|_: &input::Replace, _, _| {})
+                .on_action(|_: &WorkspaceFind, _, _| {})
+                .on_action(|_: &WorkspaceReplace, _, _| {})
+                .child(h_flex().items_center().px_1().pb_1()
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("颜色主题"))
+                    .child(div().text_size(px(12.)).text_color(hsla(MUTED)).child("↑ ↓ 预览    Enter 确认    Esc 还原")))
+                .child(Input::new(&picker.input).small())
+                .child(list)
+                .when_some(picker.error.clone(), |s, error| s.child(div().p_1().text_color(hsla(ERROR_FG)).child(error)))
+            ).into_any_element()
+    }
+
     fn render_project_picker_modal(
         &self,
         entity: &Entity<IdeApp>,
@@ -6772,7 +8010,7 @@ impl IdeApp {
                             FontWeight::NORMAL
                         })
                         .text_color(hsla(if is_current {
-                            0xe13015
+                            ERROR_FG
                         } else if exists {
                             FG_BRIGHT
                         } else {
@@ -6787,7 +8025,7 @@ impl IdeApp {
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(8.))
-                        .bg(hsla(0x2d2d30))
+                        .bg(hsla(INPUT_BG))
                         .text_size(px(10.))
                         .text_color(hsla(MUTED))
                         .child(tag.clone()),
@@ -6800,7 +8038,7 @@ impl IdeApp {
                         .min_w_0()
                         .truncate()
                         .text_size(px(11.))
-                        .text_color(hsla(if exists { MUTED } else { 0xf14c4c }))
+                        .text_color(hsla(if exists { MUTED } else { ERROR_FG }))
                         .child(if exists {
                             entry.root_path.clone()
                         } else {
@@ -6852,7 +8090,7 @@ impl IdeApp {
             .left_0()
             .size_full()
             .occlude()
-            .bg(hsla(0x000000).opacity(0.4))
+            .bg(black().opacity(0.4))
             .child(
                 v_flex()
                     .id("picker-dialog")
@@ -6864,15 +8102,15 @@ impl IdeApp {
                     .gap_2()
                     .p(px(14.))
                     .rounded(px(10.))
-                    .bg(hsla(0x252526))
+                    .bg(hsla(SURFACE))
                     .border_1()
-                    .border_color(hsla(0x454545))
+                    .border_color(hsla(STRONG_BORDER))
                     .on_action(cx.listener(Self::on_escape))
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(svg_icon(ICON_PROJECT, 16., hsla(0xdcb67a)))
+                            .child(svg_icon(ICON_PROJECT, 16., hsla(FOLDER_ICON)))
                             .child(
                                 div()
                                     .text_size(px(13.5))
@@ -6927,7 +8165,7 @@ impl IdeApp {
             .child(
                 div()
                     .text_size(px(18.))
-                    .text_color(hsla(0x5a5a5a))
+                    .text_color(hsla(MUTED_DIM))
                     .child("没有打开的文件"),
             )
             .child(
@@ -6965,7 +8203,7 @@ impl IdeApp {
             .min_h_0()
             .bg(hsla(EDITOR_BG))
             .when(self.accepts_file_drop(), |s| {
-                s.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(hsla(0x243649)))
+                s.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(hsla(INFO_BG)))
             })
             .child(
                 h_flex()
@@ -7101,7 +8339,7 @@ impl IdeApp {
         let line_color = if active {
             hsla(ACCENT)
         } else {
-            hsla(0x000000).opacity(0.)
+            black().opacity(0.)
         };
         let app = entity.clone();
         let root = div()
@@ -7219,6 +8457,134 @@ impl IdeApp {
             .into_any_element()
     }
 
+    // 贴右并预留一行高度，避免遮住第一条匹配；窄侧栏中只压缩输入区。
+    fn render_find(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = &self.find;
+        let results = &panel.results;
+        let editor = matches!(panel.target, Some(FindTarget::Editor(_)));
+        let empty = results.hits.is_empty();
+        let count = if results.error.is_some() {
+            "正则错误".to_string()
+        } else if panel.query.text.is_empty() {
+            String::new()
+        } else if empty {
+            "无结果".to_string()
+        } else {
+            format!("{}/{}{}", results.current + 1, results.hits.len(), if results.limited { "+" } else { "" })
+        };
+        let button = |id: &'static str, title: &'static str| {
+            Button::new(id).ghost().compact().xsmall().w(px(22.)).h(px(22.)).tooltip(title)
+        };
+        let option = |id, title, active, toggle: fn(&mut search::Query)| {
+            button(id, title).selected(active).toggled(active)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    toggle(&mut this.find.query);
+                    this.refresh_find(true, cx);
+                    this.find.input.update(cx, |state, cx| state.focus(w, cx));
+                }))
+        };
+        let options = h_flex().flex_none()
+            .child(option("find-case", "区分大小写", panel.query.match_case, |q| q.match_case = !q.match_case)
+                .icon(IconName::CaseSensitive))
+            .child(option("find-word", "全字匹配", panel.query.whole_word, |q| q.whole_word = !q.whole_word)
+                .icon(IconName::WholeWord))
+            .child(option("find-regex", "使用正则表达式", panel.query.regex, |q| q.regex = !q.regex).label(".*"));
+        let navigation = |previous| {
+            let (id, icon, title) = if previous {
+                ("find-previous", IconName::ArrowUp, "上一个 (Shift+Enter)")
+            } else {
+                ("find-next", IconName::ArrowDown, "下一个 (Enter)")
+            };
+            button(id, title).icon(icon).disabled(empty).on_click(cx.listener(move |this, _, w, cx| {
+                this.step_find(previous, cx);
+                this.find.input.update(cx, |state, cx| state.focus(w, cx));
+            }))
+        };
+        let row = h_flex().w_full().items_center().gap(px(2.))
+            .when(editor, |row| row.child(
+                button("find-toggle", "展开或收起替换 (Ctrl+H)")
+                    .icon(svg_icon(if panel.replace_mode { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }, 14., hsla(FG)))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.find.replace_mode = !this.find.replace_mode;
+                        this.focus_find_input(this.find.replace_mode, w, cx);
+                        cx.notify();
+                    })),
+            ))
+            .child(div().flex_1().min_w_0().child(
+                Input::new(&panel.input).small().w_full().suffix(options),
+            ))
+            .child(div().flex_none().min_w(px(48.)).px_1().text_center().text_size(px(11.5))
+                .text_color(hsla(if empty { ERROR_FG } else { FG })).child(count))
+            .child(navigation(true)).child(navigation(false))
+            .child(button("find-close", "关闭 (Esc)").icon(IconName::Close)
+                .on_click(cx.listener(|this, _, w, cx| this.close_find(w, cx))));
+        let sash = resize_sash(
+            "find-resize", "find-resize", SashAxis::Vertical, true,
+            self.active_resize == Some(ResizeDrag::FindWidth), ResizeDrag::FindWidth, &cx.entity(),
+        )
+        .test_support().absolute().left_0().top_0()
+        .capture_any_mouse_down(|_, window, _| window.prevent_default());
+        let widget = v_flex().id("find-widget").test_support().relative().w_full().max_w(px(panel.width)).min_w_0()
+            .p(px(4.)).pl(px(7.)).gap(px(3.)).rounded_b(px(5.)).bg(hsla(SURFACE))
+            .border_1().border_color(hsla(STRONG_BORDER)).shadow_md()
+            .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_find(w, cx)))
+            .on_action(cx.listener(|this, _: &input::IndentInline, w, cx| this.cycle_find_focus(w, cx)))
+            .on_action(cx.listener(|this, _: &input::OutdentInline, w, cx| this.cycle_find_focus(w, cx)))
+            .child(row)
+            .when(editor && panel.replace_mode, |widget| widget.child(
+                h_flex().w_full().pl(px(24.)).gap_1()
+                    .child(div().flex_1().min_w_0().child(Input::new(&panel.replacement).small().w_full()))
+                    .child(Button::new("replace-next").ghost().xsmall().label("替换").disabled(empty)
+                        .tooltip("替换当前项 (Enter)")
+                        .on_click(cx.listener(|this, _, w, cx| this.replace_find(false, w, cx))))
+                    .child(Button::new("replace-all").ghost().xsmall().label("全部替换")
+                        .disabled(empty || results.limited).tooltip("全部替换 (Ctrl+Enter)")
+                        .on_click(cx.listener(|this, _, w, cx| this.replace_find(true, w, cx)))),
+            ))
+            .when_some(results.error.clone(), |widget, error| widget.child(
+                div().px_1().text_size(px(11.)).text_color(hsla(ERROR_FG)).truncate().child(error),
+            ));
+        // 以当前编辑器分组或日志面板为边界，而不是整个工作区。
+        h_flex().flex_none().w_full().justify_end().pr(px(FIND_RIGHT_MARGIN))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
+                if *event.drag(cx) == ResizeDrag::FindWidth {
+                    this.on_resize_drag(&ResizeDrag::FindWidth, event, cx);
+                }
+            }))
+            .child(widget.child(sash))
+    }
+
+    fn cycle_find_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let replace = self.find.replace_mode && self.find.input.read(cx).focus_handle(cx).is_focused(window);
+        self.focus_find_input(replace, window, cx);
+    }
+
+    fn render_log_goto(&self, cx: &Context<Self>) -> impl IntoElement {
+        let raw = self.goto_input.read(cx).value();
+        let rows = self.log_lines.len();
+        let target = self.log_goto_point(&raw);
+        let invalid = !raw.is_empty() && target.is_none();
+        let hint = if rows == 0 {
+            "暂无日志".to_string()
+        } else if target.is_some_and(|p| self.log_index.position(p.row).is_none()) {
+            "回车取消筛选并跳转".to_string()
+        } else {
+            format!("日志行 1–{rows}")
+        };
+        h_flex().flex_none().w_full().justify_end().pr(px(6.)).child(
+            h_flex().id("log-goto").test_support().w_full().max_w(px(360.)).min_w_0()
+                .gap_1().p(px(4.)).rounded_b(px(5.)).bg(hsla(SURFACE)).border_1()
+                .border_color(hsla(if invalid { ERROR_FG } else { STRONG_BORDER }))
+                .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_goto(w, cx)))
+                .child(div().flex_none().px_1().text_size(px(12.)).child(hint)
+                    .text_color(hsla(if invalid { ERROR_FG } else { FG })))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.goto_input).small().w_full()))
+                .child(Button::new("close-log-goto").ghost().xsmall().compact().icon(IconName::Close)
+                    .tooltip("取消跳转 (Esc)")
+                    .on_click(cx.listener(|this, _, w, cx| this.close_goto(w, cx)))),
+        )
+    }
+
     fn render_editor_pane(
         &self,
         tab: &Tab,
@@ -7246,7 +8612,7 @@ impl IdeApp {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(hsla(0xa9a9a9))
+                    .text_color(hsla(MUTED))
                     .child(ws_name),
             )
             .child(svg_icon(ICON_CHEVRON_RIGHT, 14., hsla(MUTED_DIM)))
@@ -7260,13 +8626,16 @@ impl IdeApp {
 
         let gutter = GutterStyle::default()
             .with_gap(px(16.))
-            .with_line_number_color(hsla(0x858585))
-            .with_active_line_number_color(hsla(0xc6c6c6));
+            .with_line_number_color(hsla(LINE_NUMBER))
+            .with_active_line_number_color(hsla(FG));
 
         let pane = v_flex()
             .size_full()
             .bg(hsla(EDITOR_BG))
             .child(crumbs)
+            .when(is_active_group && self.find.target == Some(FindTarget::Editor(editor.entity_id())), |pane| {
+                pane.child(self.render_find(cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -7282,7 +8651,7 @@ impl IdeApp {
                     ),
             );
 
-        if !(self.goto_open && is_active_group) {
+        if !(matches!(self.goto_target, Some(FindTarget::Editor(_))) && is_active_group) {
             return pane.into_any_element();
         }
 
@@ -7297,9 +8666,9 @@ impl IdeApp {
             .p(px(8.))
             .gap_1p5()
             .rounded(px(8.))
-            .bg(hsla(0x252526))
+            .bg(hsla(SURFACE))
             .border_1()
-            .border_color(hsla(0x454545))
+            .border_color(hsla(STRONG_BORDER))
             .on_action(cx.listener(Self::on_escape))
             .child(
                 h_flex()
@@ -7346,7 +8715,7 @@ impl IdeApp {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(hsla(0xa9a9a9))
+                    .text_color(hsla(MUTED))
                     .child(ws_name.to_string()),
             )
             .child(svg_icon(ICON_CHEVRON_RIGHT, 14., hsla(MUTED_DIM)))
@@ -7358,7 +8727,7 @@ impl IdeApp {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(hsla(0xa9a9a9))
+                            .text_color(hsla(MUTED))
                             .child("数据集"),
                     ),
             )
@@ -7376,7 +8745,7 @@ impl IdeApp {
             .px(px(14.))
             .gap_3()
             .items_center()
-            .bg(hsla(0x1b1b1b))
+            .bg(hsla(CHROME_BG))
             .border_t_1()
             .border_b_1()
             .border_color(hsla(BORDER));
@@ -7406,7 +8775,7 @@ impl IdeApp {
                 info_bar = info_bar.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(hsla(0xcca700))
+                        .text_color(hsla(WARNING_FG))
                         .child(format!("仅加载前 {loaded} 行")),
                 );
             }
@@ -7439,7 +8808,7 @@ impl IdeApp {
                 .child(
                     div()
                         .text_size(px(13.))
-                        .text_color(hsla(0xf14c4c))
+                        .text_color(hsla(ERROR_FG))
                         .child("无法打开数据集"),
                 )
                 .child(
@@ -7478,18 +8847,71 @@ impl IdeApp {
             .into_any_element()
     }
 
-    // ---------- 日志选区 ----------
+    // ---------- 日志筛选与选区 ----------
+    fn toggle_log_filter(&mut self, kind: LogKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.bottom_tab = BottomTab::Log;
+        self.cancel_goto();
+        self.log_index.filter = (self.log_index.filter != Some(kind)).then_some(kind);
+        self.log_scroll = UniformListScrollHandle::new();
+        self.log_jump = None;
+        let start = self.log_start();
+        self.log_selection = LogSelection { anchor: start, head: start, ..Default::default() };
+        if self.find.target == Some(FindTarget::Log) {
+            self.refresh_find(true, cx);
+        }
+        self.log_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn log_gutter(&self) -> f32 {
+        if self.log_index.filter.is_some() || self.log_jump.is_some()
+            || self.goto_target == Some(FindTarget::Log) || self.find.target == Some(FindTarget::Log)
+        {
+            let digits = self.log_lines.len().max(1).ilog10() + 1;
+            12. + digits.max(3) as f32 * 8.
+        } else { 0. }
+    }
+
+    fn active_log_point(&self) -> Option<LogPoint> {
+        if self.find.target == Some(FindTarget::Log) {
+            self.find.results.active().map(|h| LogPoint { row: h.line, byte: h.range.start })
+        } else {
+            self.log_preview.or(self.log_jump)
+        }
+    }
+
+    fn log_layout(text: &str, window: &Window, cx: &App) -> ShapedLine {
+        let run = TextRun {
+            len: text.len(),
+            font: font(cx.theme().mono_font_family.clone()),
+            ..Default::default()
+        };
+        window.text_system().shape_line(text.to_owned().into(), px(LOG_FONT_SIZE), &[run], None)
+    }
+
+    // 超长行只平移当前命中所在行，命中测试使用同一个偏移，不截断原始日志。
+    fn log_shift(&self, row: usize, window: &Window, cx: &App) -> Pixels {
+        let Some(point) = self.active_log_point().filter(|p| p.row == row && p.byte > 0) else { return px(0.) };
+        let width = self.log_scroll.0.borrow().base_handle.bounds().size.width
+            - px(2. * LOG_PADDING + self.log_gutter()) - Scrollbar::width();
+        let layout = Self::log_layout(&self.log_lines[row].text, window, cx);
+        let start = layout.x_for_index(point.byte);
+        let end = if self.find.target == Some(FindTarget::Log) {
+            layout.x_for_index(self.find.results.active().unwrap().range.end)
+        } else { start + px(12.) };
+        if end > width { (start - width * 0.25).max(px(0.)) } else { px(0.) }
+    }
+
     fn log_point(&self, pos: Point<Pixels>, window: &Window, cx: &App) -> LogPoint {
         let scroll = &self.log_scroll.0.borrow().base_handle;
         let bounds = scroll.bounds();
         // 滚轮已修改 offset，但列表要到下一次布局才会限制滚动范围。
         let top = (-scroll.offset().y).clamp(px(0.), scroll.max_offset().y);
         let y = (pos.y - bounds.top()).clamp(px(0.), (bounds.size.height - px(0.1)).max(px(0.)));
-        let row = (f32::from(top + y) / LOG_ROW_HEIGHT).floor() as usize;
-        let Some(line) = self.log_lines.get(row) else {
-            return self.log_end();
-        };
-        let x = pos.x - bounds.left() - px(LOG_PADDING);
+        let position = (f32::from(top + y) / LOG_ROW_HEIGHT).floor() as usize;
+        let Some(row) = self.log_index.row(position) else { return self.log_end() };
+        let line = &self.log_lines[row];
+        let x = pos.x - bounds.left() - px(LOG_PADDING + self.log_gutter());
         // 拖出上下边缘时优先选到行首或行尾，不受左右内边距影响。
         let byte = if pos.y < bounds.top() {
             0
@@ -7499,29 +8921,27 @@ impl IdeApp {
             0
         } else {
             // 与可见行使用同一字体排版，不能用固定列宽推算中文的字节偏移。
-            let run = TextRun {
-                len: line.text.len(),
-                font: font(cx.theme().mono_font_family.clone()),
-                ..Default::default()
-            };
-            let layout = window.text_system().shape_line(
-                line.text.clone().into(), px(LOG_FONT_SIZE), &[run], None,
-            );
+            let layout = Self::log_layout(&line.text, window, cx);
+            let x = x + self.log_shift(row, window, cx);
             line.text.floor_char_boundary(layout.closest_index_for_x(x))
         };
         LogPoint { row, byte }
     }
 
+    fn log_start(&self) -> LogPoint {
+        LogPoint { row: self.log_index.row(0).unwrap_or(0), byte: 0 }
+    }
+
     fn log_end(&self) -> LogPoint {
-        LogPoint {
-            row: self.log_lines.len().saturating_sub(1),
-            byte: self.log_lines.last().map_or(0, |line| line.text.len()),
-        }
+        let Some(row) = self.log_index.row(self.log_index.len().saturating_sub(1)) else {
+            return LogPoint::default();
+        };
+        LogPoint { row, byte: self.log_lines[row].text.len() }
     }
 
     fn start_log_selection(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let bounds = self.log_scroll.0.borrow().base_handle.bounds();
-        if self.log_lines.is_empty() || event.position.x >= bounds.right() - Scrollbar::width() {
+        if self.log_index.len() == 0 || event.position.x >= bounds.right() - Scrollbar::width() {
             return;
         }
         let point = self.log_point(event.position, window, cx);
@@ -7621,6 +9041,7 @@ impl IdeApp {
             let drag_label = label.clone();
             h_flex()
                 .id(id)
+                .test_support()
                 .h_full()
                 .px_2()
                 .items_center()
@@ -7630,9 +9051,14 @@ impl IdeApp {
                 .border_b_1()
                 .border_color(hsla(if selected { ACCENT } else { CHROME_BG }))
                 .when(!selected, |s| s.hover(|s| s.text_color(hsla(FG))))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     app.update(cx, |this, cx| {
                         this.bottom_tab = target;
+                        if target == BottomTab::Log {
+                            this.log_focus.focus(window, cx);
+                        } else {
+                            this.focus_active_editor(window, cx);
+                        }
                         cx.notify();
                     });
                 })
@@ -7644,40 +9070,25 @@ impl IdeApp {
         };
 
         let mut header_right: Vec<AnyElement> = Vec::new();
-        if self.summary.errors > 0 {
+        for (id, kind, label, count, color) in [
+            ("log-filter-error", LogKind::Error, "错误", self.log_index.errors.len(), ERROR_FG),
+            ("log-filter-warning", LogKind::Warning, "警告", self.log_index.warnings.len(), WARNING_FG),
+            ("log-filter-note", LogKind::Note, "NOTE", self.log_index.notes.len(), INFO_FG),
+        ] {
+            if count == 0 { continue; }
+            let active = self.log_index.filter == Some(kind);
             header_right.push(
-                div()
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(hsla(0xf14c4c))
-                    .child(format!("错误 {}", self.summary.errors))
+                h_flex().id(id).test_support().flex_none().h(px(22.)).px(px(6.))
+                    .rounded(px(4.)).cursor_pointer().whitespace_nowrap()
+                    .text_size(px(11.5)).text_color(hsla(color))
+                    .when(active, |s| s.bg(hsla(color).opacity(0.18)).border_1().border_color(hsla(color)))
+                    .hover(move |s| s.bg(hsla(color).opacity(if active { 0.28 } else { 0.12 })))
+                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_log_filter(kind, window, cx)))
+                    .child(format!("{label} {count}"))
                     .into_any_element(),
             );
         }
-        if self.summary.warnings > 0 {
-            header_right.push(
-                div()
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(hsla(0xcca700))
-                    .child(format!("警告 {}", self.summary.warnings))
-                    .into_any_element(),
-            );
-        }
-        if self.summary.notes > 0 {
-            header_right.push(
-                div()
-                    .px(px(6.))
-                    .rounded(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(hsla(0x3794ff))
-                    .child(format!("NOTE {}", self.summary.notes))
-                    .into_any_element(),
-            );
-        }
-        if let Some(ms) = self.last_elapsed_ms {
+        if self.panel_dock == DockTarget::Bottom && let Some(ms) = self.last_elapsed_ms {
             header_right.push(
                 div()
                     .px(px(6.))
@@ -7687,22 +9098,6 @@ impl IdeApp {
                     .into_any_element(),
             );
         }
-        let export_log_btn = {
-            let app = entity.clone();
-            Button::new("btn-export-log")
-                .ghost()
-                .label("导出")
-                .h(px(24.))
-                .px_2()
-                .rounded(px(5.))
-                .text_size(px(12.))
-                .text_color(hsla(MUTED))
-                .disabled(self.log_lines.is_empty())
-                .on_click(move |_, window, cx| {
-                    app.update(cx, |this, cx| this.export_log_dialog(window, cx));
-                })
-        };
-
         let clear_btn = {
             let app = entity.clone();
             Button::new("btn-clear-output")
@@ -7778,12 +9173,11 @@ impl IdeApp {
             .child(div().flex_1());
         if self.bottom_tab != BottomTab::Datasets {
             if self.panel_dock == DockTarget::Bottom {
-                panel_header = panel_header.children(header_right);
+                panel_header = panel_header.children(std::mem::take(&mut header_right));
             }
-            if self.bottom_tab == BottomTab::Log {
-                panel_header = panel_header.child(export_log_btn);
+            if self.bottom_tab == BottomTab::Listing {
+                panel_header = panel_header.child(clear_btn);
             }
-            panel_header = panel_header.child(clear_btn);
         }
 
         let panel_content: AnyElement = match self.bottom_tab {
@@ -7797,11 +9191,11 @@ impl IdeApp {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(hsla(MUTED_DIM))
-                                .child("尚无日志输出。按 F8 运行程序，SAS 日志将显示在这里。"),
+                                .child("尚无日志输出。按 F3 运行程序，SAS 日志将显示在这里。"),
                         )
                         .into_any_element()
                 } else {
-                    let log_count = self.log_lines.len();
+                    let log_count = self.log_index.len();
                     div()
                         .relative()
                         .size_full()
@@ -7811,25 +9205,28 @@ impl IdeApp {
                                 "log-lines",
                                 log_count,
                                 cx.processor(
-                                    move |this, range: std::ops::Range<usize>, _window, cx| {
+                                    move |this, range: std::ops::Range<usize>, window, cx| {
                                         let mono = cx.theme().mono_font_family.clone();
-                                        let mut items: Vec<AnyElement> =
-                                            Vec::with_capacity(range.len());
-                                        for ix in range {
-                                            let Some(line) = this.log_lines.get(ix) else {
-                                                continue;
-                                            };
+                                        let gutter = this.log_gutter();
+                                        let active = this.active_log_point();
+                                        let find = (this.find.target == Some(FindTarget::Log)).then_some(&this.find.results);
+                                        let mut items: Vec<AnyElement> = Vec::with_capacity(range.len());
+                                        for position in range {
+                                            let Some(ix) = this.log_index.row(position) else { continue };
+                                            let line = &this.log_lines[ix];
                                             let color = match line.kind {
-                                                LogKind::Error => hsla(0xf14c4c),
-                                                LogKind::Warning => hsla(0xcca700),
-                                                LogKind::Note => hsla(0x3794ff),
+                                                LogKind::Error => hsla(ERROR_FG),
+                                                LogKind::Warning => hsla(WARNING_FG),
+                                                LogKind::Note => hsla(INFO_FG),
                                                 LogKind::Statement => hsla(FG).opacity(0.72),
-                                                LogKind::Separator => hsla(0x6e7681),
+                                                LogKind::Separator => hsla(MUTED_DIM),
                                                 LogKind::Normal => hsla(FG),
                                             };
                                             let text = this.log_selection.styled_line(
-                                                ix, &line.text, cx.theme().selection,
+                                                ix, &line.text, cx.theme().selection, find,
                                             );
+                                            let current = active.is_some_and(|p| p.row == ix);
+                                            let shift = this.log_shift(ix, window, cx);
                                             items.push(
                                                 h_flex()
                                                     .w_full()
@@ -7837,14 +9234,18 @@ impl IdeApp {
                                                     .px(px(LOG_PADDING))
                                                     .items_center()
                                                     .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .font_family(mono.clone())
-                                                            .text_size(px(LOG_FONT_SIZE))
-                                                            .text_color(color)
-                                                            .whitespace_nowrap()
-                                                            .child(text),
-                                                    )
+                                                    .when(current, |row| row.bg(hsla(INFO_BG)))
+                                                    .when(gutter > 0., |row| row.child(
+                                                        div().flex_none().w(px(gutter)).pr(px(12.)).text_right()
+                                                            .font_family(mono.clone()).text_size(px(11.5))
+                                                            .text_color(hsla(if current { FG_BRIGHT } else { MUTED_DIM }))
+                                                            .child((ix + 1).to_string()),
+                                                    ))
+                                                    .child(div().flex_1().min_w_0().overflow_hidden().child(
+                                                        div().ml(-shift).font_family(mono.clone())
+                                                            .text_size(px(LOG_FONT_SIZE)).text_color(color)
+                                                            .whitespace_nowrap().child(text),
+                                                    ))
                                                     .into_any_element(),
                                             );
                                         }
@@ -7950,7 +9351,7 @@ impl IdeApp {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(hsla(MUTED_DIM))
-                                .child("尚无数据集。按 F8 运行程序后，创建的数据集将显示在这里，点击即可打开数据表。"),
+                                .child("尚无数据集。按 F3 运行程序后，创建的数据集将显示在这里，点击即可打开数据表。"),
                         )
                         .into_any_element()
                 } else {
@@ -8005,9 +9406,9 @@ impl IdeApp {
                                                             div()
                                                                 .px(px(5.))
                                                                 .rounded(px(3.))
-                                                                .bg(hsla(0x1f3a2a))
+                                                                .bg(hsla(SUCCESS_BG))
                                                                 .text_size(px(10.5))
-                                                                .text_color(hsla(0x89d185))
+                                                                .text_color(hsla(SUCCESS_FG))
                                                                 .child("本次"),
                                                         )
                                                     })
@@ -8052,7 +9453,7 @@ impl IdeApp {
                 .flex_none()
                 .bg(hsla(CHROME_BG))
                 .border_t_1()
-                .border_color(hsla(BORDER)),
+                .border_color(hsla(PANEL_BORDER)),
             DockTarget::Left => v_flex()
                 .relative()
                 .w(px(self.panel_width))
@@ -8060,7 +9461,7 @@ impl IdeApp {
                 .flex_none()
                 .bg(hsla(CHROME_BG))
                 .border_r_1()
-                .border_color(hsla(BORDER)),
+                .border_color(hsla(PANEL_BORDER)),
             DockTarget::Right => v_flex()
                 .relative()
                 .w(px(self.panel_width))
@@ -8068,7 +9469,7 @@ impl IdeApp {
                 .flex_none()
                 .bg(hsla(CHROME_BG))
                 .border_l_1()
-                .border_color(hsla(BORDER)),
+                .border_color(hsla(PANEL_BORDER)),
         };
         let sash = match self.panel_dock {
             DockTarget::Bottom => resize_sash(
@@ -8110,25 +9511,31 @@ impl IdeApp {
         };
         let log_focus = self.log_focus.clone();
         root.child(panel_header)
-            .child(
-                div()
+            .when(self.bottom_tab == BottomTab::Log && !header_right.is_empty(), |panel| {
+                panel.child(h_flex().flex_none().flex_wrap().gap_1().px_2().py_1().children(header_right))
+            })
+            .when(self.find.target == Some(FindTarget::Log), |panel| panel.child(self.render_find(cx)))
+            .when(self.goto_target == Some(FindTarget::Log), |panel| panel.child(self.render_log_goto(cx)))
+            .child({
+                let panel = div()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
                     .track_focus(&self.log_focus)
                     .key_context("LogPanel")
-                    .when(self.bottom_tab == BottomTab::Log && !self.log_lines.is_empty(), |panel| {
+                    .when(self.bottom_tab == BottomTab::Log && self.log_index.len() > 0, |panel| {
                         panel
                             .on_action(cx.listener(|this, _: &input::SelectAll, _, cx| {
                                 this.log_selection = LogSelection {
+                                    anchor: this.log_start(),
                                     head: this.log_end(),
                                     ..Default::default()
                                 };
                                 cx.notify();
                             }))
                             .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
-                                let text = this.log_selection.text(&this.log_lines);
+                                let text = this.log_selection.text(&this.log_lines, &this.log_index);
                                 if !text.is_empty() {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                                 }
@@ -8137,8 +9544,24 @@ impl IdeApp {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         log_focus.focus(window, cx);
                     })
-                    .child(panel_content),
-            )
+                    .child(panel_content);
+                if self.bottom_tab == BottomTab::Log {
+                    let app = entity.clone();
+                    panel.id("log-panel").test_support().context_menu(move |menu, _, cx| {
+                        let log = app.read(cx);
+                        let empty = log.log_lines.is_empty();
+                        let selection = &log.log_selection;
+                        menu.action_context(log.log_focus.clone())
+                            .menu_with_disabled("复制", Box::new(input::Copy), selection.anchor == selection.head)
+                            .menu_with_disabled("全选", Box::new(input::SelectAll), log.log_index.len() == 0)
+                            .separator()
+                            .item(menu_item(&app, "清除日志", |this, _, cx| this.clear_log(cx)).disabled(empty))
+                            .item(menu_item(&app, "导出日志…", Self::export_log_dialog).disabled(empty))
+                    }).into_any_element()
+                } else {
+                    panel.into_any_element()
+                }
+            })
             .child(sash)
             .into_any_element()
     }
@@ -8201,7 +9624,7 @@ impl IdeApp {
             .border_t_1()
             .border_color(hsla(BORDER))
             .text_size(px(12.))
-            .text_color(hsla(FG))
+            .text_color(hsla(STATUS_FG))
             .child(
                 h_flex()
                     .id("status-connection")
@@ -8242,7 +9665,7 @@ impl IdeApp {
             .child(
                 div()
                     .text_color(hsla(MUTED_DIM))
-                    .child("F8 运行 · Ctrl+F 查找 · Ctrl+H 替换 · Ctrl+G 跳转到行 · Ctrl+S 保存"),
+                    .child("F3 运行 · Ctrl+F 编辑器/日志查找 · Ctrl+H 替换 · Ctrl+G 跳转到行 · Ctrl+S 保存"),
             )
             .child(position)
             .child(div().child("空格: 4"))
@@ -8261,14 +9684,20 @@ impl IdeApp {
 
 impl Render for IdeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.find.target.is_some_and(|t| !self.target_visible(t)) {
+            self.find.reset(cx);
+        }
+        if self.goto_target.is_some_and(|t| !self.target_visible(t)) {
+            self.cancel_goto();
+        }
         self.update_log_drag(window, cx);
         let entity = cx.entity();
 
         let (status_color, _) = match &self.status {
-            EngineStatus::Connecting => (hsla(0xcca700), "连接中"),
-            EngineStatus::Ready => (hsla(0x89d185), "就绪"),
-            EngineStatus::Running => (hsla(0x3794ff), "运行中"),
-            EngineStatus::Failed(_) => (hsla(0xf14c4c), "未连接"),
+            EngineStatus::Connecting => (hsla(WARNING_FG), "连接中"),
+            EngineStatus::Ready => (hsla(SUCCESS_FG), "就绪"),
+            EngineStatus::Running => (hsla(INFO_FG), "运行中"),
+            EngineStatus::Failed(_) => (hsla(ERROR_FG), "未连接"),
         };
 
         if !cx.has_active_drag() {
@@ -8333,7 +9762,9 @@ impl Render for IdeApp {
                  _window: &mut Window,
                  cx: &mut Context<IdeApp>| {
                     let drag = *event.drag(&**cx);
-                    this.on_resize_drag(&drag, event, cx);
+                    if !matches!(drag, ResizeDrag::FindWidth | ResizeDrag::LibrariesHeight) {
+                        this.on_resize_drag(&drag, event, cx);
+                    }
                 },
             ))
             .on_drag_move(cx.listener(
@@ -8424,13 +9855,9 @@ impl Render for IdeApp {
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_file_mouse_up_out))
             .on_drop(cx.listener(Self::on_file_drop))
-            .on_action(
-                cx.listener(
-                    |this: &mut IdeApp, _: &RunAll, window: &mut Window, cx: &mut Context<IdeApp>| {
-                        this.run_all(window, cx);
-                    },
-                ),
-            )
+            .on_action(cx.listener(|this, _: &SelectColorTheme, window, cx| {
+                this.open_theme_picker(window.focused(cx), window, cx);
+            }))
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp,
@@ -8481,13 +9908,16 @@ impl Render for IdeApp {
                     },
                 ),
             )
+            // GPUI 输入框优先匹配自身的快捷键；与菜单和全局动作共用入口。
+            .on_action(cx.listener(|this, _: &input::Search, w, cx| this.open_find(false, w, cx)))
+            .on_action(cx.listener(|this, _: &input::Replace, w, cx| this.open_find(true, w, cx)))
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp,
                      _: &EditorFind,
                      window: &mut Window,
                      cx: &mut Context<IdeApp>| {
-                        this.open_editor_search(false, window, cx);
+                        this.open_find(false, window, cx);
                     },
                 ),
             )
@@ -8497,7 +9927,7 @@ impl Render for IdeApp {
                      _: &EditorReplace,
                      window: &mut Window,
                      cx: &mut Context<IdeApp>| {
-                        this.open_editor_search(true, window, cx);
+                        this.open_find(true, window, cx);
                     },
                 ),
             )
@@ -8536,6 +9966,9 @@ impl Render for IdeApp {
         if self.picker_open {
             root = root.child(self.render_project_picker_modal(&entity, cx));
         }
+        if let Some(picker) = &self.theme_picker {
+            root = root.child(self.render_theme_picker(picker, cx));
+        }
         if self.iom_open {
             root = root.child(self.render_iom_connect_modal(&entity, cx));
         }
@@ -8548,12 +9981,12 @@ impl Render for IdeApp {
 
 #[cfg(test)]
 mod search_tests {
-    use super::{ActivityView, IdeApp, LibMembers};
+    use super::{ActivityView, FindTarget, IdeApp, LibMembers};
     use crate::sas::engine::{Command, DatasetInfo, EngineEvent, EngineHandle, LibraryInfo};
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton,
+        AppContext, Bounds, ElementId, Entity, ExternalPaths, FileDropEvent, Focusable, Modifiers, MouseButton,
         Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
     };
     use std::{fs, path::Path};
@@ -8590,6 +10023,8 @@ mod search_tests {
         let bounds = cx.update(|w, cx| {
             view.update(cx, |app, cx| {
                 app.log_lines = super::parse_log(&lines.join("\n")).0;
+                app.log_index = super::LogIndex::default();
+                app.log_index.append(&app.log_lines);
                 cx.notify();
             });
             w.render_frame(cx);
@@ -8617,6 +10052,886 @@ mod search_tests {
         })
     }
 
+    #[test]
+    fn local_find_utf8_options_and_incremental_results() {
+        let mut lines = super::parse_log("错误 ERROR error errors\n\n错误 ERROR_1").0;
+        let mut query = super::search::Query { text: "error".into(), ..Default::default() };
+        for (case, word, n) in [(false, false, 4), (true, false, 2), (false, true, 2), (true, true, 1)] {
+            query.match_case = case;
+            query.whole_word = word;
+            let mut results = super::FindResults::compile(&query);
+            results.append_log(&lines, &super::LogIndex::default());
+            assert_eq!(results.hits.len(), n);
+        }
+        query.regex = true;
+        query.whole_word = false;
+        query.text = "错误|ERROR_\\d".into();
+        let mut results = super::FindResults::compile(&query);
+        results.append_log(&lines, &super::LogIndex::default());
+        assert_eq!(results.hits.len(), 3);
+        results.step(true);
+        let hit = results.active().unwrap();
+        assert_eq!(hit.line, 2);
+        assert_eq!(&lines[hit.line].text[hit.range.clone()], "ERROR_1");
+        lines.extend(super::parse_log("错误错误").0);
+        results.append_log(&lines, &super::LogIndex::default());
+        assert_eq!((results.current, results.hits.len()), (2, 5));
+        results.seek(3, "错误".len());
+        assert_eq!(results.current, 4);
+        results.step(false);
+        assert_eq!(results.current, 0);
+        query.text = "[".into();
+        assert!(super::FindResults::compile(&query).error.is_some());
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.press(key, cx);
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+    }
+
+    fn theme_shortcut(cx: &mut VisualTestContext) {
+        press(cx, "ctrl-k");
+        press(cx, "ctrl-t");
+        bounds(cx, "theme-dialog");
+    }
+
+    #[test]
+    fn theme_defaults_system_and_settings() {
+        use super::{ColorTheme, Palette, WindowAppearance};
+        use crate::projects::{load_settings, save_color_theme};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"groupList":false,"custom":{"a":42}}"#).unwrap();
+        assert_eq!(load_settings(&file).unwrap().color_theme, "Dark Modern");
+        assert_eq!(ColorTheme::lookup("unknown").palette, Some(Palette::Dark));
+        let system = ColorTheme::lookup(" system ");
+        assert_eq!(system.resolve(WindowAppearance::Dark), Palette::Dark);
+        assert_eq!(system.resolve(WindowAppearance::Light), Palette::Light);
+        for theme in super::THEMES {
+            let text = save_color_theme(&file, theme.id).unwrap();
+            let settings = load_settings(&file).unwrap();
+            assert_eq!(settings.color_theme, theme.id);
+            assert!(!settings.group_list);
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(json["custom"]["a"], 42);
+            assert_eq!(json["workbench.colorTheme"], theme.id);
+        }
+        fs::write(&file, "{invalid").unwrap();
+        assert!(save_color_theme(&file, "One Dark").is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "{invalid");
+    }
+
+    #[gpui_kit::test]
+    fn theme_one_dark_pro_preview_and_save(cx: &mut TestAppContext) {
+        use gpui_kit::component::ActiveTheme as _;
+        use super::{FontStyle, Hsla, rgb, rgba};
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        crate::projects::save_color_theme(&settings, "One Dark").unwrap();
+        fs::write(dir.path().join("test.sas"), "/* sample */\ndata test; x = &n; run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.focus_active_editor(w, cx)));
+        theme_shortcut(cx);
+        cx.simulate_input("pro");
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).current_theme().id, "One Dark Pro");
+            let theme = cx.theme();
+            assert_eq!(theme.title_bar, Hsla::from(rgb(0x282c34)));
+            assert_eq!(theme.sidebar, Hsla::from(rgb(0x21252b)));
+            assert_eq!(theme.table, Hsla::from(rgb(0x282c34)));
+            assert_eq!(theme.input, Hsla::from(rgb(0x1d1f23)));
+            assert_eq!(theme.caret, Hsla::from(rgb(0x528bff)));
+            assert_eq!(theme.selection, Hsla::from(rgba(0x67769660)));
+            let style = &theme.highlight_theme.style;
+            assert_eq!(style.editor_active_line, Some(rgb(0x2c313c).into()));
+            assert_eq!(style.editor_line_number, Some(rgb(0x495162).into()));
+            assert_eq!(style.syntax.style("comment").unwrap().font_style, Some(FontStyle::Italic));
+            for (name, color) in [
+                ("keyword", 0xc678dd), ("comment", 0x7f848e), ("string", 0x98c379),
+                ("number", 0xd19a66), ("function", 0x61afef), ("type", 0xe5c07b),
+                ("variable", 0xe06c75), ("variable.special", 0xd19a66), ("preproc", 0xd19a66),
+            ] {
+                assert_eq!(style.syntax.style(name).unwrap().color, Some(rgb(color).into()), "{name}");
+            }
+        });
+        press(cx, "escape");
+        assert_eq!(crate::projects::load_settings(&settings).unwrap().color_theme, "One Dark");
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).current_theme().id, "One Dark");
+            assert!(cx.theme().highlight_theme.style.syntax.style("comment").unwrap().font_style.is_none());
+        });
+        theme_shortcut(cx);
+        cx.update(|w, cx| w.click("One Dark Pro", cx));
+        assert_eq!(crate::projects::load_settings(&settings).unwrap().color_theme, "One Dark Pro");
+    }
+
+    #[gpui_kit::test]
+    fn theme_keyboard_preview_keeps_editor_and_find(cx: &mut TestAppContext) {
+        use super::{ACTIVE_PALETTE, Palette};
+        use gpui_kit::component::ActiveTheme as _;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        fs::write(dir.path().join("test.sas"), "run;\nrun;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.focus_active_editor(w, cx);
+            app.active_tab().unwrap().editor().unwrap().clone()
+        }));
+        press(cx, "ctrl-a");
+        cx.simulate_input("data test;\nrun;\nrun;");
+        press(cx, "ctrl-f");
+        cx.simulate_input("run");
+        press(cx, "enter");
+        let keyword = cx.update(|_, cx| cx.theme().highlight_theme.style.syntax.style("keyword").unwrap().color);
+        theme_shortcut(cx);
+        press(cx, "tab");
+        assert_eq!(ACTIVE_PALETTE.get(), Palette::OneDark);
+        press(cx, "shift-tab");
+        assert_eq!(ACTIVE_PALETTE.get(), Palette::Dark);
+        press(cx, "f3");
+        press(cx, "ctrl-s");
+        assert!(commands.try_recv().is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("test.sas")).unwrap(), "run;\nrun;");
+        press(cx, "up");
+        cx.update(|_, cx| {
+            assert_eq!(ACTIVE_PALETTE.get(), Palette::Solarized);
+            assert_ne!(cx.theme().highlight_theme.style.syntax.style("keyword").unwrap().color, keyword);
+            assert_eq!(cx.theme().table, super::EDITOR_BG.color(Palette::Solarized));
+            assert_eq!(cx.theme().sidebar, super::CHROME_BG.color(Palette::Solarized));
+            assert_eq!(cx.theme().danger, super::ERROR_FG.color(Palette::Solarized));
+            assert_eq!(view.read(cx).find.results.current, 1);
+            assert_eq!(editor.read(cx).selected_range(), 16..19);
+        });
+        cx.simulate_input("不存在");
+        press(cx, "enter");
+        cx.update(|_, cx| assert!(view.read(cx).theme_picker.as_ref().unwrap().selected.is_none()));
+        press(cx, "ctrl-a");
+        cx.simulate_input("高对比度");
+        press(cx, "down");
+        cx.update(|_, _| assert_eq!(ACTIVE_PALETTE.get(), Palette::ContrastLight));
+        press(cx, "escape");
+        assert!(!settings.exists());
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(ACTIVE_PALETTE.get(), Palette::Dark);
+            assert!(app.theme_picker.is_none() && app.find.input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(app.find.current_mark.as_ref().unwrap().get_ranges(cx), [16..19]);
+        });
+        theme_shortcut(cx);
+        cx.simulate_input("one DARK");
+        press(cx, "enter");
+        assert_eq!(crate::projects::load_settings(&settings).unwrap().color_theme, "One Dark");
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(ACTIVE_PALETTE.get(), Palette::OneDark);
+            assert!(app.active_tab().unwrap().dirty);
+            assert_eq!(editor.read(cx).value().to_string(), "data test;\nrun;\nrun;");
+            assert_eq!(editor.read(cx).selected_range(), 16..19);
+            assert!(app.find.input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(app.find.results.current, 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn theme_menus_hover_click_and_cancel(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let original = crate::projects::save_color_theme(&settings, "Solarized Light").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (area, lines) = log_fixture(&view, cx);
+        cx.simulate_click(area.center(), Modifiers::default());
+        let menu = |cx: &mut VisualTestContext, id: &'static str, index: usize| {
+            cx.update(|w, cx| { w.render_frame(cx); w.click(id, cx); });
+            cx.update(|w, cx| { w.render_frame(cx); w.within("popup-menu").click(index, cx); });
+            bounds(cx, "theme-dialog");
+            cx.update(|w, cx| {
+                let picker = view.read(cx).theme_picker.as_ref().unwrap();
+                assert!(picker.input.read(cx).focus_handle(cx).is_focused(w));
+            });
+        };
+        menu(cx, "activity-settings", 0);
+        let row = bounds(cx, "One Dark");
+        cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+        cx.update(|_, cx| assert_eq!(view.read(cx).current_theme().id, "One Dark"));
+        cx.simulate_click(point(px(30.), px(80.)), Modifiers::default());
+        cx.update(|w, cx| {
+            assert_eq!(super::ACTIVE_PALETTE.get(), super::Palette::Solarized);
+            assert!(view.read(cx).theme_picker.is_none() && view.read(cx).log_focus.is_focused(w));
+        });
+        assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+        menu(cx, "menu-view", 12);
+        cx.update(|w, cx| w.click("Light Modern", cx));
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(app.theme_picker.is_none() && app.log_focus.is_focused(w));
+            assert_eq!(app.log_lines.len(), lines.len());
+            assert_eq!(app.log_lines[0].text, lines[0]);
+        });
+        assert_eq!(crate::projects::load_settings(&settings).unwrap().color_theme, "Light Modern");
+    }
+
+    #[gpui_kit::test]
+    fn theme_system_changes_keep_dataset_and_preview(cx: &mut TestAppContext) {
+        use super::{ACTIVE_PALETTE, Palette, TabContent, WindowAppearance};
+        let dir = tempfile::tempdir().unwrap();
+        crate::projects::save_color_theme(&dir.path().join("settings.json"), "System").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let table = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.open_dataset(DatasetInfo {
+                lib: "WORK".into(), name: "TEST".into(), nobs: 1, nvar: 1, ..Default::default()
+            }, w, cx);
+            app.on_engine_event(EngineEvent::DatasetLoaded {
+                lib: "WORK".into(), name: "TEST".into(),
+                result: Ok(super::DatasetPayload {
+                    columns: vec!["ID".into()], rows: vec![vec!["0001".into()]],
+                }),
+            }, w, cx);
+            app.update_appearance(WindowAppearance::Light, cx);
+            assert_eq!(ACTIVE_PALETTE.get(), Palette::Light);
+            let TabContent::Dataset { table, .. } = &app.active_tab().unwrap().content else { panic!() };
+            table.clone()
+        }));
+        theme_shortcut(cx);
+        cx.simulate_input("solarized");
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            app.update_appearance(WindowAppearance::Dark, cx);
+            assert_eq!(ACTIVE_PALETTE.get(), Palette::Solarized);
+        }));
+        press(cx, "escape");
+        cx.update(|w, cx| {
+            assert_eq!(ACTIVE_PALETTE.get(), Palette::Dark);
+            let TabContent::Dataset { table: active, .. } = &view.read(cx).active_tab().unwrap().content else { panic!() };
+            assert_eq!(table.entity_id(), active.entity_id());
+            assert!(table.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(table.read(cx).delegate().rows[0][0], "0001");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn theme_settings_editor_reload_and_conflict(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{}").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.open_path(path.clone(), w, cx);
+            app.active_tab().unwrap().editor().unwrap().clone()
+        }));
+        theme_shortcut(cx);
+        cx.simulate_input("system");
+        press(cx, "enter");
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("System"));
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().to_string(), saved);
+            assert!(!view.read(cx).active_tab().unwrap().dirty);
+        });
+        let draft = r#"{"workbench.colorTheme":"Dark High Contrast"}"#;
+        press(cx, "ctrl-a");
+        cx.simulate_input(draft);
+        theme_shortcut(cx);
+        press(cx, "down");
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            assert!(view.read(cx).theme_picker.as_ref().unwrap().error.is_some());
+            assert_eq!(editor.read(cx).value().to_string(), draft);
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        press(cx, "escape");
+        press(cx, "ctrl-s");
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).current_theme().id, "Dark High Contrast");
+            assert_eq!(super::ACTIVE_PALETTE.get(), super::Palette::ContrastDark);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_log_keyboard_highlights_and_append(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (area, _) = log_fixture(&view, cx);
+        let start = area.origin + point(px(13.), px(9.));
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: MouseButton::Left, position: start, click_count: 2,
+            modifiers: Modifiers::default(), first_mouse: false,
+        });
+        cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::default());
+        press(cx, "ctrl-f");
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.find.target, Some(FindTarget::Log));
+            assert!(app.find.input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(app.find.input.read(cx).selected_text().to_string(), "日志");
+            assert_eq!(app.find.results.hits.len(), 90);
+            assert!(w.find("find-widget").bounds().bottom() <= app.log_scroll.0.borrow().base_handle.bounds().top());
+        });
+        press(cx, "ctrl-h");
+        press(cx, "shift-enter");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.find.replace_mode);
+            assert_eq!(app.find.results.active().unwrap().line, 99);
+            assert!(app.log_scroll.0.borrow().base_handle.offset().y < px(-1000.));
+        });
+        press(cx, "ctrl-f");
+        cx.update(|_, cx| assert_eq!(view.read(cx).find.results.active().unwrap().line, 99));
+        press(cx, "enter");
+        cx.update(|_, cx| assert_eq!(view.read(cx).find.results.active().unwrap().line, 0));
+        press(cx, "ctrl-f");
+        cx.simulate_input("099");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!(app.find.results.hits.len(), 1);
+            assert_eq!(app.find.results.active().unwrap().range, 7..10);
+            view.update(cx, |app, cx| {
+                app.push_log_lines(super::LogKind::Warning, "新增 099");
+                assert_eq!(app.find.results.hits.len(), 2);
+                assert_eq!(app.find.results.active().unwrap().line, 99);
+                app.clear_output(cx);
+                assert!(app.find.results.active().is_none());
+                app.push_log_lines(super::LogKind::Note, "099");
+                assert_eq!(app.find.results.active().unwrap().line, 0);
+            });
+        });
+        press(cx, "escape");
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(app.find.target.is_none() && app.log_focus.is_focused(w));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_log_goto_preview_cancel_and_confirm(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (area, _) = log_fixture(&view, cx);
+        cx.simulate_click(area.center(), Modifiers::default());
+        press(cx, "ctrl-f");
+        press(cx, "ctrl-g");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.goto_target, Some(FindTarget::Log));
+            assert!(app.find.target.is_none());
+        });
+        cx.simulate_input("90");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!(app.log_preview.unwrap().row, 89);
+            assert!(app.log_scroll.0.borrow().base_handle.offset().y < px(-1000.));
+        });
+        press(cx, "escape");
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(app.log_focus.is_focused(w));
+            assert!(app.log_preview.is_none() && app.log_jump.is_none());
+            assert_eq!(app.log_scroll.0.borrow().base_handle.offset().y, px(0.));
+        });
+        press(cx, "ctrl-g");
+        cx.simulate_input("101");
+        press(cx, "enter");
+        cx.update(|_, cx| assert_eq!(view.read(cx).goto_target, Some(FindTarget::Log)));
+        press(cx, "ctrl-a");
+        cx.simulate_input("100:2");
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            let target = app.log_jump.unwrap();
+            assert_eq!((target.row, target.byte), (99, "日".len()));
+            assert!(app.goto_target.is_none() && app.log_focus.is_focused(w));
+            assert!(app.log_scroll.0.borrow().base_handle.offset().y < px(-1000.));
+            assert!(app.log_goto_point("0").is_none());
+            assert!(app.log_goto_point("3:bad").is_none());
+            assert_eq!(app.log_goto_point("6").unwrap().byte, 0);
+        });
+        press(cx, "escape");
+        cx.update(|_, cx| assert!(view.read(cx).log_jump.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn local_find_resize_editor_and_log(cx: &mut TestAppContext) {
+        fn drag(cx: &mut VisualTestContext, dx: f32) -> Bounds<Pixels> {
+            let start = bounds(cx, "find-resize").center();
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            for distance in [dx.signum() * 5., dx] {
+                let pos = start + point(px(distance), px(0.));
+                cx.simulate_mouse_move(pos, Some(MouseButton::Left), Modifiers::default());
+                cx.update(|w, cx| w.render_frame(cx));
+            }
+            cx.simulate_mouse_up(start + point(px(dx), px(0.)), MouseButton::Left, Modifiers::default());
+            bounds(cx, "find-widget")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("resize.sas"), "run;\nrun;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.sidebar_visible = false;
+            app.focus_active_editor(w, cx);
+            cx.notify();
+        }));
+        press(cx, "ctrl-f");
+        cx.simulate_input("run");
+        let initial = bounds(cx, "find-widget");
+        assert_eq!(initial.size.width, px(super::FIND_DEFAULT_WIDTH));
+        let wider = drag(cx, -120.);
+        assert_eq!(wider.right(), initial.right());
+        assert!((wider.size.width - initial.size.width - px(120.)).abs() <= px(2.));
+        cx.update(|w, cx| {
+            let find = &view.read(cx).find;
+            assert!(find.input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(find.results.hits.len(), 2);
+            w.click("find-toggle", cx);
+        });
+        let expanded = bounds(cx, "find-widget");
+        assert_eq!(expanded.size.width, wider.size.width);
+        assert!(bounds(cx, "find-resize").size.height > initial.size.height);
+        assert_eq!(drag(cx, 300.).size.width, px(super::FIND_MIN_WIDTH));
+        press(cx, "escape");
+        let (area, _) = log_fixture(&view, cx);
+        cx.simulate_click(area.center(), Modifiers::default());
+        press(cx, "ctrl-f");
+        assert_eq!(bounds(cx, "find-widget").size.width, px(super::FIND_MIN_WIDTH));
+        let log = drag(cx, -180.);
+        assert!(log.size.width > initial.size.width);
+        cx.update(|_, cx| view.update(cx, |app, cx| app.dock_panel(super::DockTarget::Right, cx)));
+        assert!(bounds(cx, "find-widget").size.width <= px(super::PANEL_DEFAULT_WIDTH));
+        cx.update(|_, cx| view.update(cx, |app, cx| app.dock_panel(super::DockTarget::Bottom, cx)));
+        assert_eq!(bounds(cx, "find-widget").size.width, log.size.width);
+        let pos = bounds(cx, "find-resize").center();
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: MouseButton::Left, position: pos, click_count: 2,
+            modifiers: Modifiers::default(), first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button: MouseButton::Left, position: pos, click_count: 2,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(bounds(cx, "find-widget").size.width, initial.size.width);
+    }
+
+    #[gpui_kit::test]
+    fn local_find_editor_replace_goto_and_run_keys(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("focus.sas"), "data test;\nrun;\nrun;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.engine = engine;
+            app.focus_active_editor(w, cx);
+            app.active_tab().unwrap().editor().unwrap().clone()
+        }));
+        press(cx, "ctrl-f");
+        cx.simulate_input("run");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.find.target, Some(FindTarget::Editor(editor.entity_id())));
+            assert_eq!(app.find.marks.as_ref().unwrap().get_ranges(cx), [11..14, 16..19]);
+            assert_eq!(editor.read(cx).selected_text().to_string(), "run");
+        });
+        press(cx, "enter");
+        cx.update(|_, cx| assert_eq!(editor.read(cx).selected_range(), 16..19));
+        press(cx, "ctrl-h");
+        press(cx, "tab");
+        cx.update(|w, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.replace_mode && panel.replacement.read(cx).focus_handle(cx).is_focused(w));
+        });
+        cx.simulate_input("quit");
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().to_string(), "data test;\nrun;\nquit;");
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+            assert_eq!(view.read(cx).find.results.hits.len(), 1);
+        });
+        press(cx, "escape");
+        press(cx, "ctrl-g");
+        cx.simulate_input("2:2");
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert_eq!(editor.read(cx).cursor_position(), super::Position::new(1, 1));
+            assert!(editor.read(cx).focus_handle(cx).is_focused(w));
+        });
+        let full = "data test;\nrun;\nquit;";
+        for (range, expected) in [(0..15, "data test;\nrun;"), (15..15, full), (15..16, full)] {
+            cx.update(|_, cx| editor.update(cx, |state, cx| state.set_selected_range(range, cx)));
+            press(cx, "f3");
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            cx.update(|w, cx| {
+                let gid = view.read(cx).active_group_id;
+                w.click(format!("tab-bar-run-{gid}"), cx);
+            });
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+        }
+        press(cx, "f8");
+        assert!(commands.try_recv().is_err());
+        press(cx, "ctrl-shift-h");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.active_view == ActivityView::Search && app.search.replace_mode);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_editor_regex_replace_undo_and_switch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let original = "中文 v12;\nv34; v56;";
+        fs::write(dir.path().join("regex.sas"), original).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|_, cx| view.read(cx).active_tab().unwrap().editor().unwrap().clone());
+        press(cx, "ctrl-h");
+        cx.update(|w, cx| w.click("find-regex", cx));
+        cx.simulate_input(r"v(\d+)");
+        press(cx, "tab");
+        cx.simulate_input("值$1");
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().to_string(), "中文 值12;\nv34; v56;");
+            assert_eq!(editor.read(cx).selected_text().to_string(), "v34");
+        });
+        press(cx, "ctrl-enter");
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().to_string(), "中文 值12;\n值34; 值56;");
+            assert!(view.read(cx).find.results.hits.is_empty());
+        });
+        press(cx, "escape");
+        press(cx, "ctrl-z");
+        cx.update(|_, cx| assert_eq!(editor.read(cx).value().to_string(), "中文 值12;\nv34; v56;"));
+        press(cx, "ctrl-z");
+        cx.update(|_, cx| assert_eq!(editor.read(cx).value().to_string(), original));
+        press(cx, "ctrl-f");
+        let marks = cx.update(|_, cx| view.read(cx).find.marks.clone().unwrap());
+        press(cx, "ctrl-n");
+        cx.update(|_, cx| {
+            assert!(marks.get_ranges(cx).is_empty());
+            assert!(view.read(cx).find.target.is_none());
+            assert_eq!(editor.read(cx).value().to_string(), original);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_log_menu_and_panel_switch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (area, _) = log_fixture(&view, cx);
+        cx.simulate_click(area.center(), Modifiers::default());
+        let choose_edit = |cx: &mut VisualTestContext, index: usize| {
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.click("menu-edit", cx);
+            });
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.within("popup-menu").click(index, cx);
+            });
+        };
+        choose_edit(cx, 9); // 编辑 > 查找
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!(app.find.target, Some(FindTarget::Log));
+            assert!(app.find.input.read(cx).focus_handle(cx).is_focused(w));
+        });
+        cx.simulate_input("日志");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("find-next", cx);
+            assert_eq!(view.read(cx).find.results.current, 1);
+        });
+        choose_edit(cx, 13); // 编辑 > 跳转到行
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!(app.goto_target, Some(FindTarget::Log));
+            assert!(app.goto_input.read(cx).focus_handle(cx).is_focused(w));
+        });
+        press(cx, "escape");
+        cx.update(|w, cx| view.update(cx, |app, cx| app.focus_active_editor(w, cx)));
+        choose_edit(cx, 9);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(matches!(view.read(cx).find.target, Some(FindTarget::Editor(_))));
+            view.update(cx, |app, cx| app.close_active_tab(w, cx));
+            assert!(view.read(cx).active_tab().is_none());
+        });
+        choose_edit(cx, 9);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).find.target, Some(FindTarget::Log));
+            view.update(cx, |app, cx| app.toggle_panel(cx));
+        });
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).find.target.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_log_long_line_copy_and_empty_log(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let line = format!("{} 错误 END", "明细".repeat(300));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.close_active_tab(w, cx);
+            assert!(app.active_tab().is_none());
+            app.clear_output(cx);
+            app.log_focus.focus(w, cx);
+        }));
+        press(cx, "ctrl-g");
+        cx.simulate_input("1");
+        press(cx, "enter");
+        cx.update(|_, cx| assert_eq!(view.read(cx).goto_target, Some(FindTarget::Log)));
+        press(cx, "ctrl-f");
+        cx.simulate_input("错误");
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.find.target, Some(FindTarget::Log));
+            assert!(app.find.results.hits.is_empty());
+            app.push_log_lines(super::LogKind::Error, &line);
+            cx.notify();
+        }));
+        let pos = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            let shift = app.log_shift(0, w, cx);
+            assert!(shift > px(0.));
+            let hit = app.find.results.active().unwrap();
+            let x = IdeApp::log_layout(&line, w, cx).x_for_index(hit.range.start) - shift;
+            let area = app.log_scroll.0.borrow().base_handle.bounds();
+            assert!(x > px(0.) && x < area.size.width);
+            area.origin + point(px(super::LOG_PADDING + app.log_gutter() + 1.) + x, px(9.))
+        });
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: MouseButton::Left, position: pos, click_count: 2,
+            modifiers: Modifiers::default(), first_mouse: false,
+        });
+        cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+        assert_eq!(copy_text(cx).as_deref(), Some("错误"));
+        press(cx, "ctrl-a");
+        assert_eq!(copy_text(cx).as_deref(), Some(line.as_str()));
+        press(cx, "escape");
+        cx.update(|_, cx| assert!(view.read(cx).find.target.is_none()));
+    }
+
+    fn append_run(view: &Entity<IdeApp>, cx: &mut VisualTestContext, log: &str) {
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunFinished {
+                log: log.into(), listing: String::new(), elapsed: Default::default(),
+                datasets: Ok(vec![]), libraries: Ok(vec![]),
+            }, w, cx);
+        }));
+    }
+
+    fn click_log_filter(cx: &mut VisualTestContext, id: &'static str) {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(id, cx);
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+    }
+
+    fn open_log_menu(cx: &mut VisualTestContext, position: Point<Pixels>) {
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("popup-menu").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn log_context_menu_selection_and_focus(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        append_run(&view, cx, "ERROR: 甲\nNOTE: 乙\nERROR: 丙");
+        click_log_filter(cx, "log-filter-error");
+        let area = bounds(cx, "log-panel");
+        let first = cx.update(|w, cx| {
+            assert!(w.try_find("btn-clear-output").is_none());
+            assert!(w.try_find("btn-export-log").is_none());
+            area.origin + point(px(12. + view.read(cx).log_gutter()), px(9.))
+        });
+        open_log_menu(cx, area.center());
+        cx.update(|w, cx| w.within("popup-menu").click(0usize, cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("popup-menu").is_some(), "复制需要选区");
+        });
+        press(cx, "escape");
+        let end = first + point(px(150.), px(0.));
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.focus_active_editor(w, cx)));
+        press(cx, "ctrl-a");
+        open_log_menu(cx, first + point(px(15.), px(0.)));
+        cx.update(|w, cx| w.within("popup-menu").click(0usize, cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("ERROR: 甲"));
+            assert!(view.read(cx).log_focus.is_focused(w));
+        });
+        open_log_menu(cx, area.center());
+        cx.update(|w, cx| w.within("popup-menu").click(1usize, cx));
+        cx.run_until_parked();
+        assert_eq!(copy_text(cx).as_deref(), Some("ERROR: 甲\nERROR: 丙"));
+        open_log_menu(cx, area.center());
+        press(cx, "escape");
+        cx.update(|w, cx| {
+            assert!(w.try_find("popup-menu").is_none());
+            assert!(view.read(cx).log_focus.is_focused(w));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn log_context_menu_empty_and_listing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|_, cx| view.update(cx, |app, cx| app.clear_output(cx)));
+        let area = bounds(cx, "log-panel");
+        open_log_menu(cx, area.center());
+        for index in [0usize, 1, 3, 4] {
+            cx.update(|w, cx| w.within("popup-menu").click(index, cx));
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find("popup-menu").is_some(), "empty menu item {index} should be disabled");
+            });
+        }
+        press(cx, "escape");
+        cx.update(|w, cx| w.click("bottom-tab-listing", cx));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("log-panel").is_none());
+            assert!(w.try_find("btn-clear-output").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn log_filter_click_drag_copy_and_export(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let log = "1 run;\n错误：甲\n  详情\nWARNING: 乙\nNOTE: 丙\nERROR: fail\n结束";
+        append_run(&view, cx, log);
+        click_log_filter(cx, "log-filter-error");
+        let start = cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(app.log_focus.is_focused(w) && app.log_gutter() > 0.);
+            assert_eq!(app.log_index.errors, [1, 2, 5]);
+            assert_eq!(app.log_index.len(), 3);
+            let bytes = super::export_log_bytes(&app.log_lines);
+            assert_eq!(std::str::from_utf8(&bytes[3..]).unwrap(), format!("{}\r\n", log.replace('\n', "\r\n")));
+            app.log_scroll.0.borrow().base_handle.bounds().origin + point(px(12. + app.log_gutter()), px(27.))
+        });
+        let end = start + point(px(180.), px(18.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(copy_text(cx).as_deref(), Some("  详情\nERROR: fail"));
+        press(cx, "ctrl-a");
+        assert_eq!(copy_text(cx).as_deref(), Some("错误：甲\n  详情\nERROR: fail"));
+        cx.update(|_, cx| view.update(cx, |app, cx| app.dock_panel(super::DockTarget::Right, cx)));
+        for (id, expected) in [("log-filter-warning", "WARNING: 乙"), ("log-filter-note", "NOTE: 丙"), ("log-filter-note", log)] {
+            click_log_filter(cx, id);
+            press(cx, "ctrl-a");
+            assert_eq!(copy_text(cx).as_deref(), Some(expected));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn log_filter_search_append_and_clear(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        append_run(&view, cx, "NOTE: hit\nERROR: hit\nWARNING: other\nERROR: hit");
+        click_log_filter(cx, "log-filter-error");
+        press(cx, "ctrl-f");
+        cx.simulate_input("hit");
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            let results = &view.read(cx).find.results;
+            assert_eq!(results.hits.len(), 2);
+            assert_eq!(results.active().unwrap().line, 3);
+        });
+        click_log_filter(cx, "log-filter-warning");
+        cx.update(|_, cx| assert!(view.read(cx).find.results.hits.is_empty()));
+        append_run(&view, cx, "NOTE: hit\n警告：hit");
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert_eq!((app.summary.errors, app.summary.warnings), (0, 1));
+            assert_eq!(app.log_index.warnings, [2, 5]);
+            assert_eq!(app.find.results.active().unwrap().line, 5);
+            app.push_log_lines(super::LogKind::Error, "hidden hit");
+            app.push_log_lines(super::LogKind::Warning, "visible hit");
+            assert_eq!(app.find.results.hits.len(), 2);
+            assert_eq!(app.find.results.hits[1].line, 7);
+            cx.notify();
+        }));
+        click_log_filter(cx, "log-filter-warning");
+        cx.update(|_, cx| assert_eq!(view.read(cx).find.results.hits.len(), 7));
+        click_log_filter(cx, "log-filter-note");
+        press(cx, "ctrl-a");
+        cx.update(|_, cx| view.update(cx, |app, _| app.listing_lines.push("结果".into())));
+        let area = bounds(cx, "log-panel");
+        open_log_menu(cx, area.center());
+        cx.update(|w, cx| w.within("popup-menu").click(3usize, cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            assert!(app.log_lines.is_empty());
+            assert_eq!(app.listing_lines, ["结果"]);
+            assert_eq!((app.summary.warnings, app.last_elapsed_ms), (1, Some(0)));
+            assert!(app.log_selection.anchor == app.log_selection.head);
+            assert!(app.log_jump.is_none() && app.log_preview.is_none());
+            assert_eq!(app.log_index.len(), 0);
+            assert!(app.log_index.filter.is_none() && app.find.results.hits.is_empty());
+            app.push_log_lines(super::LogKind::Error, "new hit");
+            assert_eq!(app.log_index.errors, [0]);
+            assert_eq!(app.find.results.active().unwrap().line, 0);
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn log_filter_goto_original_rows(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        append_run(&view, cx, &"normal\nNOTE: 测试\n".repeat(100));
+        click_log_filter(cx, "log-filter-note");
+        press(cx, "ctrl-g");
+        cx.simulate_input("100");
+        press(cx, "enter");
+        let offset = cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.log_jump.unwrap().row, 99);
+            assert_eq!(app.log_index.position(99), Some(49));
+            let y = app.log_scroll.0.borrow().base_handle.offset().y;
+            assert!(y < px(-700.) && y > px(-950.));
+            y
+        });
+        press(cx, "ctrl-g");
+        cx.simulate_input("151");
+        press(cx, "escape");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.log_index.filter, Some(super::LogKind::Note));
+            assert_eq!(app.log_scroll.0.borrow().base_handle.offset().y, offset);
+        });
+        press(cx, "ctrl-g");
+        cx.simulate_input("151");
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.log_index.filter.is_none());
+            assert_eq!(app.log_jump.unwrap().row, 150);
+            assert!(app.log_scroll.0.borrow().base_handle.offset().y < px(-2400.));
+        });
+    }
+
     #[gpui_kit::test]
     fn log_selection_follows_wheel_without_mouse_motion(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -8637,7 +10952,7 @@ mod search_tests {
                 assert_eq!((sel.head.row, sel.head.byte), (row, lines[row].len()));
                 assert_eq!(sel.row_range(row, lines[row].len()), Some((0..lines[row].len(), false)));
                 assert_eq!(sel.row_range(5, 0), Some((0..0, true)));
-                assert_eq!(sel.text(&app.log_lines), lines[..=row].join("\n"));
+                assert_eq!(sel.text(&app.log_lines, &app.log_index), lines[..=row].join("\n"));
             });
         }
         cx.update(|_, cx| {
@@ -8650,7 +10965,7 @@ mod search_tests {
             let app = view.read(cx);
             assert!(app.log_selection.drag.is_none());
             assert!(app.log_scroll.0.borrow().base_handle.offset().y > px(-432.));
-            assert_eq!(app.log_selection.text(&app.log_lines), lines[..=26].join("\n"));
+            assert_eq!(app.log_selection.text(&app.log_lines, &app.log_index), lines[..=26].join("\n"));
         });
     }
 
@@ -8671,7 +10986,7 @@ mod search_tests {
                 assert_eq!((sel.anchor.row, sel.head.row), (40, row));
                 let expected = lines[row.min(40)..row.max(40)].iter()
                     .map(|s| format!("{s}\n")).collect::<String>();
-                assert_eq!(sel.text(&app.log_lines), expected);
+                assert_eq!(sel.text(&app.log_lines, &app.log_index), expected);
             });
         }
         scroll_log(cx, pos, ScrollDelta::Lines(point(0., 100.)));
@@ -9024,6 +11339,267 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn explorer_toolbar_create_refresh_and_collapse(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("程序");
+        let program = folder.join("test.sas");
+        let (view, cx) = open_workspace(cx, root);
+        cx.update(|w, cx| {
+            w.click("explorer-root", cx);
+            assert!(view.read(cx).explorer.collapsed);
+            w.hover("explorer-root", cx);
+            let mut right = w.find("explorer-root").bounds().right();
+            for id in ["explorer-new-file", "explorer-new-folder", "explorer-refresh", "explorer-collapse"] {
+                let button = w.find(id).bounds();
+                assert!(button.left() >= right);
+                right = button.right();
+            }
+            assert!(right <= w.find("explorer-section").bounds().right());
+            w.click("explorer-new-folder", cx);
+            assert!(!view.read(cx).explorer.collapsed);
+        });
+        cx.update(|w, cx| w.input("程序", cx));
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert!(folder.is_dir());
+            assert_eq!(view.read(cx).explorer.focused.as_ref(), Some(&folder));
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-file", cx);
+            assert_eq!(w.find("explorer-name").bounds().top(), w.find(("folder-row", 0usize)).bounds().bottom());
+        });
+        cx.update(|w, cx| w.input("test.sas", cx));
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert_eq!(fs::read(&program).unwrap().len(), 0);
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&program));
+            assert!(tab.is_sas() && !tab.dirty);
+            w.input("run;", cx);
+        });
+        cx.update(|w, cx| {
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-folder", cx);
+        });
+        cx.update(|w, cx| w.input("a/b", cx));
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert!(folder.join("a/b").is_dir());
+            assert_eq!(view.read(cx).explorer.rows[2].depth, 2);
+            let extra = folder.join("a/c.log");
+            fs::write(&extra, "test").unwrap();
+            w.hover("explorer-root", cx);
+            w.click("explorer-refresh", cx);
+            assert_eq!(view.read(cx).explorer.rows[3].path, extra);
+            w.click(("file-row", 3usize), cx);
+            w.hover("explorer-root", cx);
+            w.click("explorer-collapse", cx);
+            let tree = &view.read(cx).explorer;
+            assert!(!tree.collapsed && tree.rows.len() == 1);
+            assert!(tree.selected.is_empty() && tree.anchor.is_none());
+            assert!(matches!(tree.rows[0].kind, super::FileKind::Folder { expanded: false }));
+            w.click(("folder-row", 0usize), cx);
+            assert!(matches!(view.read(cx).explorer.rows[1].kind, super::FileKind::Folder { expanded: false }));
+            w.click(("file-row", 2usize), cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            assert!(tab.dirty);
+            assert_eq!(tab.editor().unwrap().read(cx).value().as_str(), "run;");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_toolbar_validation_retry_and_cancel(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let existing = root.join("keep.sas");
+        fs::write(&existing, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, &root);
+        // GPUI 只在活动窗口中分发控件之间的焦点切换。
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert!(w.is_window_active());
+            view.update(cx, |app, cx| {
+                app.sidebar_width = super::SIDEBAR_MIN_WIDTH;
+                cx.notify();
+            });
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-file", cx);
+        });
+        for name in ["", "../outside.sas", "bad:name", "aux.txt", "keep.sas"] {
+            press(cx, "ctrl-a");
+            if !name.is_empty() { cx.update(|w, cx| w.input(name, cx)); }
+            press(cx, "enter");
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                let edit = view.read(cx).explorer.creating.as_ref().unwrap();
+                assert!(edit.error.is_some(), "{name}");
+                assert!(edit.input.read(cx).focus_handle(cx).is_focused(w));
+                assert!(w.find("explorer-create-error").bounds().size.width > px(0.));
+            });
+        }
+        assert!(!dir.path().join("outside.sas").exists());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "run;");
+        press(cx, "ctrl-a");
+        cx.update(|w, cx| w.input("ok.txt", cx));
+        press(cx, "enter");
+        cx.update(|w, cx| {
+            assert!(root.join("ok.txt").is_file());
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-folder", cx);
+        });
+        cx.update(|w, cx| {
+            w.input("cancel", cx);
+            w.press("escape", cx);
+            assert!(!root.join("cancel").exists());
+            assert!(view.read(cx).explorer.creating.is_none());
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-file", cx);
+        });
+        cx.update(|w, cx| {
+            w.input("draft", cx);
+            w.click("explorer-new-folder", cx);
+        });
+        cx.update(|w, cx| {
+            assert!(!root.join("draft").exists());
+            w.input("new", cx);
+        });
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let edit = view.read(cx).explorer.creating.as_ref().unwrap();
+            assert!(edit.folder && edit.input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(edit.input.read(cx).value().as_str(), "new");
+            let handle = edit.input.read(cx).focus_handle(cx);
+            view.update(cx, |app, cx| app.focus_active_editor(w, cx));
+            assert!(!handle.is_focused(w));
+            w.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(root.join("new").is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn explorer_toolbar_targets_and_project_switch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("z");
+        fs::create_dir(&folder).unwrap();
+        let (view, cx) = open_workspace(cx, root);
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-folder", cx);
+        });
+        cx.update(|w, cx| w.input("a", cx));
+        cx.update(|w, cx| w.click(("folder-row", 0usize), cx));
+        cx.update(|w, cx| {
+            let tree = &view.read(cx).explorer;
+            assert!(root.join("a").is_dir());
+            assert_eq!(tree.focused.as_ref(), Some(&folder));
+            assert!(matches!(tree.rows[1].kind, super::FileKind::Folder { expanded: true }));
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-file", cx);
+            assert_eq!(view.read(cx).explorer.creating.as_ref().unwrap().parent, folder);
+        });
+        cx.update(|w, cx| w.input("draft.sas", cx));
+        cx.update(|w, cx| {
+            w.click("explorer-refresh", cx);
+            assert!(view.read(cx).explorer.creating.is_none());
+            w.click("explorer-body", cx);
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-file", cx);
+            assert_eq!(view.read(cx).explorer.creating.as_ref().unwrap().parent, root);
+        });
+        cx.update(|w, cx| w.input("other.sas", cx));
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_project_path(&next.path().to_string_lossy(), w, cx));
+            w.render_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(!folder.join("draft.sas").exists());
+        assert!(!root.join("other.sas").exists() && !next.path().join("other.sas").exists());
+        cx.update(|_, cx| assert!(view.read(cx).explorer.creating.is_none()));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn explorer_toolbar_rejects_junction(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let result = std::process::Command::new("cmd.exe").current_dir(dir.path())
+            .args(["/D", "/C", "mklink", "/J", r"project\link", "outside"]).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::canonicalize(root.join("link")).unwrap(), fs::canonicalize(&outside).unwrap());
+        let (view, cx) = open_workspace(cx, &root);
+        cx.update(|w, cx| {
+            w.hover("explorer-root", cx);
+            w.click("explorer-new-file", cx);
+        });
+        cx.update(|w, cx| w.input("link/nested/test.sas", cx));
+        press(cx, "enter");
+        cx.update(|_, cx| {
+            let edit = view.read(cx).explorer.creating.as_ref().unwrap();
+            assert_eq!(edit.error.as_deref(), Some("不能在文件或链接下新建"));
+        });
+        assert!(!outside.join("nested").exists());
+    }
+
+    #[gpui_kit::test]
+    fn explorer_hover_and_click_across_full_row(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("src");
+        fs::create_dir(&folder).unwrap();
+        let note = folder.join("a.txt");
+        let program = dir.path().join("b.sas");
+        fs::write(&note, "hello").unwrap();
+        fs::write(&program, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let hover = |cx: &mut VisualTestContext, id: (&'static str, usize)| {
+            let section = bounds(cx, "explorer-section");
+            let row = bounds(cx, id);
+            assert_eq!((row.left(), row.right()), (section.left(), section.right()));
+            let pos = point(section.right() - px(16.), row.center().y);
+            cx.simulate_mouse_move(pos, None, Modifiers::default());
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                let expected = row.scale(w.scale_factor());
+                assert!(w.painted_quads().iter().any(|q| {
+                    q.background.as_solid() == Some(super::hsla(super::HOVER_BG))
+                        && q.bounds.intersect(&q.content_mask.bounds) == expected
+                }), "missing full-width hover background for {id:?}");
+            });
+            pos
+        };
+        let pos = hover(cx, ("folder-row", 0));
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.explorer.rows[1].path, note);
+            app.sidebar_width += 90.;
+            app.project_settings.color_theme = "One Dark Pro".into();
+            app.repaint_theme(cx);
+            cx.notify();
+        }));
+        let pos = hover(cx, ("file-row", 1));
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| assert_eq!(view.read(cx).active_tab().unwrap().path.as_ref(), Some(&note)));
+        let pos = hover(cx, ("file-row", 2));
+        cx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        bounds(cx, "popup-menu");
+        cx.update(|_, cx| assert_eq!(view.read(cx).explorer.selected, [program].into()));
+    }
+
+    #[gpui_kit::test]
     fn explorer_tree_expands_refreshes_and_limits_cross_folder_search(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -9053,9 +11629,8 @@ mod search_tests {
             let tab = view.read(cx).active_tab().unwrap();
             assert!(!tab.is_sas());
             assert_eq!(tab.path.as_ref(), Some(&note));
-            w.press("f8", cx);
             w.press("f3", cx);
-            assert!(view.read(cx).running_file.is_none());
+            assert!(view.read(cx).submitted_files.is_empty());
             w.press("ctrl-a", cx);
             w.input("new needle", cx);
             w.press("ctrl-s", cx);
@@ -9066,6 +11641,7 @@ mod search_tests {
             assert_eq!(view.read(cx).explorer.selected, expected);
             let extra = nested.join(".hidden");
             fs::write(&extra, "needle").unwrap();
+            w.hover("explorer-root", cx);
             w.click("explorer-refresh", cx);
             let tree = &view.read(cx).explorer;
             assert_eq!(tree.rows[2].path, extra);
@@ -9102,6 +11678,168 @@ mod search_tests {
             assert_eq!(app.explorer.rows.len(), 1);
             assert_eq!(app.explorer.rows[0].path, next.path().join("README"));
             assert!(app.active_tab().unwrap().path.is_none());
+        });
+    }
+
+    fn assert_run_badge(cx: &mut VisualTestContext, row: usize, expected: Option<super::RunIssue>) {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let file = w.find(("file-row", row)).bounds();
+            for (id, issue, bg) in [
+                ("file-error", super::RunIssue::Error, super::ERROR_BG),
+                ("file-warning", super::RunIssue::Warning, super::WARNING_BG),
+            ] {
+                let badge = w.try_find((id, row));
+                assert_eq!(badge.is_some(), expected == Some(issue), "{id} at row {row}");
+                if let Some(badge) = badge {
+                    let bounds = badge.bounds();
+                    assert!(bounds.size.width > px(30.) && bounds.right() <= file.right());
+                    assert!(file.right() - bounds.right() <= px(10.));
+                    // GPUI 分块绘制圆角背景，分别检查左右边缘与中心的实际可见颜色。
+                    let quads = w.painted_quads();
+                    for x in [bounds.left() + px(2.), bounds.center().x, bounds.right() - px(2.)] {
+                        let sample = point(x, bounds.center().y).scale(w.scale_factor());
+                        assert!(quads.iter().any(|q| {
+                            q.background.as_solid() == Some(super::hsla(bg))
+                                && q.bounds.intersect(&q.content_mask.bounds).contains(&sample)
+                        }), "missing {id} background at {sample:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_run_badge_priority_and_rerun(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("src").join("reports");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("very_long_program_name_for_a_narrow_sidebar.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.engine = engine;
+                app.sidebar_width = super::SIDEBAR_MIN_WIDTH;
+                cx.notify();
+            });
+            w.click(("folder-row", 0usize), cx);
+            w.click(("folder-row", 1usize), cx);
+            w.click(("file-row", 2usize), cx);
+        });
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "run;"));
+        append_run(&view, cx, "WARNING: check\nERROR 180-322: invalid statement\n警告：检查");
+        assert_run_badge(cx, 2, Some(super::RunIssue::Error));
+        press(cx, "f3");
+        assert_run_badge(cx, 2, None);
+        append_run(&view, cx, "警告：请检查");
+        assert_run_badge(cx, 2, Some(super::RunIssue::Warning));
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.clear_log(cx));
+            w.hover("explorer-root", cx);
+            w.click("explorer-refresh", cx);
+            w.click(("folder-row", 1usize), cx);
+            w.click(("folder-row", 1usize), cx);
+        });
+        assert_run_badge(cx, 2, Some(super::RunIssue::Warning));
+        cx.update(|w, cx| view.update(cx, |app, cx| app.run_all(w, cx)));
+        append_run(&view, cx, "NOTE: completed");
+        assert_run_badge(cx, 2, None);
+        cx.update(|_, cx| assert!(view.read(cx).run_issues.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn explorer_run_badge_tracks_selection_and_untitled_fifo(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("same.sas"), "run;\nquit;").unwrap();
+        fs::write(dir.path().join("sub/same.sas"), "data b; run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.engine = engine;
+            app.focus_active_editor(w, cx);
+            app.active_tab().unwrap().editor().unwrap().update(cx, |state, cx| {
+                state.set_selected_range(0..4, cx);
+            });
+        }));
+        press(cx, "f3");
+        press(cx, "ctrl-n");
+        press(cx, "f3"); // 空编辑器不能占用队列位置。
+        cx.simulate_input("quit;");
+        press(cx, "f3");
+        cx.update(|w, cx| {
+            w.click(("folder-row", 0usize), cx);
+            w.click(("file-row", 1usize), cx);
+        });
+        press(cx, "f3");
+        for expected in ["run;", "quit;", "data b; run;"] {
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+        }
+        assert!(commands.try_recv().is_err());
+        append_run(&view, cx, "错误：语句无效");
+        assert_run_badge(cx, 2, Some(super::RunIssue::Error));
+        assert_run_badge(cx, 1, None);
+        append_run(&view, cx, "ERROR: untitled");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.status == super::EngineStatus::Running);
+            assert_eq!(app.run_issues.len(), 1);
+            assert_eq!(app.submitted_files.front(), Some(&Some(dir.path().join("sub/same.sas"))));
+        });
+        append_run(&view, cx, "WARNING: check");
+        assert_run_badge(cx, 1, Some(super::RunIssue::Warning));
+        assert_run_badge(cx, 2, Some(super::RunIssue::Error));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.submitted_files.is_empty() && app.status == super::EngineStatus::Ready);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_run_badge_batch_failure_and_interleaved_f3(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, code) in [
+            ("a.sas", "run;"), ("b.log", "skip"), ("c.sas", "  "),
+            ("d.SAS", "quit;"), ("e.sas", "data e; run;"),
+        ] {
+            fs::write(dir.path().join(name), code).unwrap();
+        }
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        cx.update(|w, cx| {
+            w.click(("file-row", 0usize), cx);
+            let shift = Modifiers { shift: true, ..Default::default() };
+            w.click_with_modifiers(("file-row", 4usize), shift, cx);
+            view.update(cx, |app, cx| {
+                app.engine = engine;
+                app.run_explorer_selected(w, cx);
+                assert_eq!(app.pending_runs.len(), 3);
+            });
+        });
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "run;"));
+        assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunFailed("工作区尚未就绪".into()), w, cx);
+        }));
+        assert_run_badge(cx, 0, Some(super::RunIssue::Error));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "quit;"));
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "run;"));
+        append_run(&view, cx, "WARNING: check");
+        assert_run_badge(cx, 3, Some(super::RunIssue::Warning));
+        assert_run_badge(cx, 0, None);
+        assert!(commands.try_recv().is_err());
+        append_run(&view, cx, "NOTE: completed");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "data e; run;"));
+        append_run(&view, cx, "");
+        assert_run_badge(cx, 0, None);
+        assert_run_badge(cx, 3, Some(super::RunIssue::Warning));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.pending_runs.is_empty() && app.submitted_files.is_empty());
+            assert_eq!(app.run_issues.len(), 1);
         });
     }
 
@@ -9190,17 +11928,22 @@ mod search_tests {
             });
         });
         cx.run_until_parked();
-        cx.update(|w, cx| {
+        let editor = cx.update(|_, cx| {
             let app = view.read(cx);
             assert!(app.search.only.is_none() && app.search.results.is_none());
             assert!(app.search.query.read(cx).value().is_empty());
-            let editor = app.active_tab().unwrap().editor().unwrap().clone();
-            w.press("ctrl-f", cx);
-            assert!(editor.read(cx).search_session().open);
-            assert!(!editor.read(cx).search_session().replace_mode);
-            w.press("ctrl-h", cx);
-            assert!(editor.read(cx).search_session().replace_mode);
+            app.active_tab().unwrap().editor().unwrap().clone()
         });
+        for (key, replace) in [("ctrl-f", false), ("ctrl-h", true)] {
+            press(cx, key);
+            cx.update(|w, cx| {
+                let panel = &view.read(cx).find;
+                assert_eq!(panel.target, Some(FindTarget::Editor(editor.entity_id())));
+                assert_eq!(panel.replace_mode, replace);
+                assert!(panel.input.read(cx).focus_handle(cx).is_focused(w));
+                assert!(!editor.read(cx).search_session().open);
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -9334,6 +12077,73 @@ mod search_tests {
 
     fn libs(names: &[&str]) -> Vec<LibraryInfo> {
         names.iter().map(|&name| LibraryInfo { name: name.into() }).collect()
+    }
+
+    #[gpui_kit::test]
+    fn libraries_resize_explorer_and_reset(cx: &mut TestAppContext) {
+        fn drag(cx: &mut VisualTestContext, dy: f32) -> Bounds<Pixels> {
+            let start = bounds(cx, "sash-libraries").center();
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            for distance in [dy.signum() * 5., dy] {
+                let pos = start + point(px(0.), px(distance));
+                cx.simulate_mouse_move(pos, Some(MouseButton::Left), Modifiers::default());
+                cx.update(|w, cx| w.render_frame(cx));
+            }
+            cx.simulate_mouse_up(start + point(px(0.), px(dy)), MouseButton::Left, Modifiers::default());
+            bounds(cx, "libraries-section")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("resize.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        events.try_send(EngineEvent::WorkspaceReady {
+            info: "mock IOM".into(), libraries: Ok(libs(&["WORK"])),
+        }).unwrap();
+        cx.run_until_parked();
+        let initial = bounds(cx, "libraries-section");
+        let tree = bounds(cx, "explorer-section");
+        assert_eq!(initial.size.height, px(super::LIBRARIES_DEFAULT_HEIGHT));
+        assert_eq!(bounds(cx, "sash-libraries").top(), initial.top());
+        let taller = drag(cx, -80.);
+        assert_eq!(taller.bottom(), initial.bottom());
+        assert_eq!(taller.size.width, initial.size.width);
+        assert_eq!(taller.size.height, initial.size.height + px(80.));
+        assert_eq!(bounds(cx, "explorer-section").size.height, tree.size.height - px(80.));
+        cx.update(|w, cx| {
+            w.click("explorer-root", cx);
+            assert!(view.read(cx).explorer.collapsed);
+            view.update(cx, |app, cx| app.activate_view(ActivityView::Search, w, cx));
+            w.render_frame(cx);
+            assert!(w.try_find("sash-libraries").is_none());
+            view.update(cx, |app, cx| app.activate_view(ActivityView::Explorer, w, cx));
+        });
+        assert_eq!(bounds(cx, "libraries-section"), taller);
+        let min = px(super::SIDEBAR_SECTION_MIN_HEIGHT);
+        let viewport = cx.update(|w, _| w.viewport_size());
+        let largest = drag(cx, -f32::from(viewport.height));
+        assert_eq!(largest.top(), tree.top() + min);
+        cx.simulate_resize(gpui_kit::size(viewport.width, viewport.height - px(100.)));
+        assert_eq!(bounds(cx, "explorer-section").size.height, min);
+        assert_eq!(bounds(cx, "libraries-section").size.height, largest.size.height - px(100.));
+        cx.simulate_resize(viewport);
+        assert_eq!(bounds(cx, "libraries-section"), largest);
+        assert_eq!(drag(cx, f32::from(viewport.height)).size.height, min);
+        cx.update(|w, cx| {
+            w.click(("library-row", 0usize), cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "WORK"));
+            w.click("libraries-refresh", cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::RefreshLibraries)));
+        });
+        let position = bounds(cx, "sash-libraries").center();
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: MouseButton::Left, position, click_count: 2,
+            modifiers: Modifiers::default(), first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button: MouseButton::Left, position, click_count: 2, modifiers: Modifiers::default(),
+        });
+        assert_eq!(bounds(cx, "libraries-section"), initial);
     }
 
     #[gpui_kit::test]

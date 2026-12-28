@@ -13,7 +13,6 @@ use gpui_kit::*;
 
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("f8", ui::RunAll, None),
         KeyBinding::new("f3", ui::RunSelection, None),
         KeyBinding::new("ctrl-s", ui::SaveFile, None),
         KeyBinding::new("ctrl-n", ui::NewFile, None),
@@ -23,6 +22,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", ui::WorkspaceFind, None),
         KeyBinding::new("ctrl-shift-h", ui::WorkspaceReplace, None),
         KeyBinding::new("ctrl-g", ui::GoToLine, None),
+        KeyBinding::new("ctrl-k ctrl-t", ui::SelectColorTheme, None),
+        KeyBinding::new("escape", input::Escape, Some("LogPanel")),
         KeyBinding::new("ctrl-z", input::Undo, None),
         KeyBinding::new("ctrl-y", input::Redo, None),
         KeyBinding::new("ctrl-x", input::Cut, None),

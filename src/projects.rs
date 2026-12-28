@@ -67,6 +67,8 @@ impl ProjectSort {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
+    #[serde(rename = "workbench.colorTheme")]
+    pub color_theme: String,
     #[serde(rename = "sortList")]
     pub sort_list: ProjectSort,
     #[serde(rename = "groupList")]
@@ -101,6 +103,7 @@ pub struct ProjectSettings {
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
+            color_theme: "Dark Modern".into(),
             sort_list: ProjectSort::Name,
             group_list: true,
             tags: vec!["Personal".to_string(), "Work".to_string()],
@@ -339,8 +342,7 @@ pub fn ensure_projects_file() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub fn load_settings() -> Result<ProjectSettings, String> {
-    let path = settings_file();
+pub fn load_settings(path: &Path) -> Result<ProjectSettings, String> {
     if !path.exists() {
         return Ok(ProjectSettings::default());
     }
@@ -368,6 +370,28 @@ pub fn save_settings(settings: &ProjectSettings) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(settings).map_err(|e| format!("序列化失败: {e}"))?;
     std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("写入 settings.json 失败: {e}"))
+}
+
+/// 预览不写盘。确认时只改一个键，保留其他窗口刚写入的设置和未知字段。
+pub fn save_color_theme(path: &Path, id: &str) -> Result<String, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("无法读取 settings.json: {e}")),
+    };
+    let mut settings: serde_json::Map<String, serde_json::Value> = if text.trim().is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_str(&text).map_err(|e| format!("settings.json 格式错误: {e}"))?
+    };
+    settings.insert("workbench.colorTheme".into(), id.into());
+    let updated = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n";
+    let parent = path.parent().ok_or("设置目录不可用")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, updated.as_bytes()).map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
+    Ok(updated)
 }
 
 pub fn ensure_settings_file() -> Result<PathBuf, String> {
@@ -577,6 +601,22 @@ pub mod search {
         pub only: Option<HashSet<PathBuf>>,
     }
 
+    impl Query {
+        // 工作区、编辑器和日志使用相同的大小写、单词边界和正则规则。
+        pub fn pattern(&self) -> Result<Regex, String> {
+            let mut expr = if self.regex { self.text.clone() } else { regex::escape(&self.text) };
+            if self.whole_word {
+                expr = format!(r"\b(?:{expr})\b");
+            }
+            RegexBuilder::new(&expr)
+                .case_insensitive(!self.match_case)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .map_err(|e| format!("正则错误：{}", e.to_string().lines().last().unwrap_or_default()))
+        }
+    }
+
     pub struct Buffer {
         pub text: String,
         pub dirty: bool,
@@ -645,16 +685,7 @@ pub mod search {
         if query.text.is_empty() {
             return Err("请输入搜索内容".into());
         }
-        let mut expr = if query.regex { query.text } else { regex::escape(&query.text) };
-        if query.whole_word {
-            expr = format!(r"\b(?:{expr})\b");
-        }
-        let pattern = RegexBuilder::new(&expr)
-            .case_insensitive(!query.match_case)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .map_err(|e| format!("正则错误：{}", e.to_string().lines().last().unwrap_or_default()))?;
+        let pattern = query.pattern()?;
         let mut results = Results {
             root: fs::canonicalize(root).map_err(|e| format!("无法访问工作区：{e}"))?,
             pattern,
