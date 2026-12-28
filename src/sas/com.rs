@@ -21,7 +21,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_EMPTY, VT_ERROR,
-    VT_I4, VT_NULL, VT_UI1, VT_UNKNOWN, VT_VARIANT, VariantClear, VariantToBoolean, VariantToInt32,
+    VT_I2, VT_I4, VT_I8, VT_NULL, VT_R4, VT_R8, VT_UI1, VT_UNKNOWN, VT_VARIANT, VariantClear,
+    VariantToBoolean, VariantToDouble, VariantToInt32,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,6 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL, TranslateMessage,
 };
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface as _, PCWSTR, w};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RawCell {
+    Number(f64),
+    Text(String),
+    Missing,
+}
 
 const DISPID_PROPERTYPUT: i32 = -3;
 
@@ -189,6 +197,56 @@ impl Var {
                     VT_NULL | VT_EMPTY => row.push(String::new()),
                     VT_BSTR => row.push(cell.as_bstr().unwrap()),
                     vt => return Err(format!("SAS 未返回格式化文本 (VT={})", vt.0)),
+                }
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// 读取 ADO GetRows 的原始类型单元格（不启用 `SAS Formats="_ALL_"`），保留 `f64` 全精度。
+    pub fn raw_rows(&self, columns: usize, max_rows: usize) -> Result<Vec<Vec<RawCell>>, String> {
+        let inner = unsafe { &self.0.Anonymous.Anonymous };
+        if inner.vt.0 != (VT_ARRAY.0 | VT_VARIANT.0) {
+            return Err(format!("GetRows 未返回行集 (VT={})", inner.vt.0));
+        }
+        let array = unsafe { inner.Anonymous.parray };
+        if array.is_null() || unsafe { SafeArrayGetDim(array) } != 2 {
+            return Err("GetRows 返回的行集维度不正确".into());
+        }
+        let bounds = |dim| -> windows::core::Result<_> {
+            unsafe { Ok(SafeArrayGetLBound(array, dim)?..=SafeArrayGetUBound(array, dim)?) }
+        };
+        let fields = bounds(1).map_err(|e| format!("无法读取列范围: {e}"))?;
+        let records = bounds(2).map_err(|e| format!("无法读取行范围: {e}"))?;
+        if fields.clone().count() != columns || records.is_empty() || records.clone().count() > max_rows {
+            return Err("GetRows 返回的行数或列数与请求不符".into());
+        }
+        let mut rows = Vec::with_capacity(records.clone().count());
+        for r in records {
+            let mut row = Vec::with_capacity(columns);
+            for c in fields.clone() {
+                let mut cell = Var::zeroed();
+                unsafe { SafeArrayGetElement(array, [c, r].as_ptr(), (&raw mut cell.0).cast()) }
+                    .map_err(|e| format!("读取单元格失败: {e}"))?;
+                let c_inner = unsafe { &cell.0.Anonymous.Anonymous };
+                match c_inner.vt {
+                    VT_NULL | VT_EMPTY => row.push(RawCell::Missing),
+                    VT_R8 => row.push(RawCell::Number(unsafe { c_inner.Anonymous.dblVal })),
+                    VT_R4 => row.push(RawCell::Number(unsafe { c_inner.Anonymous.fltVal } as f64)),
+                    VT_I4 => row.push(RawCell::Number(unsafe { c_inner.Anonymous.lVal } as f64)),
+                    VT_I2 => row.push(RawCell::Number(unsafe { c_inner.Anonymous.iVal } as f64)),
+                    VT_I8 => row.push(RawCell::Number(unsafe { c_inner.Anonymous.llVal } as f64)),
+                    VT_BSTR => row.push(RawCell::Text(cell.as_bstr().unwrap_or_default())),
+                    _ => {
+                        if let Ok(v) = unsafe { VariantToDouble(&cell.0) } {
+                            row.push(RawCell::Number(v));
+                        } else if let Some(s) = cell.as_bstr() {
+                            row.push(RawCell::Text(s));
+                        } else {
+                            return Err(format!("不支持的 SAS 单元格类型 (VT={})", c_inner.vt.0));
+                        }
+                    }
                 }
             }
             rows.push(row);
@@ -1424,5 +1482,35 @@ mod tests {
         assert!(page.formatted_rows(3, 1).is_err());
         put([1, 1], Var::i4(1));
         assert!(page.formatted_rows(3, 2).is_err());
+    }
+
+    #[test]
+    fn raw_rows_decodes_numbers_strings_and_missing() {
+        let bounds = [
+            SAFEARRAYBOUND { cElements: 3, lLbound: 0 },
+            SAFEARRAYBOUND { cElements: 2, lLbound: 0 },
+        ];
+        let array = unsafe { SafeArrayCreate(VT_VARIANT, 2, bounds.as_ptr()) };
+        assert!(!array.is_null());
+        let mut page = Var::zeroed();
+        page.raw().vt = VT_ARRAY | VT_VARIANT;
+        page.raw().Anonymous.parray = array;
+        let put = |index: [i32; 2], value: Var| {
+            unsafe { SafeArrayPutElement(array, index.as_ptr(), (&raw const value.0).cast()) }.unwrap();
+        };
+        let mut r8 = Var::zeroed();
+        r8.raw().vt = VT_R8;
+        r8.raw().Anonymous.dblVal = 1.25;
+        let mut null_v = Var::zeroed();
+        null_v.raw().vt = VT_NULL;
+        put([0, 0], Var::bstr("001"));
+        put([1, 0], r8);
+        put([2, 0], null_v);
+        put([0, 1], Var::bstr("002"));
+        put([1, 1], Var::i4(42));
+        put([2, 1], Var::empty());
+        let rows = page.raw_rows(3, 2).unwrap();
+        assert_eq!(rows[0], [RawCell::Text("001".into()), RawCell::Number(1.25), RawCell::Missing]);
+        assert_eq!(rows[1], [RawCell::Text("002".into()), RawCell::Number(42.0), RawCell::Missing]);
     }
 }

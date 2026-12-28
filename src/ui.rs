@@ -28,10 +28,11 @@ use crate::projects::{
     load_settings, normalize_path, now_unix, path_key, projects_file, resolve_path, save_projects,
     save_color_theme, save_settings, scan_projects, search, settings_file,
 };
+use crate::diff::{CompareRequest, DiffView};
 use crate::sas::eg_config::{self, EgIomProfile};
 use crate::sas::engine::{
     ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
-    OutputFileInfo,
+    OutputFileInfo, RtfPageCheck,
 };
 use crate::sas::log::{LogKind, LogLine, LogStreamParser, LogSummary, export_log_bytes};
 #[cfg(test)]
@@ -200,6 +201,7 @@ const CURRENT_MATCH_BG: Swatch = Swatch([0x784211, 0xffca70, 0x6a3618, 0xffcd77,
 const MATCH_FILL: Swatch = Swatch([0xd99737, 0xffcf46, 0xd19a66, 0xffcd33, 0xe7cb00, 0xffda00, 0xffffff22]);
 const MATCH_OUTLINE: Swatch = Swatch([0xffb454, 0x9b4a00, 0xe5c07b, 0x8a4b00, 0xffff00, 0x6a2800, 0xffffff5a]);
 const MAX_DATASET_ROWS: u64 = 50_000;
+const MAX_DIFF_ROWS: u64 = 50_000;
 
 static APP_LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
     Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../assets/saside.svg").to_vec()))
@@ -666,6 +668,7 @@ enum ProjectOpenLoad {
         display: String,
         workspace_dir: PathBuf,
         rows: Vec<FileRow>,
+        collapsed: bool,
         first: Option<PathBuf>,
     },
 }
@@ -966,6 +969,7 @@ enum TabContent {
         status: DatasetStatus,
         table: Entity<TableState<DatasetTable>>,
     },
+    Diff(Entity<DiffView>),
 }
 
 struct Tab {
@@ -983,7 +987,7 @@ impl Tab {
     fn editor(&self) -> Option<&Entity<EditorState>> {
         match &self.content {
             TabContent::Editor(editor) => Some(editor),
-            TabContent::Dataset { .. } => None,
+            TabContent::Dataset { .. } | TabContent::Diff(_) => None,
         }
     }
 
@@ -997,6 +1001,10 @@ impl Tab {
 
     fn is_dataset(&self) -> bool {
         matches!(self.content, TabContent::Dataset { .. })
+    }
+
+    fn is_diff(&self) -> bool {
+        matches!(self.content, TabContent::Diff(_))
     }
 }
 
@@ -1616,11 +1624,14 @@ pub struct IdeApp {
     status_detail: String,
     workspace_dir: PathBuf,
     explorer: FileTree,
+    explorer_state_path: Option<PathBuf>,
+    explorer_state: crate::explorer_state::ExplorerState,
     explorer_refresh_seq: u64,
     explorer_create_seq: u64,
     project_open_seq: u64,
     search: WorkspaceSearch,
     pending_runs: VecDeque<PathBuf>,
+    pending_run_clear_log: bool,
     pending_run_load: Option<PathBuf>,
     run_load_seq: u64,
     // 引擎按提交顺序返回结果。未命名编辑器也占一位，避免连续 F3 时标错文件。
@@ -1644,7 +1655,9 @@ pub struct IdeApp {
     summary: LogSummary,
     listing_lines: Vec<String>,
     output_files: Vec<OutputFileInfo>,
+    pending_rtf_checks: Vec<RtfPageCheck>,
     fetching_output_file: Option<String>,
+    diff_seq: u64,
     datasets: Vec<DatasetInfo>,
     libraries: Vec<LibraryInfo>,
     library_error: Option<String>,
@@ -1915,12 +1928,18 @@ impl FileTree {
     }
 
     fn collect(root: &Path, expanded: &HashSet<PathBuf>, reveal: Option<&Path>) -> Vec<FileRow> {
+        let expanded_keys: HashSet<String> = expanded
+            .iter()
+            .map(|p| path_key(&p.to_string_lossy()))
+            .collect();
         let mut rows = Vec::new();
         let mut pending = Self::children(root, 0);
         pending.reverse();
         while let Some(mut row) = pending.pop() {
             if let FileKind::Folder { expanded: open } = &mut row.kind {
-                if expanded.contains(&row.path) || reveal.is_some_and(|p| p != row.path && p.starts_with(&row.path)) {
+                let is_expanded = !expanded_keys.is_empty()
+                    && expanded_keys.contains(&path_key(&row.path.to_string_lossy()));
+                if is_expanded || reveal.is_some_and(|p| p != row.path && p.starts_with(&row.path)) {
                     *open = true;
                     pending.extend(Self::children(&row.path, row.depth + 1).into_iter().rev());
                 }
@@ -2039,12 +2058,37 @@ impl IdeApp {
         cx: &mut Context<Self>,
         initial_dir: Option<PathBuf>,
     ) -> Self {
+        let explorer_state_path = if cfg!(test) {
+            None
+        } else {
+            Some(crate::explorer_state::state_file())
+        };
+        Self::new_with_explorer_state(window, cx, initial_dir, explorer_state_path)
+    }
+
+    fn new_with_explorer_state(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_dir: Option<PathBuf>,
+        explorer_state_path: Option<PathBuf>,
+    ) -> Self {
+        let explorer_state = explorer_state_path
+            .as_deref()
+            .and_then(|p| crate::explorer_state::load_from(p).ok())
+            .unwrap_or_default();
         let workspace_dir = initial_dir
-            .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+            .or_else(|| explorer_state.valid_last_workspace())
             .or_else(|| std::env::current_dir().ok())
+            .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
             .unwrap_or_else(|| PathBuf::from("."));
+        let saved_ws = explorer_state.workspace_for(&workspace_dir);
+        let initial_collapsed = saved_ws.is_some_and(|w| w.collapsed);
+        let initial_expanded = saved_ws
+            .map(|w| crate::explorer_state::expanded_paths_for(&workspace_dir, &w.expanded_dirs))
+            .unwrap_or_default();
         // 工作区可能位于较慢的网络路径，文件树在后台加载，先显示空白窗口。
-        let explorer = FileTree::from_rows(Vec::new());
+        let mut explorer = FileTree::from_rows(Vec::new());
+        explorer.collapsed = initial_collapsed;
 
         // 无窗口测试只使用传入的临时工作区，不加载用户项目或连接 SAS。
         let settings_path = if cfg!(test) { workspace_dir.join("settings.json") } else { settings_file() };
@@ -2274,11 +2318,14 @@ impl IdeApp {
             status_detail: "正在连接 SAS 9.4 工作区...".to_string(),
             workspace_dir,
             explorer,
+            explorer_state_path,
+            explorer_state,
             explorer_refresh_seq: 0,
             explorer_create_seq: 0,
             project_open_seq: 0,
             search: WorkspaceSearch::new(window, cx),
             pending_runs: VecDeque::new(),
+            pending_run_clear_log: false,
             pending_run_load: None,
             run_load_seq: 0,
             submitted_files: VecDeque::new(),
@@ -2301,7 +2348,9 @@ impl IdeApp {
             summary: LogSummary::default(),
             listing_lines: Vec::new(),
             output_files: Vec::new(),
+            pending_rtf_checks: Vec::new(),
             fetching_output_file: None,
+            diff_seq: 0,
             datasets: Vec::new(),
             libraries: Vec::new(),
             library_error: None,
@@ -2376,11 +2425,44 @@ impl IdeApp {
         this.spawn_engine_listener(window, cx);
         this.refresh_project_statuses(cx);
         this.scan_detected_projects(cx, ProjectScanNotice::Silent);
-        this.load_initial_explorer(window, cx);
+        this.load_initial_explorer(initial_expanded, window, cx);
         this
     }
 
-    fn load_initial_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn current_expanded_dirs(&self) -> Vec<String> {
+        let expanded: Vec<PathBuf> = self
+            .explorer
+            .rows
+            .iter()
+            .filter(|row| matches!(row.kind, FileKind::Folder { expanded: true }))
+            .map(|row| row.path.clone())
+            .collect();
+        crate::explorer_state::relative_expanded_dirs(&self.workspace_dir, &expanded)
+    }
+
+    fn persist_explorer_state(&mut self) {
+        let expanded_dirs = self.current_expanded_dirs();
+        let collapsed = self.explorer.collapsed;
+        self.explorer_state
+            .record_workspace(&self.workspace_dir, collapsed, expanded_dirs.clone());
+        let Some(path) = self.explorer_state_path.clone() else {
+            return;
+        };
+        match crate::explorer_state::save_workspace(&path, &self.workspace_dir, collapsed, expanded_dirs) {
+            Ok(state) => self.explorer_state = state,
+            Err(e) => self.push_log_lines(
+                LogKind::Warning,
+                &format!("[SASIDE] 保存资源管理器状态失败：{e}"),
+            ),
+        }
+    }
+
+    fn load_initial_explorer(
+        &mut self,
+        initial_expanded: HashSet<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.workspace_dir.clone();
         self.explorer_refresh_seq = self.explorer_refresh_seq.wrapping_add(1);
         let seq = self.explorer_refresh_seq;
@@ -2388,7 +2470,7 @@ impl IdeApp {
         cx.spawn_in(window, async move |this, cx| {
             let load_root = root.clone();
             let rows = executor
-                .spawn(async move { FileTree::collect(&load_root, &HashSet::new(), None) })
+                .spawn(async move { FileTree::collect(&load_root, &initial_expanded, None) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.workspace_dir != root {
@@ -2402,6 +2484,7 @@ impl IdeApp {
                     .cloned();
                 if this.explorer_refresh_seq == seq {
                     this.explorer.rows = rows;
+                    this.persist_explorer_state();
                 }
                 if let Some(first) = first {
                     this.open_paths(&[first], None, Some(SAMPLE_SAS), window, cx);
@@ -2443,8 +2526,8 @@ impl IdeApp {
     ) {
         match event {
             EngineEvent::WorkspaceReady { info, libraries } => {
-                self.clear_workspace_data();
-                self.apply_libraries(libraries);
+                self.clear_workspace_data(cx);
+                self.apply_libraries(libraries, cx);
                 if self.iom_connecting {
                     self.iom_connecting = false;
                     self.iom_error = None;
@@ -2462,7 +2545,7 @@ impl IdeApp {
                 }
             }
             EngineEvent::WorkspaceFailed(e) => {
-                self.clear_workspace_data();
+                self.clear_workspace_data(cx);
                 self.status = EngineStatus::Failed(e.clone());
                 self.status_detail = "SAS 工作区连接失败".to_string();
                 self.push_error(format!("SAS 工作区连接失败: {e}"));
@@ -2478,7 +2561,7 @@ impl IdeApp {
                     self.status = EngineStatus::Ready;
                     self.status_detail = info;
                 } else {
-                    self.clear_workspace_data();
+                    self.clear_workspace_data(cx);
                     self.status = EngineStatus::Failed(error.clone());
                     self.status_detail = "SAS 工作区连接失败".to_string();
                 }
@@ -2492,6 +2575,7 @@ impl IdeApp {
                 self.status_detail = "正在执行 SAS 程序...".to_string();
                 self.listing_lines.clear();
                 self.output_files.clear();
+                self.pending_rtf_checks.clear();
                 self.fetching_output_file = None;
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
@@ -2508,6 +2592,14 @@ impl IdeApp {
             }
             EngineEvent::OutputFiles(files) => {
                 self.output_files = files;
+            }
+            EngineEvent::RtfPageChecks(checks) => {
+                self.pending_rtf_checks = checks;
+            }
+            EngineEvent::ProcCompareDetected(reqs) => {
+                for req in reqs.into_iter().take(3) {
+                    self.open_diff_tab(Some(req), window, cx);
+                }
             }
             EngineEvent::OutputFileFetched { path, result } => {
                 if self.fetching_output_file.as_deref() == Some(path.as_str()) {
@@ -2547,18 +2639,51 @@ impl IdeApp {
                 let tail = self.log_stream.finish();
                 self.run_log_lines += tail.len();
                 self.log_lines.extend(tail);
-                let summary = self.log_stream.summary();
-                self.summary = summary;
-                if self.run_log_lines == 0 {
+                let mut summary = self.log_stream.summary();
+                let rtf_checks = std::mem::take(&mut self.pending_rtf_checks);
+                if self.run_log_lines == 0 && rtf_checks.is_empty() {
                     self.log_lines.push(LogLine {
                         kind: LogKind::Normal,
                         text: "（本次运行没有日志输出）".to_string(),
                     });
                 }
+                for check in rtf_checks {
+                    match check.result {
+                        Ok(count) if count.actual == count.planned => {
+                            self.push_log_lines(
+                                LogKind::Note,
+                                &format!(
+                                    "NOTE: [RTF页码] {} — 真实页码: {}，计划页码: {}（一致）",
+                                    check.file_name, count.actual, count.planned
+                                ),
+                            );
+                        }
+                        Ok(count) => {
+                            summary.errors += 1;
+                            self.push_log_lines(
+                                LogKind::Error,
+                                &format!(
+                                    "ERROR: [RTF页码] {} — 真实页码: {}，计划页码: {}（页码不一致）",
+                                    check.file_name, count.actual, count.planned
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            self.push_log_lines(
+                                LogKind::Warning,
+                                &format!(
+                                    "WARNING: [RTF页码] {} — 计算失败: {err}",
+                                    check.file_name
+                                ),
+                            );
+                        }
+                    }
+                }
+                self.summary = summary;
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
                 self.follow_log();
-                self.apply_libraries(libraries);
+                self.apply_libraries(libraries, cx);
                 match datasets {
                     Ok(datasets) => {
                         self.datasets = datasets;
@@ -2642,7 +2767,7 @@ impl IdeApp {
             EngineEvent::LibrariesRefreshed(result) => {
                 if self.refreshing_libraries {
                     self.refreshing_libraries = false;
-                    self.apply_libraries(result);
+                    self.apply_libraries(result, cx);
                 }
             }
             EngineEvent::LibraryMembers { lib, result } => {
@@ -2652,7 +2777,11 @@ impl IdeApp {
                     return;
                 }
                 let members = match result {
-                    Ok(members) => LibMembers::Ready(members),
+                    Ok(members) => {
+                        let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+                        self.notify_diff_library_members(&key, &names, cx);
+                        LibMembers::Ready(members)
+                    }
                     Err(e) => {
                         self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 读取库 {key} 失败：{e}"));
                         LibMembers::Error(e)
@@ -2660,8 +2789,19 @@ impl IdeApp {
                 };
                 self.library_members.insert(key, members);
             }
+            EngineEvent::DiffLoaded { seq, req, result } => {
+                let target = self.groups.iter().flat_map(|g| g.tabs.iter()).find_map(|t| {
+                    match &t.content {
+                        TabContent::Diff(view) if view.read(cx).seq == seq => Some(view.clone()),
+                        _ => None,
+                    }
+                });
+                if let Some(view) = target {
+                    view.update(cx, |v, cx| v.set_loaded(req, result, cx));
+                }
+            }
             EngineEvent::Stopped => {
-                self.clear_workspace_data();
+                self.clear_workspace_data(cx);
                 self.status = EngineStatus::Failed("已停止".to_string());
                 self.status_detail = "SAS 引擎已停止".to_string();
                 self.submitted_files.clear();
@@ -2673,7 +2813,7 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn clear_workspace_data(&mut self) {
+    fn clear_workspace_data(&mut self, cx: &mut Context<Self>) {
         self.refreshing_libraries = false;
         self.library_error = None;
         self.libraries.clear();
@@ -2681,6 +2821,7 @@ impl IdeApp {
         self.library_members.clear();
         self.datasets.clear();
         self.output_files.clear();
+        self.pending_rtf_checks.clear();
         self.fetching_output_file = None;
         // 同名库（特别是 WORK）在新会话中可能完全不同。只移除数据集，保留编辑器及未保存内容。
         let mut empty_groups = Vec::new();
@@ -2688,8 +2829,8 @@ impl IdeApp {
             if !group.tabs.iter().any(Tab::is_dataset) {
                 continue;
             }
-            let active = group.tabs.iter().take(group.active_tab).filter(|t| t.is_editor()).count();
-            group.tabs.retain(Tab::is_editor);
+            let active = group.tabs.iter().take(group.active_tab).filter(|t| t.is_editor() || t.is_diff()).count();
+            group.tabs.retain(|t| t.is_editor() || t.is_diff());
             group.active_tab = active.min(group.tabs.len().saturating_sub(1));
             if group.tabs.is_empty() {
                 empty_groups.push(group.id);
@@ -2698,9 +2839,10 @@ impl IdeApp {
         for id in empty_groups {
             self.remove_group(id);
         }
+        self.reset_diff_tabs_for_workspace(cx);
     }
 
-    fn apply_libraries(&mut self, result: Result<Vec<LibraryInfo>, String>) {
+    fn apply_libraries(&mut self, result: Result<Vec<LibraryInfo>, String>, cx: &mut Context<Self>) {
         match result {
             Ok(libraries) => {
                 self.library_error = None;
@@ -2713,6 +2855,7 @@ impl IdeApp {
                 for lib in &self.expanded_libs {
                     self.library_members.insert(lib.clone(), LibMembers::request(&self.engine, lib));
                 }
+                self.sync_diff_tabs_libraries(cx);
             }
             Err(e) => {
                 self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 刷新逻辑库失败：{e}"));
@@ -3640,6 +3783,7 @@ impl IdeApp {
                 }
                 this.explorer.rows = rows;
                 this.explorer.retain_visible_selection();
+                this.persist_explorer_state();
                 cx.notify();
             });
         })
@@ -3655,6 +3799,7 @@ impl IdeApp {
         let depth = row.depth;
         let root = self.workspace_dir.clone();
         self.explorer.rows[index].kind = FileKind::Folder { expanded: true };
+        self.persist_explorer_state();
         self.explorer_refresh_seq = self.explorer_refresh_seq.wrapping_add(1);
         let seq = self.explorer_refresh_seq;
         cx.notify();
@@ -3699,18 +3844,22 @@ impl IdeApp {
                 }
             }).unwrap_or_else(|| self.workspace_dir.clone())
         };
-        let (index, depth, expand_index) = {
+        let (index, depth, expand_index, uncollapsed) = {
             let tree = &mut self.explorer;
+            let was_collapsed = tree.collapsed;
             tree.collapsed = false;
             if let Some(i) = tree.rows.iter().position(|r| {
                 r.path == parent && matches!(r.kind, FileKind::Folder { .. })
             }) {
                 let collapsed = matches!(tree.rows[i].kind, FileKind::Folder { expanded: false });
-                (i + 1, tree.rows[i].depth + 1, collapsed.then_some(i))
+                (i + 1, tree.rows[i].depth + 1, collapsed.then_some(i), was_collapsed)
             } else {
-                (0, 0, None)
+                (0, 0, None, was_collapsed)
             }
         };
+        if uncollapsed {
+            self.persist_explorer_state();
+        }
         if let Some(i) = expand_index {
             self.expand_explorer_folder(i, cx);
         }
@@ -3825,6 +3974,7 @@ impl IdeApp {
                 }
                 this.explorer.rows = rows;
                 this.explorer.retain_visible_selection();
+                this.persist_explorer_state();
                 if fresh {
                     this.explorer.focused = Some(path.clone());
                     this.explorer.selected.clear();
@@ -3872,6 +4022,7 @@ impl IdeApp {
             let expanded = matches!(self.explorer.rows[index].kind, FileKind::Folder { expanded: true });
             if expanded {
                 self.explorer.toggle(index);
+                self.persist_explorer_state();
                 self.explorer_refresh_seq = self.explorer_refresh_seq.wrapping_add(1);
                 cx.notify();
                 return;
@@ -3921,6 +4072,7 @@ impl IdeApp {
             return;
         }
         self.pending_runs = paths.into_iter().collect();
+        self.pending_run_clear_log = true;
         if self.status != EngineStatus::Running {
             self.start_next_pending_run(cx);
         }
@@ -3971,11 +4123,14 @@ impl IdeApp {
                         if this.status == EngineStatus::Running || !this.submitted_files.is_empty() {
                             this.pending_runs.push_front(path);
                         } else {
+                            if std::mem::take(&mut this.pending_run_clear_log) {
+                                this.clear_log(cx);
+                            }
                             this.push_log_lines(
                                 LogKind::Separator,
                                 &format!("──── 运行 {} ────", file_title(&path)),
                             );
-                            this.submit_code(code, Some(path), cx);
+                            this.submit_code(code, Some(path), false, cx);
                         }
                     }
                     Err(e) => {
@@ -4314,6 +4469,8 @@ impl IdeApp {
             return;
         }
         let root = normalize_path(raw_root);
+        let state_path = self.explorer_state_path.clone();
+        let fallback_state = self.explorer_state.clone();
         self.project_open_seq = self.project_open_seq.wrapping_add(1);
         let seq = self.project_open_seq;
         let executor = cx.background_executor().clone();
@@ -4328,8 +4485,16 @@ impl IdeApp {
                     let display = display_path_for_save(&path);
                     let workspace_dir =
                         std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-                    let rows =
-                        FileTree::collect(&workspace_dir, &HashSet::new(), None);
+                    let state = state_path
+                        .as_deref()
+                        .and_then(|p| crate::explorer_state::load_from(p).ok())
+                        .unwrap_or(fallback_state);
+                    let saved_ws = state.workspace_for(&workspace_dir);
+                    let collapsed = saved_ws.is_some_and(|w| w.collapsed);
+                    let expanded = saved_ws
+                        .map(|w| crate::explorer_state::expanded_paths_for(&workspace_dir, &w.expanded_dirs))
+                        .unwrap_or_default();
+                    let rows = FileTree::collect(&workspace_dir, &expanded, None);
                     let first = rows
                         .iter()
                         .filter(|r| r.depth == 0)
@@ -4340,6 +4505,7 @@ impl IdeApp {
                         display,
                         workspace_dir,
                         rows,
+                        collapsed,
                         first,
                     }
                 })
@@ -4352,6 +4518,7 @@ impl IdeApp {
                     display,
                     workspace_dir,
                     rows,
+                    collapsed,
                     first,
                 } = loaded
                 else {
@@ -4367,6 +4534,7 @@ impl IdeApp {
                 this.active_view = ActivityView::Explorer;
                 if target_key == current_key || display_key == current_key {
                     this.explorer.collapsed = false;
+                    this.persist_explorer_state();
                     this.refresh_files(cx);
                     let name = this.current_project_name();
                     this.status_detail = format!("当前项目：{name}");
@@ -4378,7 +4546,9 @@ impl IdeApp {
                 this.search = WorkspaceSearch::new(window, cx);
                 this.workspace_dir = workspace_dir;
                 this.explorer = FileTree::from_rows(rows);
+                this.explorer.collapsed = collapsed;
                 this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
+                this.persist_explorer_state();
 
                 let now = now_unix();
                 let mut changed = false;
@@ -5920,9 +6090,18 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn submit_code(&mut self, code: String, running_file: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn submit_code(
+        &mut self,
+        code: String,
+        running_file: Option<PathBuf>,
+        clear_log_first: bool,
+        cx: &mut Context<Self>,
+    ) {
         if code.trim().is_empty() {
             return;
+        }
+        if clear_log_first {
+            self.clear_log(cx);
         }
         self.submitted_files.push_back(running_file);
         self.status = EngineStatus::Running;
@@ -5948,26 +6127,29 @@ impl IdeApp {
         };
         let code = editor.read(cx).value().to_string();
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, cx);
+        self.submit_code(code, path, true, cx);
     }
 
     fn run_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_tab().filter(|t| t.is_sas()).and_then(Tab::editor) else {
             return;
         };
+        let full = editor.read(cx).value().to_string();
         let selected = editor.read(cx).selected_text().to_string();
+        let is_full_file = selected.trim().is_empty() || selected == full;
         let code = if selected.trim().is_empty() {
-            editor.read(cx).value().to_string()
+            full
         } else {
             selected
         };
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, cx);
+        self.submit_code(code, path, is_full_file, cx);
     }
 
     fn cancel_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.status == EngineStatus::Running {
             self.pending_runs.clear();
+            self.pending_run_clear_log = false;
             self.submitted_files.truncate(1);
             self.run_load_seq = self.run_load_seq.wrapping_add(1);
             self.pending_run_load = None;
@@ -6122,6 +6304,183 @@ impl IdeApp {
         table.update(cx, |state, cx| {
                 state.focus_handle(cx).focus(window, cx);
             });
+        cx.notify();
+    }
+
+    fn collect_diff_libraries(&self) -> (Vec<String>, HashMap<String, Vec<String>>) {
+        let libs = self.libraries.iter().map(|l| l.name.clone()).collect();
+        let members = self
+            .library_members
+            .iter()
+            .filter_map(|(k, v)| match v {
+                LibMembers::Ready(list) => {
+                    Some((k.clone(), list.iter().map(|d| d.name.clone()).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        (libs, members)
+    }
+
+    fn sync_diff_tabs_libraries(&self, cx: &mut Context<Self>) {
+        let (libs, members) = self.collect_diff_libraries();
+        for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
+            if let TabContent::Diff(view) = &tab.content {
+                view.update(cx, |v, cx| v.sync_libraries(libs.clone(), members.clone(), cx));
+            }
+        }
+    }
+
+    fn notify_diff_library_members(&self, lib: &str, members: &[String], cx: &mut Context<Self>) {
+        for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
+            if let TabContent::Diff(view) = &tab.content {
+                view.update(cx, |v, cx| v.set_library_members(lib, members.to_vec(), cx));
+            }
+        }
+    }
+
+    fn reset_diff_tabs_for_workspace(&self, cx: &mut Context<Self>) {
+        for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
+            if let TabContent::Diff(view) = &tab.content {
+                view.update(cx, |v, cx| v.reset_for_new_workspace(cx));
+            }
+        }
+    }
+
+    fn open_diff_tab(
+        &mut self,
+        initial: Option<CompareRequest>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (libs, members) = self.collect_diff_libraries();
+
+        // 若已有相同对比对或空白 QC 标签页，直接复用并刷新。
+        let reusable = self.groups.iter().enumerate().find_map(|(gi, g)| {
+            g.tabs.iter().enumerate().find_map(|(ti, t)| {
+                let TabContent::Diff(view) = &t.content else {
+                    return None;
+                };
+                let matched = match &initial {
+                    Some(req) => view
+                        .read(cx)
+                        .current_request()
+                        .is_some_and(|cur| cur.same_pair(req)),
+                    None => view.read(cx).is_blank(),
+                };
+                matched.then_some((gi, ti, view.clone()))
+            })
+        });
+
+        if let Some((gi, ti, view)) = reusable {
+            let gid = self.groups[gi].id;
+            self.groups[gi].active_tab = ti;
+            self.active_group_id = gid;
+            view.update(cx, |v, cx| {
+                v.sync_libraries(libs, members, cx);
+                if let Some(req) = &initial {
+                    let seq = v.seq;
+                    v.mark_loading(req, cx);
+                    self.engine.load_diff(seq, req.clone(), MAX_DIFF_ROWS);
+                }
+            });
+            cx.notify();
+            return;
+        }
+
+        self.diff_seq = self.diff_seq.wrapping_add(1);
+        let seq = self.diff_seq;
+        let ide_entity = cx.entity().clone();
+        let on_req_lib = std::rc::Rc::new({
+            let app = ide_entity.clone();
+            move |lib: String, _window: &mut Window, cx: &mut App| {
+                let app = app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |this, cx| {
+                        let key = lib.to_ascii_uppercase();
+                        if matches!(this.library_members.get(&key), Some(LibMembers::Ready(list)) if !list.is_empty()) {
+                            let names: Vec<String> = match this.library_members.get(&key) {
+                                Some(LibMembers::Ready(list)) => list.iter().map(|d| d.name.clone()).collect(),
+                                _ => Vec::new(),
+                            };
+                            this.notify_diff_library_members(&key, &names, cx);
+                        } else {
+                            let m = LibMembers::request(&this.engine, &key);
+                            this.library_members.insert(key, m);
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        });
+        let on_req_diff = std::rc::Rc::new({
+            let app = ide_entity.clone();
+            move |req: CompareRequest, _window: &mut Window, cx: &mut App| {
+                let app = app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |this, cx| {
+                        this.engine.load_diff(seq, req, MAX_DIFF_ROWS);
+                        cx.notify();
+                    });
+                });
+            }
+        });
+        let on_title_changed = std::rc::Rc::new({
+            let app = ide_entity;
+            move |new_title: String, cx: &mut App| {
+                let app = app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |this, cx| {
+                        for tab in this.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
+                            if let TabContent::Diff(view) = &tab.content {
+                                if view.read(cx).seq == seq {
+                                    tab.title = new_title.clone();
+                                    break;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        });
+
+        let title = match &initial {
+            Some(req) => format!("QC: {} vs {}", req.base_label(), req.comp_label()),
+            None => "数据集 QC 对比".to_string(),
+        };
+        let req_to_load = initial.clone();
+        let diff_view = cx.new(|cx| {
+            DiffView::new(
+                seq,
+                initial,
+                libs,
+                members,
+                on_req_lib,
+                on_req_diff,
+                on_title_changed,
+                window,
+                cx,
+            )
+        });
+
+        let gi = self.ensure_active_group();
+        let group = &mut self.groups[gi];
+        group.tabs.push(Tab {
+            path: None,
+            title,
+            dirty: false,
+            content: TabContent::Diff(diff_view),
+            cursor_line: 1,
+            cursor_col: 1,
+            _sub: None,
+            _cursor_sub: None,
+        });
+        group.active_tab = group.tabs.len() - 1;
+
+        if let Some(req) = req_to_load {
+            self.engine.load_diff(seq, req, MAX_DIFF_ROWS);
+        }
         cx.notify();
     }
 
@@ -6293,6 +6652,9 @@ impl IdeApp {
                 .disabled(!can_run),
             )
             .separator()
+            .item(menu_item(&e, "数据集 QC 对比…", |this, w, cx| {
+                this.open_diff_tab(None, w, cx)
+            }))
             .item(menu_item(&e, "SAS IOM 连接配置…", |this, w, cx| {
                 this.open_iom_connect_modal(w, cx)
             }))
@@ -6966,6 +7328,7 @@ impl IdeApp {
             .child(action("explorer-collapse", ICON_COLLAPSE_ALL, "全部折叠", |app, w, cx| {
                 app.cancel_explorer_create(w, cx);
                 app.explorer.collapse_folders();
+                app.persist_explorer_state();
                 app.explorer_refresh_seq = app.explorer_refresh_seq.wrapping_add(1);
             }))
     }
@@ -7164,6 +7527,7 @@ impl IdeApp {
                             this.cancel_explorer_create(window, cx);
                             this.explorer.focused = None;
                             this.explorer.collapsed = !this.explorer.collapsed;
+                            this.persist_explorer_state();
                             cx.notify();
                         }))
                         .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
@@ -7218,6 +7582,16 @@ impl IdeApp {
                         .when(!self.refreshing_libraries && self.library_error.is_some() && !self.libraries.is_empty(), |s| {
                             s.child(div().text_size(px(11.)).text_color(hsla(WARNING_FG)).child("未更新"))
                         })
+                        .child(
+                            Button::new("libraries-diff")
+                                .xsmall()
+                                .ghost()
+                                .label("QC对比")
+                                .tooltip("选择两个数据集进行差异对比")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_diff_tab(None, window, cx);
+                                })),
+                        )
                         .child(Button::new("libraries-refresh").xsmall().ghost()
                             .icon(svg_icon(ICON_REFRESH, 15., hsla(FG)))
                             .tooltip(self.library_error.clone().unwrap_or_else(|| "刷新逻辑库".into()))
@@ -7225,7 +7599,7 @@ impl IdeApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 match this.engine.refresh_libraries() {
                                     Ok(()) => this.refreshing_libraries = true,
-                                    Err(e) => this.apply_libraries(Err(e)),
+                                    Err(e) => this.apply_libraries(Err(e), cx),
                                 }
                                 cx.notify();
                             }))),
@@ -7335,6 +7709,7 @@ impl IdeApp {
             let closer = entity.clone();
             let title = tab.title.clone();
             let is_dataset = tab.is_dataset();
+            let is_diff = tab.is_diff();
             let show_left = matches!(
                 self.tab_drop_target,
                 Some(TabDropTarget::TabBar { group_id, index }) if group_id == gid && index == i
@@ -7405,7 +7780,7 @@ impl IdeApp {
                             this.set_tab_drag_state(None, Some(target), cx);
                         }
                     }))
-                    .child(if is_dataset {
+                    .child(if is_dataset || is_diff {
                         dataset_icon(15.)
                     } else {
                         file_icon(15.)
@@ -9319,6 +9694,9 @@ impl IdeApp {
             TabContent::Dataset { info, status, table } => {
                 return self.render_dataset_pane(&ws_name, info, status, table);
             }
+            TabContent::Diff(view) => {
+                return view.clone().into_any_element();
+            }
         };
         let crumbs = h_flex()
             .h(px(24.))
@@ -10433,6 +10811,7 @@ impl IdeApp {
             Some(TabContent::Dataset { info, .. }) => div()
                 .child(format!("{} 行 × {} 列", info.nobs, info.nvar))
                 .into_any_element(),
+            Some(TabContent::Diff(_)) => div().child("QC 对比").into_any_element(),
             _ => div().child(format!("Ln {ln}, Col {col}")).into_any_element(),
         };
         let project_badge: Option<AnyElement> = if self
@@ -13421,5 +13800,399 @@ mod search_tests {
             assert!(view.read(cx).output_files.is_empty());
             assert!(view.read(cx).fetching_output_file.is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    fn full_file_run_clears_log_while_partial_selection_appends(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let sas_path = dir.path().join("demo.sas");
+        fs::write(&sas_path, "data a;\nrun;\nquit;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        let editor = cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.engine = engine;
+                app.focus_active_editor(w, cx);
+                app.active_tab().unwrap().editor().unwrap().clone()
+            })
+        });
+
+        // 1. 仅运行选中片段时，保留已有日志并追加。
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.push_log_lines(super::LogKind::Note, "NOTE: old log");
+            });
+            editor.update(cx, |state, cx| state.set_selected_range(0..7, cx));
+        });
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "data a;"));
+        cx.update(|_, cx| {
+            let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
+            assert!(texts.contains(&"NOTE: old log"), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains("提交 1 行 SAS 代码")), "{texts:?}");
+        });
+
+        // 2. 未选中文本按 F3 运行整份文件时，先清空旧日志。
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| app.finish_run(None, cx));
+            editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+        });
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "data a;\nrun;\nquit;"));
+        cx.update(|_, cx| {
+            let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts, vec!["──── 提交 3 行 SAS 代码 ────"]);
+        });
+
+        // 3. 调用 run_all 运行整份文件时，先清空旧日志。
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.finish_run(None, cx);
+                app.push_log_lines(super::LogKind::Note, "NOTE: stale before run_all");
+                app.run_all(w, cx);
+            });
+        });
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        cx.update(|_, cx| {
+            let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts, vec!["──── 提交 3 行 SAS 代码 ────"]);
+        });
+
+        // 4. 资源管理器运行整份文件时，先清空旧日志并保留“运行/提交”分隔行。
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.finish_run(None, cx);
+                app.push_log_lines(super::LogKind::Note, "NOTE: stale before explorer run");
+            });
+            w.click(("file-row", 0usize), cx);
+            view.update(cx, |app, cx| app.run_explorer_selected(w, cx));
+        });
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        cx.update(|_, cx| {
+            let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                vec!["──── 运行 demo.sas ────", "──── 提交 3 行 SAS 代码 ────"]
+            );
+        });
+
+        // 5. 空文件运行不应清空已有日志。
+        press(cx, "ctrl-n");
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.finish_run(None, cx);
+                app.push_log_lines(super::LogKind::Note, "NOTE: keep on empty");
+                app.run_all(w, cx);
+            });
+        });
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            assert!(view.read(cx).log_lines.iter().any(|l| l.text == "NOTE: keep on empty"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rtf_page_check_logs_note_on_match_and_error_on_mismatch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+
+        // 1. 页码一致 -> NOTE，不计为 error。
+        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RtfPageChecks(vec![super::RtfPageCheck {
+            path: r"C:\out\ok.rtf".into(),
+            file_name: "ok.rtf".into(),
+            result: Ok(crate::rtf::RtfPageCount { actual: 3, planned: 3 }),
+        }])).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(),
+            listing: String::new(),
+            elapsed: std::time::Duration::from_millis(10),
+            datasets: Ok(vec![]),
+            libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.summary.errors, 0);
+            assert!(app.log_lines.iter().any(|l| {
+                l.kind == super::LogKind::Note
+                    && l.text.contains("ok.rtf")
+                    && l.text.contains("真实页码: 3")
+                    && l.text.contains("计划页码: 3")
+            }), "{:?}", app.log_lines);
+        });
+
+        // 2. 页码不一致 -> ERROR，且计入 summary.errors。
+        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RtfPageChecks(vec![super::RtfPageCheck {
+            path: r"C:\out\bad.rtf".into(),
+            file_name: "bad.rtf".into(),
+            result: Ok(crate::rtf::RtfPageCount { actual: 4, planned: 2 }),
+        }])).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(),
+            listing: String::new(),
+            elapsed: std::time::Duration::from_millis(10),
+            datasets: Ok(vec![]),
+            libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.summary.errors, 1);
+            assert!(app.log_lines.iter().any(|l| {
+                l.kind == super::LogKind::Error
+                    && l.text.contains("bad.rtf")
+                    && l.text.contains("真实页码: 4")
+                    && l.text.contains("计划页码: 2")
+            }), "{:?}", app.log_lines);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn libraries_diff_button_opens_qc_diff_tab(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("libraries-diff", cx);
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert!(app.active_tab().unwrap().is_diff());
+            assert_eq!(app.active_tab().unwrap().title, "数据集 QC 对比");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn proc_compare_event_opens_diff_tab_and_renders_loaded_diff(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        let req = crate::diff::CompareRequest {
+            base_lib: "WORK".into(),
+            base_name: "A".into(),
+            comp_lib: "WORK".into(),
+            comp_name: "B".into(),
+            keys: vec!["ID".into()],
+            tolerance: 0.0,
+        };
+        events
+            .try_send(EngineEvent::ProcCompareDetected(vec![req.clone()]))
+            .unwrap();
+        cx.run_until_parked();
+
+        let seq = match commands.try_recv() {
+            Ok(Command::LoadDiff { seq, req: r, .. }) => {
+                assert_eq!(r, req);
+                seq
+            }
+            Ok(_) => panic!("expected LoadDiff command"),
+            Err(e) => panic!("expected LoadDiff command, got {e:?}"),
+        };
+
+        let mk = |name: &str, val: f64| crate::diff::Dataset {
+            lib: "WORK".into(),
+            name: name.into(),
+            metadata: Some(crate::diff::DatasetMetadata {
+                name: format!("WORK.{name}"),
+                row_count: 1,
+                column_count: 2,
+                ..Default::default()
+            }),
+            variables: vec![
+                crate::diff::ColumnMeta { name: "ID".into(), is_numeric: false, length: 8, varnum: 1, ..Default::default() },
+                crate::diff::ColumnMeta { name: "X".into(), is_numeric: true, length: 8, varnum: 2, ..Default::default() },
+            ],
+            names: vec!["ID".into(), "X".into()],
+            formats: vec![None, None],
+            columns: vec![
+                vec![crate::diff::Cell::Text("001".into())],
+                vec![crate::diff::Cell::Number(val)],
+            ],
+            rows: 1,
+        };
+
+        events
+            .try_send(EngineEvent::DiffLoaded {
+                seq,
+                req,
+                result: Ok((mk("A", 1.0), mk("B", 2.0))),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.is_diff());
+            assert_eq!(tab.title, "QC: WORK.A vs WORK.B");
+            if let super::TabContent::Diff(dv) = &tab.content {
+                let d = dv.read(cx).diff.as_ref().unwrap();
+                assert_eq!(d.changed_rows, 1);
+                assert_eq!(d.changed_cells, 1);
+            } else {
+                panic!("expected Diff tab");
+            }
+        });
+    }
+
+    fn open_with_explorer_state<'a>(
+        cx: &'a mut TestAppContext,
+        initial_dir: Option<&Path>,
+        state_path: &Path,
+    ) -> (Entity<IdeApp>, &'a mut VisualTestContext) {
+        let mut view = None;
+        let initial = initial_dir.map(Path::to_owned);
+        let state = state_path.to_owned();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| IdeApp::new_with_explorer_state(window, cx, initial, Some(state)));
+            view = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        cx.run_until_parked();
+        (view.unwrap(), cx)
+    }
+
+    #[gpui_kit::test]
+    fn explorer_state_persists_and_restores_workspace_and_expanded_folders(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::bind_keys(cx);
+        });
+        let ws_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("explorer.json");
+        let root = ws_dir.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/deep.sas"), "data x; run;").unwrap();
+        fs::create_dir_all(root.join("c")).unwrap();
+        fs::write(root.join("c/other.sas"), "data y; run;").unwrap();
+
+        let (view, vcx) = open_with_explorer_state(cx, Some(root), &state_path);
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.click(("folder-row", 0usize), cx); // 展开 a
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.click(("folder-row", 1usize), cx); // 展开 a/b
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(view.read(cx).explorer.rows.iter().any(|r| r.path == root.join("a/b/deep.sas")));
+        });
+        let saved = crate::explorer_state::load_from(&state_path).unwrap();
+        assert_eq!(saved.workspace_for(root).unwrap().expanded_dirs, vec!["a", "a/b"]);
+
+        // 模拟重启软件（不传入 initial_dir）。
+        let (view, vcx) = open_with_explorer_state(cx, None, &state_path);
+        vcx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(
+                crate::projects::path_key(&app.workspace_dir.to_string_lossy()),
+                crate::projects::path_key(&root.to_string_lossy())
+            );
+            assert!(!app.explorer.collapsed);
+            assert!(app.explorer.rows.iter().any(|r| r.path == root.join("a/b/deep.sas")));
+            assert!(!app.explorer.rows.iter().any(|r| r.path == root.join("c/other.sas")));
+            let c_row = app.explorer.rows.iter().find(|r| r.path == root.join("c")).unwrap();
+            assert!(matches!(c_row.kind, super::FileKind::Folder { expanded: false }));
+        });
+
+        // 折叠根目录后重启，应保持根目录折叠状态。
+        vcx.update(|w, cx| {
+            w.click("explorer-root", cx);
+        });
+        vcx.run_until_parked();
+        let (view, vcx) = open_with_explorer_state(cx, None, &state_path);
+        vcx.update(|_, cx| {
+            assert!(view.read(cx).explorer.collapsed);
+        });
+
+        // 展开根目录并点击“全部折叠”后重启，所有子文件夹应为折叠状态。
+        vcx.update(|w, cx| {
+            w.click("explorer-root", cx);
+            w.hover("explorer-root", cx);
+            w.click("explorer-collapse", cx);
+        });
+        vcx.run_until_parked();
+        let (view, vcx) = open_with_explorer_state(cx, None, &state_path);
+        vcx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.explorer.collapsed);
+            assert!(!app.explorer.rows.iter().any(|r| r.path == root.join("a/b/deep.sas")));
+            assert!(app.explorer.rows.iter().all(|r| !matches!(r.kind, super::FileKind::Folder { expanded: true })));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_state_prunes_deleted_subfolder_and_preserves_per_workspace_trees(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::bind_keys(cx);
+        });
+        let ws1_dir = tempfile::tempdir().unwrap();
+        let ws2_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_path = state_dir.path().join("explorer.json");
+        let ws1 = ws1_dir.path();
+        let ws2 = ws2_dir.path();
+        fs::create_dir_all(ws1.join("a/b")).unwrap();
+        fs::write(ws1.join("a/b/deep.sas"), "data x; run;").unwrap();
+        fs::create_dir_all(ws2.join("x")).unwrap();
+        fs::write(ws2.join("x/inner.sas"), "data y; run;").unwrap();
+
+        let (view, vcx) = open_with_explorer_state(cx, Some(ws1), &state_path);
+        vcx.update(|w, cx| {
+            w.activate_window();
+            w.click(("folder-row", 0usize), cx); // ws1: 展开 a
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.click(("folder-row", 1usize), cx); // ws1: 展开 a/b
+        });
+        vcx.run_until_parked();
+
+        // 切换到 ws2 并展开 x。
+        vcx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_project_path(&ws2.to_string_lossy(), w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.click(("folder-row", 0usize), cx); // ws2: 展开 x
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(view.read(cx).explorer.rows.iter().any(|r| r.path == ws2.join("x/inner.sas")));
+        });
+
+        // 切回 ws1，应恢复 ws1 独立的展开状态（a 和 a/b）。
+        vcx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_project_path(&ws1.to_string_lossy(), w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer.rows.iter().any(|r| r.path == ws1.join("a/b/deep.sas")));
+        });
+
+        // 删除磁盘上的 a/b 后重启，不应报错且应自动清理已删除记录，同时保留 a 展开。
+        fs::remove_dir_all(ws1.join("a/b")).unwrap();
+        let (view, vcx) = open_with_explorer_state(cx, None, &state_path);
+        vcx.update(|_, cx| {
+            let app = view.read(cx);
+            let a_row = app.explorer.rows.iter().find(|r| r.path == ws1.join("a")).unwrap();
+            assert!(matches!(a_row.kind, super::FileKind::Folder { expanded: true }));
+            assert!(!app.explorer.rows.iter().any(|r| r.path == ws1.join("a/b")));
+        });
+        let saved = crate::explorer_state::load_from(&state_path).unwrap();
+        assert_eq!(saved.workspace_for(ws1).unwrap().expanded_dirs, vec!["a"]);
+        assert_eq!(saved.workspace_for(ws2).unwrap().expanded_dirs, vec!["x"]);
     }
 }

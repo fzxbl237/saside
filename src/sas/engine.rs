@@ -24,6 +24,13 @@ pub struct OutputFileInfo {
     pub kind: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtfPageCheck {
+    pub path: String,
+    pub file_name: String,
+    pub result: Result<crate::rtf::RtfPageCount, String>,
+}
+
 impl OutputFileInfo {
     pub fn file_name(&self) -> &str {
         self.path
@@ -103,6 +110,8 @@ pub enum EngineEvent {
     RunStarted,
     LogChunk(String),
     OutputFiles(Vec<OutputFileInfo>),
+    RtfPageChecks(Vec<RtfPageCheck>),
+    ProcCompareDetected(Vec<crate::diff::CompareRequest>),
     RunFinished {
         log: String,
         listing: String,
@@ -113,6 +122,11 @@ pub enum EngineEvent {
     RunFailed(String),
     OutputFileFetched { path: String, result: Result<PathBuf, String> },
     DatasetLoaded { lib: String, name: String, result: Result<DatasetPayload, String> },
+    DiffLoaded {
+        seq: u64,
+        req: crate::diff::CompareRequest,
+        result: Result<(crate::diff::Dataset, crate::diff::Dataset), String>,
+    },
     LibraryMembers { lib: String, result: Result<Vec<DatasetInfo>, String> },
     Stopped,
 }
@@ -122,6 +136,7 @@ pub(crate) enum Command {
     Connect { config: ConnectionConfig },
     Submit { code: String },
     LoadDataset { lib: String, name: String, max_rows: u64 },
+    LoadDiff { seq: u64, req: crate::diff::CompareRequest, max_rows: u64 },
     FetchOutputFile { path: String },
     RefreshLibraries,
     LoadLibrary { lib: String },
@@ -173,6 +188,10 @@ impl EngineHandle {
             name: name.to_string(),
             max_rows,
         });
+    }
+
+    pub fn load_diff(&self, seq: u64, req: crate::diff::CompareRequest, max_rows: u64) {
+        let _ = self.tx.send(Command::LoadDiff { seq, req, max_rows });
     }
 
     pub fn refresh_libraries(&self) -> Result<(), String> {
@@ -326,6 +345,41 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let Some(w) = ws.as_ref() else { continue };
                     let result = read_dataset(&w.workspace, &lib, &name, max_rows);
                     let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded { lib, name, result });
+                }
+                Command::LoadDiff { seq, req, max_rows } => {
+                    if ws.is_none() {
+                        let failed = match ensure_workspace(&mut ws, &config) {
+                            Ok(()) => None,
+                            Err(e) => Some(format!("SAS 工作区尚未就绪: {e}")),
+                        };
+                        if let Some(msg) = failed {
+                            let _ = ev_tx.send_blocking(EngineEvent::DiffLoaded {
+                                seq,
+                                req,
+                                result: Err(msg),
+                            });
+                            continue;
+                        }
+                    }
+                    let Some(w) = ws.as_ref() else { continue };
+                    let result = read_diff_dataset(
+                        &w.workspace,
+                        &w.language,
+                        &req.base_lib,
+                        &req.base_name,
+                        max_rows,
+                    )
+                    .and_then(|left| {
+                        let right = read_diff_dataset(
+                            &w.workspace,
+                            &w.language,
+                            &req.comp_lib,
+                            &req.comp_name,
+                            max_rows,
+                        )?;
+                        Ok((left, right))
+                    });
+                    let _ = ev_tx.send_blocking(EngineEvent::DiffLoaded { seq, req, result });
                 }
                 Command::FetchOutputFile { path } => {
                     let result = match ws.as_ref() {
@@ -1002,7 +1056,15 @@ fn run_submit(
         }
         let output_files = extract_output_files(&ods_events, &run_log);
         if !output_files.is_empty() {
+            let checks = check_rtf_output_pages(&w.workspace, &output_files);
             let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
+            if !checks.is_empty() {
+                let _ = ev_tx.send_blocking(EngineEvent::RtfPageChecks(checks));
+            }
+        }
+        let compare_reqs = extract_proc_compare_requests(code, &run_log, &listing);
+        if !compare_reqs.is_empty() {
+            let _ = ev_tx.send_blocking(EngineEvent::ProcCompareDetected(compare_reqs));
         }
         let libraries = query_libraries(Some(w));
         let output_targets = extract_output_dataset_targets(&mem_events, has_mem_sub, &run_log);
@@ -1026,7 +1088,15 @@ fn run_submit(
                 let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
                 let output_files = extract_output_files(&ods_events, &log);
                 if !output_files.is_empty() {
+                    let checks = check_rtf_output_pages(&w.workspace, &output_files);
                     let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
+                    if !checks.is_empty() {
+                        let _ = ev_tx.send_blocking(EngineEvent::RtfPageChecks(checks));
+                    }
+                }
+                let compare_reqs = extract_proc_compare_requests(code, &log, &listing);
+                if !compare_reqs.is_empty() {
+                    let _ = ev_tx.send_blocking(EngineEvent::ProcCompareDetected(compare_reqs));
                 }
                 let libraries = query_libraries(Some(w));
                 let output_targets = extract_output_dataset_targets(&mem_events, has_mem_sub, &log);
@@ -1051,6 +1121,234 @@ fn run_submit(
         }
         false
     }
+}
+
+fn split_sas_dataset_ref(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '.'));
+    if s.is_empty() || s.contains('&') || s.contains('%') {
+        return None;
+    }
+    let (lib, name) = match s.split_once('.') {
+        Some((l, n)) => (l.trim(), n.trim()),
+        None => ("WORK", s),
+    };
+    if !valid_sas_name(lib) || !valid_sas_name(name) {
+        return None;
+    }
+    Some((lib.to_ascii_uppercase(), name.to_ascii_uppercase()))
+}
+
+fn strip_sas_block_comments(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_comment = false;
+                i += 2;
+                out.push(' ');
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedCompareBlock {
+    base: Option<(String, String)>,
+    comp: Option<(String, String)>,
+    keys: Vec<String>,
+    tolerance: f64,
+}
+
+fn parse_proc_compare_blocks(code: &str) -> Vec<ParsedCompareBlock> {
+    static RE_BLOCK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?is)\bproc\s+compare\b(.*?);(.*?)(?:\brun\s*;|\bquit\s*;|$)").unwrap()
+    });
+    static RE_BASE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:base|data)\s*=\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)").unwrap()
+    });
+    static RE_COMP: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:compare|comp|c)\s*=\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)").unwrap()
+    });
+    static RE_CRIT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:criterion|crit)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)").unwrap()
+    });
+    static RE_ID: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?is)(?:^|;)\s*id\s+([^;]+);").unwrap()
+    });
+
+    let cleaned = strip_sas_block_comments(code);
+    let mut blocks = Vec::new();
+    for caps in RE_BLOCK.captures_iter(&cleaned) {
+        let header = &caps[1];
+        let body = &caps[2];
+        let base = RE_BASE.captures(header).and_then(|c| split_sas_dataset_ref(&c[1]));
+        let comp = RE_COMP.captures(header).and_then(|c| split_sas_dataset_ref(&c[1]));
+        let tolerance = RE_CRIT
+            .captures(header)
+            .and_then(|c| c[1].parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let mut keys = Vec::new();
+        for id_caps in RE_ID.captures_iter(body) {
+            for tok in id_caps[1].split_whitespace() {
+                if valid_sas_name(tok) {
+                    keys.push(tok.to_ascii_uppercase());
+                }
+            }
+        }
+        blocks.push(ParsedCompareBlock {
+            base,
+            comp,
+            keys,
+            tolerance,
+        });
+    }
+    blocks
+}
+
+/// 从 listing、提交代码和日志中提取本次运行执行过的 `PROC COMPARE` 对比对。
+fn extract_proc_compare_requests(
+    code: &str,
+    run_log: &str,
+    listing: &str,
+) -> Vec<crate::diff::CompareRequest> {
+    static RE_LIST_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"比较\s+([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\s+与\s+([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static RE_LIST_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)Comparison\s+of\s+([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\s+with\s+([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static RE_READ_ZH: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"从数据集\s+([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\.?\s+读取了").unwrap()
+    });
+    static RE_READ_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)observations?\s+read\s+from\s+the\s+data\s+set\s+([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+
+    let blocks = parse_proc_compare_blocks(code);
+    let mut out: Vec<crate::diff::CompareRequest> = Vec::new();
+    let push_pair = |out: &mut Vec<crate::diff::CompareRequest>,
+                     base: (String, String),
+                     comp: (String, String),
+                     hint: Option<&ParsedCompareBlock>| {
+        let matched = blocks
+            .iter()
+            .find(|b| b.base.as_ref() == Some(&base) && b.comp.as_ref() == Some(&comp))
+            .or(hint);
+        let req = crate::diff::CompareRequest {
+            base_lib: base.0,
+            base_name: base.1,
+            comp_lib: comp.0,
+            comp_name: comp.1,
+            keys: matched.map(|b| b.keys.clone()).unwrap_or_default(),
+            tolerance: matched.map_or(0.0, |b| b.tolerance),
+        };
+        if !out.iter().any(|existing| existing.same_pair(&req)) {
+            out.push(req);
+        }
+    };
+
+    // 1. 优先从 listing 解析（可准确覆盖宏内调用的 PROC COMPARE）。
+    for re in [&*RE_LIST_ZH, &*RE_LIST_EN] {
+        for caps in re.captures_iter(listing) {
+            if let (Some(base), Some(comp)) = (
+                split_sas_dataset_ref(&caps[1]),
+                split_sas_dataset_ref(&caps[2]),
+            ) {
+                let single_hint = (blocks.len() == 1).then(|| &blocks[0]);
+                push_pair(&mut out, base, comp, single_hint);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // 2. listing 为空（如 noprint / ods listing close）时，结合日志中 PROCEDURE COMPARE 前的两条读取记录。
+    if run_log.to_ascii_uppercase().contains("PROCEDURE COMPARE") {
+        let mut recent_reads: Vec<(String, String)> = Vec::new();
+        for line in run_log.lines() {
+            if let Some(caps) = RE_READ_ZH.captures(line).or_else(|| RE_READ_EN.captures(line)) {
+                if let Some(ds) = split_sas_dataset_ref(&caps[1]) {
+                    recent_reads.push(ds);
+                    if recent_reads.len() > 2 {
+                        recent_reads.remove(0);
+                    }
+                }
+            } else if line.to_ascii_uppercase().contains("PROCEDURE COMPARE") {
+                if recent_reads.len() == 2 {
+                    let single_hint = (blocks.len() == 1).then(|| &blocks[0]);
+                    push_pair(&mut out, recent_reads[0].clone(), recent_reads[1].clone(), single_hint);
+                }
+                recent_reads.clear();
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // 3. 兜底：若代码包含字面量 proc compare 且日志确有 COMPARE 执行记录。
+    if run_log.to_ascii_uppercase().contains("COMPARE") {
+        for block in &blocks {
+            if let (Some(base), Some(comp)) = (&block.base, &block.comp) {
+                push_pair(&mut out, base.clone(), comp.clone(), Some(block));
+            }
+        }
+    }
+
+    out
+}
+
+fn check_rtf_output_pages(workspace: &IDispatch, output_files: &[OutputFileInfo]) -> Vec<RtfPageCheck> {
+    let mut checks = Vec::new();
+    for file in output_files {
+        let is_rtf = file.kind.eq_ignore_ascii_case("RTF")
+            || file.path.to_ascii_lowercase().ends_with(".rtf");
+        if !is_rtf {
+            continue;
+        }
+        let local = std::path::Path::new(&file.path);
+        let bytes = if local.is_file() {
+            std::fs::read(local).map_err(|e| format!("读取 RTF 文件失败: {e}"))
+        } else {
+            com::read_remote_file(workspace, &file.path, MAX_REMOTE_OUTPUT_BYTES)
+        };
+        let result = bytes.and_then(|data| crate::rtf::analyze_rtf_pages(&data));
+        checks.push(RtfPageCheck {
+            path: file.path.clone(),
+            file_name: file.file_name().to_string(),
+            result,
+        });
+    }
+    checks
 }
 
 /// 启动时 SAS 会自动写入版权与初始化日志，先清空避免污染首次运行输出。
@@ -1430,6 +1728,219 @@ fn read_recordset(rs: &IDispatch, max_rows: u64) -> Result<DatasetPayload, Strin
     Ok(DatasetPayload { columns, rows })
 }
 
+fn read_diff_metadata(
+    language: &IDispatch,
+    lib: &str,
+    name: &str,
+) -> Result<(crate::diff::DatasetMetadata, Vec<crate::diff::ColumnMeta>), String> {
+    let lib_u = lib.to_ascii_uppercase();
+    let name_u = name.to_ascii_uppercase();
+    let tbl_body = format!(
+        r#"
+        set sashelp.vtable(keep=libname memname memtype memlabel nobs nvar obslen compress crdate modate);
+        where memtype='DATA' and upcase(libname)='{lib_u}' and upcase(memname)='{name_u}';
+        putlog '@SI:M|' nobs :best32. '|' nvar :best32. '|' obslen :best32. '|' compress;
+        putlog '@SI:T|' crdate datetime20. '|' modate datetime20.;
+        if not missing(memlabel) then putlog '@SI:L|' memlabel;"#
+    );
+    let mut meta = crate::diff::DatasetMetadata {
+        name: format!("{lib_u}.{name_u}"),
+        ..crate::diff::DatasetMetadata::default()
+    };
+    if let Ok(log) = metadata_log(language, &tbl_body) {
+        if let Ok(rows) = metadata_rows(&log) {
+            for row in rows {
+                if let Some(rest) = row.strip_prefix("M|") {
+                    let mut it = rest.split('|');
+                    meta.row_count = it.next().and_then(|s| parse_uint(s).ok()).unwrap_or(0);
+                    meta.column_count = it.next().and_then(|s| parse_uint(s).ok()).unwrap_or(0) as usize;
+                    meta.row_length = it.next().and_then(|s| parse_uint(s).ok()).unwrap_or(0);
+                    meta.compression = it.next().unwrap_or("").trim().to_string();
+                } else if let Some(rest) = row.strip_prefix("T|") {
+                    let mut it = rest.split('|');
+                    meta.created = it.next().unwrap_or("").trim().to_string();
+                    meta.modified = it.next().unwrap_or("").trim().to_string();
+                } else if let Some(rest) = row.strip_prefix("L|") {
+                    meta.label = rest.trim().to_string();
+                }
+            }
+        }
+    }
+
+    let col_body = format!(
+        r#"
+        set sashelp.vcolumn(keep=libname memname memtype varnum name type length format label);
+        where memtype='DATA' and upcase(libname)='{lib_u}' and upcase(memname)='{name_u}';
+        putlog '@SI:C|' varnum :best32. '|' name '|' type '|' length :best32. '|' format '|' label;"#
+    );
+    let mut cols = Vec::new();
+    let log = metadata_log(language, &col_body)?;
+    for row in metadata_rows(&log)? {
+        if let Some(rest) = row.strip_prefix("C|") {
+            let parts: Vec<&str> = rest.splitn(6, '|').collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let varnum = parse_uint(parts[0]).unwrap_or(0) as usize;
+            let col_name = parts[1].trim().to_string();
+            let is_numeric = parts[2].trim().eq_ignore_ascii_case("num");
+            let length = parse_uint(parts[3]).unwrap_or(0) as u32;
+            let format = parts[4].trim().to_string();
+            let label = parts.get(5).copied().unwrap_or("").trim().to_string();
+            cols.push(crate::diff::ColumnMeta {
+                name: col_name,
+                is_numeric,
+                length,
+                label,
+                format,
+                varnum,
+            });
+        }
+    }
+    cols.sort_by_key(|c| c.varnum);
+    if meta.column_count == 0 {
+        meta.column_count = cols.len();
+    }
+    Ok((meta, cols))
+}
+
+fn read_diff_dataset(
+    workspace: &IDispatch,
+    language: &IDispatch,
+    lib: &str,
+    name: &str,
+    max_rows: u64,
+) -> Result<crate::diff::Dataset, String> {
+    if !valid_sas_name(lib) || !valid_sas_name(name) {
+        return Err(format!("无效的数据集名称: {lib}.{name}"));
+    }
+    let lib_u = lib.to_ascii_uppercase();
+    let name_u = name.to_ascii_uppercase();
+    let (metadata, var_meta) = read_diff_metadata(language, &lib_u, &name_u)?;
+
+    let id = com::get_property(workspace, "UniqueIdentifier")?
+        .as_bstr()
+        .filter(|s| !s.is_empty())
+        .ok_or("无法获取 SAS 工作区标识")?;
+    let keeper = com::create_dispatch("SASObjectManager.ObjectKeeper")?;
+    com::call_method(&keeper, "AddObject", &[Var::i4(1), Var::bstr(&id), Var::dispatch(workspace)])?;
+    let table = format!("{lib_u}.{name_u}");
+    let read_res = (|| {
+        let connection = com::create_dispatch("ADODB.Connection")?;
+        let source = format!("Provider=SAS.IOMProvider.1;SAS Workspace ID={id}");
+        com::call_method(&connection, "Open", &[Var::bstr(&source)])
+            .map_err(|e| format!("无法连接当前工作区，请检查 64 位 SAS IOM OLE DB 提供程序: {e}"))?;
+        let res = read_raw_table(&connection, &table, max_rows);
+        let _ = com::call_method(&connection, "Close", &[]);
+        res
+    })();
+    let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
+    let (col_names, rows) = read_res.map_err(|e| format!("读取数据集 {table} 失败: {e}"))?;
+
+    let mut variables = Vec::with_capacity(col_names.len());
+    let mut formats = Vec::with_capacity(col_names.len());
+    for (idx, col_name) in col_names.iter().enumerate() {
+        let meta = var_meta
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(col_name))
+            .cloned()
+            .unwrap_or_else(|| crate::diff::ColumnMeta {
+                name: col_name.clone(),
+                is_numeric: false,
+                length: 0,
+                label: String::new(),
+                format: String::new(),
+                varnum: idx + 1,
+            });
+        let fmt = if meta.is_numeric {
+            crate::diff::SasFormat::parse_spec(&meta.format)
+        } else {
+            None
+        };
+        variables.push(meta);
+        formats.push(fmt);
+    }
+
+    let mut columns: Vec<Vec<crate::diff::Cell>> = (0..col_names.len())
+        .map(|_| Vec::with_capacity(rows.len()))
+        .collect();
+    for row in &rows {
+        for (c, cell) in row.iter().enumerate() {
+            let is_num = variables[c].is_numeric;
+            let mapped = match cell {
+                com::RawCell::Number(v) => crate::diff::Cell::number(*v),
+                com::RawCell::Text(s) => crate::diff::Cell::Text(s.clone().into_boxed_str()),
+                com::RawCell::Missing => {
+                    if is_num {
+                        crate::diff::Cell::Missing(None)
+                    } else {
+                        crate::diff::Cell::Text(String::new().into_boxed_str())
+                    }
+                }
+            };
+            columns[c].push(mapped);
+        }
+    }
+
+    Ok(crate::diff::Dataset {
+        lib: lib_u,
+        name: name_u,
+        metadata: Some(metadata),
+        variables,
+        names: col_names,
+        formats,
+        columns,
+        rows: rows.len(),
+    })
+}
+
+fn read_raw_table(
+    connection: &IDispatch,
+    table: &str,
+    max_rows: u64,
+) -> Result<(Vec<String>, Vec<Vec<com::RawCell>>), String> {
+    const AD_OPEN_FORWARD_ONLY: i32 = 0;
+    const AD_LOCK_READ_ONLY: i32 = 1;
+    const AD_CMD_TABLE_DIRECT: i32 = 512;
+    let rs = com::create_dispatch("ADODB.Recordset")?;
+    com::put_property(&rs, "ActiveConnection", Var::dispatch(connection))?;
+    // 不设置 SAS Formats="_ALL_"，以获取数值列的精确 f64 原始值。
+    com::call_method(
+        &rs,
+        "Open",
+        &[
+            Var::bstr(table),
+            Var::missing(),
+            Var::i4(AD_OPEN_FORWARD_ONLY),
+            Var::i4(AD_LOCK_READ_ONLY),
+            Var::i4(AD_CMD_TABLE_DIRECT),
+        ],
+    )?;
+    let res = (|| {
+        let fields = com::get_property(&rs, "Fields")?.as_dispatch()?;
+        let count = com::get_property(&fields, "Count")?.as_i32()?;
+        if count <= 0 {
+            return Err("数据集没有可读取的变量".into());
+        }
+        let mut columns = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let field = com::call_method(&fields, "Item", &[Var::i4(i)])?.as_dispatch()?;
+            columns.push(com::get_property(&field, "Name")?.as_bstr().ok_or("无法读取变量名")?);
+        }
+        let batch = (32_768 / columns.len()).clamp(1, 512);
+        let limit = usize::try_from(max_rows).unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        while rows.len() < limit && !com::get_property(&rs, "EOF")?.as_bool()? {
+            let n = batch.min(limit - rows.len());
+            let page = com::call_method(&rs, "GetRows", &[Var::i4(n as i32)])?;
+            rows.extend(page.raw_rows(columns.len(), n)?);
+        }
+        Ok((columns, rows))
+    })();
+    let _ = com::call_method(&rs, "Close", &[]);
+    res
+}
+
 /// 无界面自检：启动工作区、提交一段 SAS 代码并打印日志/结果，返回进程退出码。
 pub fn run_engine_cli(code: String) -> i32 {
     let handle = EngineHandle::spawn();
@@ -1468,6 +1979,30 @@ pub fn run_engine_cli(code: String) -> i32 {
                 print!("{chunk}");
                 let _ = std::io::stdout().flush();
             }
+            Ok(EngineEvent::RtfPageChecks(checks)) => {
+                for check in checks {
+                    match check.result {
+                        Ok(c) if c.actual == c.planned => println!(
+                            "NOTE: [RTF页码] {} — 真实页码: {}，计划页码: {}（一致）",
+                            check.file_name, c.actual, c.planned
+                        ),
+                        Ok(c) => eprintln!(
+                            "ERROR: [RTF页码] {} — 真实页码: {}，计划页码: {}（页码不一致）",
+                            check.file_name, c.actual, c.planned
+                        ),
+                        Err(err) => eprintln!(
+                            "WARNING: [RTF页码] {} — 计算失败: {err}",
+                            check.file_name
+                        ),
+                    }
+                }
+            }
+            Ok(EngineEvent::ProcCompareDetected(reqs)) => {
+                for r in reqs {
+                    println!("[engine] 检测到 PROC COMPARE: {} vs {}", r.base_label(), r.comp_label());
+                }
+            }
+            Ok(EngineEvent::DiffLoaded { .. }) => {}
             Ok(EngineEvent::RunFinished {
                 log,
                 listing,
@@ -1802,16 +2337,20 @@ mod tests {
         engine.submit(code);
         assert!(matches!(next(), EngineEvent::RunStarted));
         let mut found = Vec::new();
+        let mut rtf_checks = Vec::new();
         loop {
             match next() {
                 EngineEvent::LogChunk(_) => {}
                 EngineEvent::OutputFiles(files) => found = files,
+                EngineEvent::RtfPageChecks(checks) => rtf_checks = checks,
                 EngineEvent::RunFinished { .. } => break,
                 event => panic!("{event:?}"),
             }
         }
         assert!(found.iter().any(|f| f.kind == "RTF" && f.file_name().eq_ignore_ascii_case("t1.rtf")), "{found:?}");
         assert!(found.iter().any(|f| f.kind == "PDF" && f.file_name().eq_ignore_ascii_case("r1.pdf")), "{found:?}");
+        assert_eq!(rtf_checks.len(), 1, "{rtf_checks:?}");
+        assert_eq!(rtf_checks[0].result, Ok(crate::rtf::RtfPageCount { actual: 1, planned: 1 }));
 
         // 通过 IFileService 远程读取刚生成的 RTF 文件并校验 RTF 文件头。
         let rtf_path = found.iter().find(|f| f.kind == "RTF").unwrap().path.clone();
@@ -1967,6 +2506,165 @@ mod tests {
         // 第 3 次运行：只读操作不应返回任何输出数据集。
         let run3_out = run("proc print data=sashelp.class(obs=2); run;".to_string());
         assert!(run3_out.is_empty(), "只读运行不应列出数据集: {run3_out:?}");
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_checks_rtf_real_and_planned_pages() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let dir = tempfile::tempdir().unwrap();
+        let matched = dir.path().join("matched.rtf");
+        let overflow = dir.path().join("overflow.rtf");
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let run_checks = |code: String| -> Vec<super::RtfPageCheck> {
+            engine.submit(code);
+            assert!(matches!(next(), EngineEvent::RunStarted));
+            let mut checks = Vec::new();
+            loop {
+                match next() {
+                    EngineEvent::LogChunk(_) | EngineEvent::OutputFiles(_) => {}
+                    EngineEvent::RtfPageChecks(c) => checks = c,
+                    EngineEvent::RunFinished { .. } => return checks,
+                    event => panic!("{event:?}"),
+                }
+            }
+        };
+
+        // 2 个 proc 生成 2 个分节符，每页仅 3 行：计划 2 页，真实 2 页。
+        let c1 = run_checks(format!(
+            "ods rtf file='{}'; \
+             proc print data=sashelp.class(obs=3); run; \
+             proc print data=sashelp.class(obs=3); run; \
+             ods rtf close;",
+            matched.display()
+        ));
+        assert_eq!(c1.len(), 1, "{c1:?}");
+        assert_eq!(c1[0].result, Ok(crate::rtf::RtfPageCount { actual: 2, planned: 2 }));
+
+        // 单个分节内输出大量行导致自动跨页：计划 1 页，真实 > 1 页。
+        let c2 = run_checks(format!(
+            "data work.big_rtf; do i=1 to 120; x=i; y='overflow test line'; output; end; run; \
+             ods rtf file='{}'; \
+             proc print data=work.big_rtf; run; \
+             ods rtf close;",
+            overflow.display()
+        ));
+        assert_eq!(c2.len(), 1, "{c2:?}");
+        let count = c2[0].result.as_ref().unwrap();
+        assert_eq!(count.planned, 1, "{c2:?}");
+        assert!(count.actual > 1, "expected overflow actual > 1, got {count:?}");
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    fn extract_proc_compare_requests_handles_listing_log_and_macros() {
+        use super::extract_proc_compare_requests;
+
+        let zh_list = "比较 WORK.T_BASE 与 MYLIB.T_COMP\n(METHOD=EXACT)";
+        let code = "/* proc compare base=x comp=y; run; */\n\
+                    proc compare base=work.t_base compare=mylib.t_comp criterion=0.001;\n\
+                      id usubjid visit;\n\
+                    run;";
+        let reqs = extract_proc_compare_requests(code, "", zh_list);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].base_label(), "WORK.T_BASE");
+        assert_eq!(reqs[0].comp_label(), "MYLIB.T_COMP");
+        assert_eq!(reqs[0].keys, vec!["USUBJID", "VISIT"]);
+        assert!((reqs[0].tolerance - 0.001).abs() < 1e-12);
+
+        // 宏调用场景：代码无字面量，仅 listing 输出英文 Comparison of ... with ...
+        let en_list = "Comparison of PROD.ADSL with QC.ADSL\n";
+        let reqs_en = extract_proc_compare_requests("%my_cmp(adsl);", "", en_list);
+        assert_eq!(reqs_en.len(), 1);
+        assert_eq!(reqs_en[0].base_label(), "PROD.ADSL");
+        assert_eq!(reqs_en[0].comp_label(), "QC.ADSL");
+
+        // noprint 场景：从日志读取记录兜底
+        let log_np = "NOTE: 从数据集 WORK.A. 读取了 3 个观测\n\
+                      NOTE: 从数据集 WORK.B. 读取了 3 个观测\n\
+                      NOTE: “PROCEDURE COMPARE”所用时间: 0.01 秒";
+        let reqs_np = extract_proc_compare_requests("proc compare base=a comp=b noprint; id id; run;", log_np, "");
+        assert_eq!(reqs_np.len(), 1);
+        assert_eq!(reqs_np[0].base_label(), "WORK.A");
+        assert_eq!(reqs_np[0].comp_label(), "WORK.B");
+        assert_eq!(reqs_np[0].keys, vec!["ID"]);
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_detects_proc_compare_and_loads_diff_datasets() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        engine.submit(
+            "data work.cmp_b; length id $8 txt $10; format dt date9.; \
+             id='001'; x=1.25; dt='01JAN2026'd; txt='Hello'; output; \
+             id='002'; x=.; dt=.; txt='World'; output; run;\n\
+             data work.cmp_c; length id $8 txt $10; format dt date9.; \
+             id='001'; x=1.26; dt='01JAN2026'd; txt='Hello!'; output; \
+             id='002'; x=.; dt=.; txt='World'; output; run;\n\
+             proc compare base=work.cmp_b compare=work.cmp_c; id id; run;"
+                .to_string(),
+        );
+        assert!(matches!(next(), EngineEvent::RunStarted));
+        let mut detected = Vec::new();
+        loop {
+            match next() {
+                EngineEvent::LogChunk(_) | EngineEvent::OutputFiles(_) | EngineEvent::RtfPageChecks(_) => {}
+                EngineEvent::ProcCompareDetected(reqs) => detected = reqs,
+                EngineEvent::RunFinished { .. } => break,
+                event => panic!("{event:?}"),
+            }
+        }
+        assert_eq!(detected.len(), 1, "{detected:?}");
+        assert_eq!(detected[0].base_label(), "WORK.CMP_B");
+        assert_eq!(detected[0].comp_label(), "WORK.CMP_C");
+        assert_eq!(detected[0].keys, vec!["ID"]);
+
+        engine.load_diff(7, detected[0].clone(), 1000);
+        match next() {
+            EngineEvent::DiffLoaded { seq, result, .. } => {
+                assert_eq!(seq, 7);
+                let (left, right) = result.unwrap();
+                let diff = crate::diff::engine::DiffData::build_configured(
+                    left,
+                    right,
+                    detected[0].tolerance,
+                    Default::default(),
+                    detected[0].keys.clone(),
+                );
+                assert_eq!(diff.changed_rows, 1);
+                assert_eq!(diff.changed_cells, 2);
+                assert!(diff.columns.iter().any(|c| c.name.eq_ignore_ascii_case("dt")));
+            }
+            event => panic!("{event:?}"),
+        }
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));
