@@ -35,7 +35,7 @@ use crate::sas::engine::{
     ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
     OutputFileInfo, RtfPageCheck,
 };
-use crate::sas::log::{LogKind, LogLine, LogStreamParser, LogSummary, export_log_bytes};
+use crate::sas::log::{LogContext, LogKind, LogLine, LogStreamParser, LogSummary, export_log_bytes};
 #[cfg(test)]
 use crate::sas::log::parse_log;
 use crate::syntax::sas_highlighter_factory;
@@ -1383,13 +1383,17 @@ impl FindResults {
     }
 
     fn append_log(&mut self, lines: &[LogLine], index: &LogIndex) {
+        // 按可见位置增量查找：新错误可能让较早收到的源码行首次可见。
+        let rows = index.filtered();
+        let count = rows.map_or(lines.len(), <[usize]>::len);
         if self.pattern.is_some() {
-            for row in index.visible_rows(self.scanned_rows..lines.len()) {
+            for position in self.scanned_rows..count {
                 if self.limited { break; }
+                let row = rows.map_or(position, |rows| rows[position]);
                 self.scan(row, &lines[row].text);
             }
         }
-        self.scanned_rows = lines.len();
+        self.scanned_rows = count;
     }
 
     fn seek(&mut self, row: usize, byte: usize) {
@@ -1480,12 +1484,14 @@ struct LogIndex {
     errors: Vec<usize>,
     warnings: Vec<usize>,
     notes: Vec<usize>,
+    context: LogContext,
     filter: Option<LogKind>,
 }
 
 impl LogIndex {
     fn append(&mut self, lines: &[LogLine]) {
         for (row, line) in lines.iter().enumerate().skip(self.indexed) {
+            self.context.append(row, line);
             match line.kind {
                 LogKind::Error => self.errors.push(row),
                 LogKind::Warning => self.warnings.push(row),
@@ -1498,10 +1504,18 @@ impl LogIndex {
 
     fn filtered(&self) -> Option<&[usize]> {
         match self.filter {
-            Some(LogKind::Error) => Some(&self.errors),
-            Some(LogKind::Warning) => Some(&self.warnings),
+            Some(LogKind::Error) => Some(&self.context.errors.rows),
+            Some(LogKind::Warning) => Some(&self.context.warnings.rows),
             Some(LogKind::Note) => Some(&self.notes),
             _ => None,
+        }
+    }
+
+    fn divider_before(&self, row: usize) -> bool {
+        match self.filter {
+            Some(LogKind::Error) => self.context.errors.divider_before(row),
+            Some(LogKind::Warning) => self.context.warnings.divider_before(row),
+            _ => false,
         }
     }
 
@@ -1738,7 +1752,7 @@ pub struct IdeApp {
 #[derive(Clone, Debug)]
 enum UpdateStatus {
     Idle,
-    Checking { silent: bool },
+    Checking,
     UpToDate { latest_tag: String },
     Available(crate::updater::ReleaseInfo),
     Downloading {
@@ -2618,6 +2632,7 @@ impl IdeApp {
                 }
             }
             EngineEvent::RunStarted => {
+                self.log_index.context.end_step();
                 self.status = EngineStatus::Running;
                 self.status_detail = "正在执行 SAS 程序...".to_string();
                 self.listing_lines.clear();
@@ -2719,6 +2734,8 @@ impl IdeApp {
                         text: "（本次运行没有日志输出）".to_string(),
                     });
                 }
+                self.follow_log();
+                self.log_index.context.end_step();
                 for check in rtf_checks {
                     match check.result {
                         Ok(count) if count.actual == count.planned => {
@@ -2754,7 +2771,6 @@ impl IdeApp {
                 self.summary = summary;
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
-                self.follow_log();
                 self.apply_libraries(libraries, cx);
                 match datasets {
                     Ok(datasets) => {
@@ -6196,7 +6212,7 @@ impl IdeApp {
         }
         self.update_check_seq = self.update_check_seq.wrapping_add(1);
         let seq = self.update_check_seq;
-        self.update_status = UpdateStatus::Checking { silent };
+        self.update_status = UpdateStatus::Checking;
         if !silent {
             cx.notify();
         }
@@ -6427,6 +6443,10 @@ impl IdeApp {
     }
 
     fn run_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_selection(false, cx);
+    }
+
+    fn submit_selection(&mut self, debug: bool, cx: &mut Context<Self>) {
         let Some(editor) = self.active_tab().filter(|t| t.is_sas()).and_then(Tab::editor) else {
             return;
         };
@@ -6439,7 +6459,12 @@ impl IdeApp {
             selected
         };
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, is_full_file, cx);
+        if debug && !code.trim().is_empty() {
+            self.bottom_tab = BottomTab::Log;
+            self.submit_code(crate::sas::engine::debug_code(&code), path, is_full_file, cx);
+        } else {
+            self.submit_code(code, path, is_full_file, cx);
+        }
     }
 
     fn cancel_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -8197,6 +8222,20 @@ impl IdeApp {
                     move |_, window, cx| app.update(cx, |this, cx| this.run_selection(window, cx)),
                 ).test_support()
             };
+            let debug_btn = {
+                let app = entity.clone();
+                icon_action(
+                    format!("tab-bar-debug-{gid}"),
+                    svg_icon(ICON_DEBUG, 16., hsla(INFO_FG)),
+                    26.,
+                    16.,
+                    hsla(INFO_FG),
+                    hsla(HOVER_BG),
+                    move |_, _, cx| app.update(cx, |this, cx| this.submit_selection(true, cx)),
+                ).test_support().tooltip(|w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new("调试运行：忽略 PROC PRINTTO 的 LOG= 重定向").build(w, cx)
+                })
+            };
             let stop_btn = {
                 let app = entity.clone();
                 icon_action(
@@ -8265,7 +8304,7 @@ impl IdeApp {
                     .items_center()
                     .gap_0p5()
                     .when(running, |s| s.child(stop_btn))
-                    .when(!running && can_run, |s| s.child(run_btn))
+                    .when(!running && can_run, |s| s.child(run_btn).child(debug_btn))
                     .child(panel_btn)
                     .child(more_btn)
                     .into_any_element(),
@@ -10650,6 +10689,9 @@ impl IdeApp {
                                                     .items_center()
                                                     .overflow_hidden()
                                                     .when(current, |row| row.bg(hsla(INFO_BG)))
+                                                    .when(this.log_index.divider_before(ix), |row| {
+                                                        row.border_t_1().border_color(hsla(MUTED).opacity(0.55))
+                                                    })
                                                     .when(gutter > 0., |row| row.child(
                                                         div().flex_none().w(px(gutter)).pr(px(12.)).text_right()
                                                             .font_family(mono.clone()).text_size(px(11.5))
@@ -11335,7 +11377,7 @@ impl IdeApp {
                 colors.muted.opacity(0.35),
                 None,
             ),
-            UpdateStatus::Checking { .. } => (
+            UpdateStatus::Checking => (
                 "正在连接 GitHub Releases 检查更新…".into(),
                 colors.primary,
                 colors.primary.opacity(0.14),
@@ -11540,7 +11582,7 @@ impl IdeApp {
                         .into_any_element(),
                 )
             }
-            UpdateStatus::Checking { .. } => Some(
+            UpdateStatus::Checking => Some(
                 Button::new("update-checking-btn")
                     .primary()
                     .loading(true)
@@ -12927,6 +12969,86 @@ mod search_tests {
             assert!(w.try_find("log-panel").is_none());
             assert!(w.try_find("btn-clear-output").is_some());
         });
+    }
+
+    #[gpui_kit::test]
+    fn debug_printto_button_respects_selection_and_leaves_source_intact(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let part = "proc printto log='test.log' new;run;\n%put visible;";
+        let full = format!("{part}\nproc printto;run;");
+        let path = dir.path().join("debug.sas");
+        fs::write(&path, &full).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.engine = engine;
+            app.focus_active_editor(w, cx);
+            app.active_tab().unwrap().editor().unwrap().clone()
+        }));
+        for (range, expected) in [(0..part.len(), part), (0..0, full.as_str())] {
+            cx.update(|w, cx| {
+                editor.update(cx, |state, cx| state.set_selected_range(range, cx));
+                let gid = view.read(cx).active_group_id;
+                w.render_frame(cx);
+                w.click(format!("tab-bar-debug-{gid}"), cx);
+                w.render_frame(cx);
+                assert!(w.try_find(format!("tab-bar-debug-{gid}")).is_none());
+                assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_some());
+                assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected.replace("'test.log'", "log")));
+                assert_eq!(editor.read(cx).value().to_string(), full);
+                assert!(!view.read(cx).active_tab().unwrap().dirty);
+                view.update(cx, |app, cx| app.finish_run(None, cx));
+            });
+            press(cx, "f3");
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            cx.update(|_, cx| view.update(cx, |app, cx| app.finish_run(None, cx)));
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), full);
+    }
+
+    #[gpui_kit::test]
+    fn log_filter_steps_stream_search_and_dividers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let log = concat!(
+            "1 data ok; run;\nNOTE: done\n",
+            "2 DATA fail;\n3  set work.missing;\nERROR: not found\n4 run;\n",
+            "NOTE: stopped\nWARNING: incomplete\n",
+            "5 proc sql;\n6 select bad from t;\n         ---\n         22\n",
+            "ERROR 22-322: syntax\n  details\nERROR: second\n7 quit;\n",
+            "8 data clean; run;\n9 proc sort data=x;run;\n警告：重复\n",
+        );
+        append_run(&view, cx, log);
+        click_log_filter(cx, "log-filter-error");
+        cx.update(|_, cx| {
+            let index = &view.read(cx).log_index;
+            assert_eq!(index.filtered().unwrap(), [2,3,4,5,8,9,10,11,12,13,14,15]);
+            assert_eq!(index.errors, [4,12,13,14]);
+            assert!(index.divider_before(8) && index.divider_before(14));
+            assert!(!index.divider_before(2) && !index.divider_before(13));
+            assert_eq!(index.position(9), Some(5));
+        });
+        press(cx, "ctrl-a");
+        let copied = copy_text(cx).unwrap();
+        assert!(copied.starts_with("2 DATA fail;\n3  set work.missing;\nERROR: not found\n4 run;\n5 proc sql;"));
+        assert!(!copied.contains("WARNING") && !copied.contains("NOTE:"));
+        click_log_filter(cx, "log-filter-warning");
+        cx.update(|_, cx| {
+            let index = &view.read(cx).log_index;
+            assert_eq!(index.filtered().unwrap(), [2,3,5,7,17,18]);
+            assert!(index.divider_before(17));
+        });
+        press(cx, "ctrl-f");
+        cx.simulate_input("late_code");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunStarted, w, cx);
+            app.on_engine_event(EngineEvent::LogChunk("10 data late_code;\n11 set x;\n".into()), w, cx);
+            assert!(app.find.results.hits.is_empty());
+            app.on_engine_event(EngineEvent::LogChunk("12 run;\nWARNING: late\n".into()), w, cx);
+            assert_eq!(app.find.results.active().unwrap().line, 19);
+            assert!(app.log_index.divider_before(19));
+            assert_eq!(app.log_index.filtered().unwrap(), [2,3,5,7,17,18,19,20,21,22]);
+        }));
     }
 
     #[gpui_kit::test]
@@ -15229,6 +15351,55 @@ mod search_tests {
             let v = dv.read(cx);
             assert!(v.h_scroll.offset().x < px(0.), "expected horizontal shift+wheel scroll, got {:?}", v.h_scroll.offset().x);
             assert_eq!(v.row_scroll.0.borrow().base_handle.offset().y, vy_after_wheel);
+        });
+
+        // 左右双表：左右面板各一个水平滚动条且联动。
+        cx.update(|w, cx| {
+            w.click("diff-mode-split", cx);
+            w.render_frame(cx);
+            assert!(dv.read(cx).is_split_mode());
+        });
+        cx.run_until_parked();
+        let right_bounds = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let v = dv.read(cx);
+            assert_eq!(v.split_h_scroll.offset_x(), px(0.));
+            assert!(v.split_panel_w.get() > 0.0, "split panel width should be measured");
+            let left = w.find("diff-grid-hscrollbar-left-wrap").bounds();
+            let right = w.find("diff-grid-hscrollbar-right-wrap").bounds();
+            assert!(left.size.width > px(0.) && right.size.width > px(0.));
+            assert!(right.left() >= left.right(), "split scrollbars should be side by side");
+            assert_eq!(left.bottom(), right.bottom());
+            assert!((left.size.width - right.size.width).abs() <= px(1.));
+            let root = w.find("diff-grid-root").bounds();
+            assert_eq!(left.bottom(), root.bottom());
+            right
+        });
+        // Shift + 滚轮联动左右面板水平滚动。
+        cx.simulate_event(ScrollEvent {
+            position: grid_center,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            modifiers: Modifiers { shift: true, ..Default::default() },
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+        let split_off_before = cx.update(|_, cx| {
+            let v = dv.read(cx);
+            let off = v.split_h_scroll.offset_x();
+            assert!(off < px(0.), "expected split horizontal shift+wheel scroll, got {off:?}");
+            assert_eq!(v.row_scroll.0.borrow().base_handle.offset().y, vy_after_wheel);
+            off
+        });
+        // 点击右侧水平滚动条轨道，共享偏移更新，左右面板同步。
+        let click_pos = point(right_bounds.right() - px(20.), right_bounds.center().y);
+        cx.simulate_mouse_move(click_pos, None, Modifiers::default());
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.simulate_click(click_pos, Modifiers::default());
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.update(|_, cx| {
+            let off_after = dv.read(cx).split_h_scroll.offset_x();
+            assert_ne!(off_after, split_off_before, "clicking right scrollbar track should update linked offset");
         });
     }
 

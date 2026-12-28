@@ -1,11 +1,11 @@
-use std::cell::Cell as BoundsCell;
+use std::cell::{Cell as BoundsCell, Cell as SharedCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -48,6 +48,45 @@ enum DiffLoadStatus {
     Loading,
     Ready,
     Error(String),
+}
+
+#[derive(Clone)]
+pub(crate) struct SplitHScrollHandle {
+    offset_x: Rc<SharedCell<Pixels>>,
+}
+
+impl SplitHScrollHandle {
+    pub(crate) fn new() -> Self {
+        Self {
+            offset_x: Rc::new(SharedCell::new(px(0.))),
+        }
+    }
+
+    pub(crate) fn offset_x(&self) -> Pixels {
+        self.offset_x.get()
+    }
+
+    pub(crate) fn set_offset_x(&self, x: Pixels) {
+        self.offset_x.set(x);
+    }
+}
+
+impl ScrollbarHandle for SplitHScrollHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        Bounds::default()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        point(self.offset_x.get(), px(0.))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.offset_x.set(offset.x);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        size(px(0.), px(0.))
+    }
 }
 
 pub struct DiffView {
@@ -93,6 +132,8 @@ pub struct DiffView {
 
     pub(crate) row_scroll: UniformListScrollHandle,
     pub(crate) h_scroll: ScrollHandle,
+    pub(crate) split_h_scroll: SplitHScrollHandle,
+    pub(crate) split_panel_w: Rc<SharedCell<f32>>,
     pub(crate) meta_scroll: ScrollHandle,
     pub(crate) table_zoom: f32,
     _subs: Vec<Subscription>,
@@ -235,6 +276,8 @@ impl DiffView {
             picker_search,
             row_scroll: UniformListScrollHandle::new(),
             h_scroll: ScrollHandle::new(),
+            split_h_scroll: SplitHScrollHandle::new(),
+            split_panel_w: Rc::new(SharedCell::new(0.0)),
             meta_scroll: ScrollHandle::new(),
             table_zoom: 1.0,
             _subs: subs,
@@ -317,6 +360,7 @@ impl DiffView {
         self.search_hits.clear();
         self.selected_cell = None;
         self.h_scroll.set_offset(point(px(0.), px(0.)));
+        self.split_h_scroll.set_offset_x(px(0.));
         self.status = DiffLoadStatus::Idle;
         cx.notify();
     }
@@ -331,6 +375,7 @@ impl DiffView {
         self.status = DiffLoadStatus::Loading;
         self.selected_cell = None;
         self.h_scroll.set_offset(point(px(0.), px(0.)));
+        self.split_h_scroll.set_offset_x(px(0.));
         self.copy_notice = None;
         let title = format!("QC: {} vs {}", req.base_label(), req.comp_label());
         (self.on_title_changed)(title, cx);
@@ -364,6 +409,7 @@ impl DiffView {
                 self.status = DiffLoadStatus::Ready;
                 self.selected_cell = None;
                 self.h_scroll.set_offset(point(px(0.), px(0.)));
+                self.split_h_scroll.set_offset_x(px(0.));
                 self.rebuild_indices(cx);
                 // 若存在差异，默认聚焦第一个差异单元格便于直接看详情。
                 if let Some(&first) = self.diff_hits.first() {
@@ -434,23 +480,45 @@ impl DiffView {
             let col_w = ((if is_split { 130.0 } else { 155.0 }) * z).round();
             let col_left = gutter_w + vis_ci as f32 * col_w;
             let col_right = col_left + col_w;
-            let viewport_w = f32::from(self.h_scroll.bounds().size.width);
-            if viewport_w > 0.0 {
-                let scrollbar_w = f32::from(Scrollbar::width());
-                let cur_x = f32::from(self.h_scroll.offset().x);
-                let visible_left = -cur_x;
-                let visible_right = visible_left + (viewport_w - scrollbar_w).max(0.0);
-                let max_x = f32::from(self.h_scroll.max_offset().x).max(0.0);
-                let next_x = if col_left < visible_left + gutter_w {
-                    -(col_left - gutter_w).max(0.0)
-                } else if col_right > visible_right {
-                    -(col_right - (viewport_w - scrollbar_w).max(0.0)).max(0.0)
-                } else {
-                    cur_x
+            if is_split {
+                let viewport_w = self.split_panel_w.get();
+                if viewport_w > 0.0 {
+                    let pane_w = gutter_w + self.visible_cols.len() as f32 * col_w;
+                    let cur_x = f32::from(self.split_h_scroll.offset_x());
+                    let visible_left = -cur_x;
+                    let visible_right = visible_left + viewport_w;
+                    let max_x = (pane_w - viewport_w).max(0.0);
+                    let next_x = if col_left < visible_left + gutter_w {
+                        -(col_left - gutter_w).max(0.0)
+                    } else if col_right > visible_right {
+                        -(col_right - viewport_w).max(0.0)
+                    } else {
+                        cur_x
+                    }
+                    .clamp(-max_x, 0.0);
+                    if (next_x - cur_x).abs() > 0.5 {
+                        self.split_h_scroll.set_offset_x(px(next_x));
+                    }
                 }
-                .clamp(-max_x, 0.0);
-                if (next_x - cur_x).abs() > 0.5 {
-                    self.h_scroll.set_offset(point(px(next_x), px(0.)));
+            } else {
+                let viewport_w = f32::from(self.h_scroll.bounds().size.width);
+                if viewport_w > 0.0 {
+                    let scrollbar_w = f32::from(Scrollbar::width());
+                    let cur_x = f32::from(self.h_scroll.offset().x);
+                    let visible_left = -cur_x;
+                    let visible_right = visible_left + (viewport_w - scrollbar_w).max(0.0);
+                    let max_x = f32::from(self.h_scroll.max_offset().x).max(0.0);
+                    let next_x = if col_left < visible_left + gutter_w {
+                        -(col_left - gutter_w).max(0.0)
+                    } else if col_right > visible_right {
+                        -(col_right - (viewport_w - scrollbar_w).max(0.0)).max(0.0)
+                    } else {
+                        cur_x
+                    }
+                    .clamp(-max_x, 0.0);
+                    if (next_x - cur_x).abs() > 0.5 {
+                        self.h_scroll.set_offset(point(px(next_x), px(0.)));
+                    }
                 }
             }
         }
@@ -1084,6 +1152,7 @@ impl DiffView {
                     if this.view_mode != DiffViewMode::Unified {
                         this.view_mode = DiffViewMode::Unified;
                         this.h_scroll.set_offset(point(px(0.), px(0.)));
+                        this.split_h_scroll.set_offset_x(px(0.));
                         cx.notify();
                     }
                 })),
@@ -1097,6 +1166,7 @@ impl DiffView {
                     if this.view_mode != DiffViewMode::Split {
                         this.view_mode = DiffViewMode::Split;
                         this.h_scroll.set_offset(point(px(0.), px(0.)));
+                        this.split_h_scroll.set_offset_x(px(0.));
                         cx.notify();
                     }
                 })),
@@ -1328,16 +1398,18 @@ impl DiffView {
         let scrollbar_w = f32::from(Scrollbar::width());
         let mono = colors.mono_font_family.clone();
 
+        let pane_w = gutter_w + col_count as f32 * col_w;
         let total_w = if is_split {
-            (gutter_w + col_count as f32 * col_w) * 2.0 + divider_w
+            pane_w * 2.0 + divider_w
         } else {
-            gutter_w + col_count as f32 * col_w
+            pane_w
         };
         let content_w = total_w + scrollbar_w;
 
         let render_header_cells = |pane: GridPane| {
             let mut row = h_flex()
                 .flex_none()
+                .w(px(pane_w))
                 .h(px(header_h))
                 .items_center()
                 .bg(colors.sidebar)
@@ -1390,13 +1462,58 @@ impl DiffView {
             row
         };
 
+        let split_offset = self.split_h_scroll.offset_x();
         let header = if is_split {
+            let panel_w_cell = self.split_panel_w.clone();
+            let measure = canvas(
+                |_, _, _| {},
+                move |bounds, _, _, _| {
+                    panel_w_cell.set(((f32::from(bounds.size.width) - divider_w) / 2.0).max(0.0));
+                },
+            )
+            .absolute()
+            .inset_0();
             h_flex()
+                .relative()
                 .flex_none()
-                .w(px(total_w))
-                .child(render_header_cells(GridPane::SplitLeft))
-                .child(div().w(px(divider_w)).h(px(header_h)).bg(colors.primary.opacity(0.5)))
-                .child(render_header_cells(GridPane::SplitRight))
+                .w_full()
+                .h(px(header_h))
+                .child(measure)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(split_offset)
+                                .w(px(pane_w))
+                                .h_full()
+                                .child(render_header_cells(GridPane::SplitLeft)),
+                        ),
+                )
+                .child(div().w(px(divider_w)).flex_none().h(px(header_h)).bg(colors.primary.opacity(0.5)))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(split_offset)
+                                .w(px(pane_w))
+                                .h_full()
+                                .child(render_header_cells(GridPane::SplitRight)),
+                        ),
+                )
                 .into_any_element()
         } else {
             div()
@@ -1421,6 +1538,7 @@ impl DiffView {
                 let muted_fg = theme.muted_foreground;
                 let primary = theme.primary;
                 let fg = theme.foreground;
+                let split_offset = this.split_h_scroll.offset_x();
                 let mut out: Vec<AnyElement> = Vec::with_capacity(range.len());
                 for vis_ix in range {
                     let Some(&data_row) = this.visible_rows.get(vis_ix) else {
@@ -1518,12 +1636,46 @@ impl DiffView {
                     };
 
                     let row_el = if is_split {
+                        let left = build_side(GridPane::SplitLeft, cx);
+                        let right = build_side(GridPane::SplitRight, cx);
                         h_flex()
-                            .w(px(total_w))
+                            .w_full()
                             .h(px(row_h))
-                            .child(build_side(GridPane::SplitLeft, cx))
-                            .child(div().w(px(divider_w)).h(px(row_h)).bg(primary.opacity(0.45)))
-                            .child(build_side(GridPane::SplitRight, cx))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(split_offset)
+                                            .w(px(pane_w))
+                                            .h_full()
+                                            .child(left),
+                                    ),
+                            )
+                            .child(div().w(px(divider_w)).flex_none().h(px(row_h)).bg(primary.opacity(0.45)))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(split_offset)
+                                            .w(px(pane_w))
+                                            .h_full()
+                                            .child(right),
+                                    ),
+                            )
                             .into_any_element()
                     } else {
                         div()
@@ -1544,12 +1696,15 @@ impl DiffView {
 
         let view_entity = cx.entity().clone();
         let h_scroll_wheel = self.h_scroll.clone();
+        let split_scroll_wheel = self.split_h_scroll.clone();
         let wheel_interceptor = canvas(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |_bounds, hitbox, window, _cx| {
+            move |bounds, hitbox, window, _cx| {
                 let view = view_entity.clone();
                 let h_scroll = h_scroll_wheel.clone();
+                let split_scroll = split_scroll_wheel.clone();
                 let line_height = window.line_height();
+                let grid_w = f32::from(bounds.size.width);
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                         return;
@@ -1570,12 +1725,23 @@ impl DiffView {
                         let delta = event.delta.pixel_delta(line_height);
                         let dx = if !delta.x.is_zero() { delta.x } else { delta.y };
                         if !dx.is_zero() {
-                            let max_x = h_scroll.max_offset().x.max(px(0.));
-                            let cur = h_scroll.offset();
-                            let next_x = (cur.x + dx).clamp(-max_x, px(0.));
-                            if next_x != cur.x {
-                                h_scroll.set_offset(point(next_x, cur.y));
-                                view.update(cx, |_, cx| cx.notify());
+                            if is_split {
+                                let panel_w = ((grid_w - scrollbar_w - divider_w) / 2.0).max(0.0);
+                                let max_x = (pane_w - panel_w).max(0.0);
+                                let cur_x = f32::from(split_scroll.offset_x());
+                                let next_x = (cur_x + f32::from(dx)).clamp(-max_x, 0.0);
+                                if (next_x - cur_x).abs() > f32::EPSILON {
+                                    split_scroll.set_offset_x(px(next_x));
+                                    view.update(cx, |_, cx| cx.notify());
+                                }
+                            } else {
+                                let max_x = h_scroll.max_offset().x.max(px(0.));
+                                let cur = h_scroll.offset();
+                                let next_x = (cur.x + dx).clamp(-max_x, px(0.));
+                                if next_x != cur.x {
+                                    h_scroll.set_offset(point(next_x, cur.y));
+                                    view.update(cx, |_, cx| cx.notify());
+                                }
                             }
                         }
                         cx.stop_propagation();
@@ -1586,7 +1752,21 @@ impl DiffView {
         .absolute()
         .inset_0();
 
-        div()
+        let vscrollbar = div()
+            .id("diff-grid-vscrollbar-wrap")
+            .absolute()
+            .top(px(header_h))
+            .right_0()
+            .bottom(Scrollbar::width())
+            .w(Scrollbar::width())
+            .child(
+                Scrollbar::vertical(&self.row_scroll)
+                    .id("diff-grid-vscrollbar")
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always),
+            );
+
+        let root = div()
             .id("diff-grid-root")
             .test_support()
             .relative()
@@ -1595,8 +1775,72 @@ impl DiffView {
             .min_w_0()
             .w_full()
             .overflow_hidden()
-            .child(wheel_interceptor)
+            .child(wheel_interceptor);
+
+        if is_split {
+            root.child(
+                h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .child(
+                        v_flex()
+                            .id("diff-grid-split-content")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(header)
+                            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(list)),
+                    )
+                    .child(div().w(px(scrollbar_w)).flex_none()),
+            )
+            .child(vscrollbar)
             .child(
+                h_flex()
+                    .id("diff-grid-split-hscrollbar-wrap")
+                    .test_support()
+                    .absolute()
+                    .left_0()
+                    .right(px(scrollbar_w))
+                    .bottom_0()
+                    .h(px(scrollbar_w))
+                    .child(
+                        div()
+                            .id("diff-grid-hscrollbar-left-wrap")
+                            .test_support()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                Scrollbar::horizontal(&self.split_h_scroll)
+                                    .id("diff-grid-hscrollbar-left")
+                                    .viewport_from_layout()
+                                    .scroll_size(size(px(pane_w), px(row_h)))
+                                    .mode(ScrollbarMode::Always),
+                            ),
+                    )
+                    .child(div().w(px(divider_w)).flex_none().h_full())
+                    .child(
+                        div()
+                            .id("diff-grid-hscrollbar-right-wrap")
+                            .test_support()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                Scrollbar::horizontal(&self.split_h_scroll)
+                                    .id("diff-grid-hscrollbar-right")
+                                    .viewport_from_layout()
+                                    .scroll_size(size(px(pane_w), px(row_h)))
+                                    .mode(ScrollbarMode::Always),
+                            ),
+                    ),
+            )
+            .into_any_element()
+        } else {
+            root.child(
                 div()
                     .id("diff-grid-hscroll")
                     .size_full()
@@ -1612,21 +1856,7 @@ impl DiffView {
                             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(list)),
                     ),
             )
-            .child(
-                div()
-                    .id("diff-grid-vscrollbar-wrap")
-                    .absolute()
-                    .top(px(header_h))
-                    .right_0()
-                    .bottom(Scrollbar::width())
-                    .w(Scrollbar::width())
-                    .child(
-                        Scrollbar::vertical(&self.row_scroll)
-                            .id("diff-grid-vscrollbar")
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
-            )
+            .child(vscrollbar)
             .child(
                 div()
                     .id("diff-grid-hscrollbar-wrap")
@@ -1643,6 +1873,7 @@ impl DiffView {
                     ),
             )
             .into_any_element()
+        }
     }
 
     fn render_metadata(&self, diff: &DiffData, cx: &mut Context<Self>) -> AnyElement {

@@ -58,6 +58,109 @@ pub fn classify_line(line: &str) -> LogKind {
     LogKind::Normal
 }
 
+/// 只索引原始行号。一个步骤第一次命中时补回源码，之后继续接收回显（例如报错后的 RUN）。
+#[derive(Default)]
+pub struct IssueRows {
+    pub rows: Vec<usize>,
+    dividers: Vec<usize>,
+    matched: bool,
+}
+
+impl IssueRows {
+    pub fn divider_before(&self, row: usize) -> bool {
+        self.dividers.binary_search(&row).is_ok()
+    }
+
+    fn message(&mut self, row: usize, source: &[usize], continuation: bool) {
+        if !self.matched {
+            if !self.rows.is_empty() {
+                self.dividers.push(source.first().copied().unwrap_or(row));
+            }
+            self.rows.extend_from_slice(source);
+            self.matched = true;
+        } else if !continuation {
+            self.dividers.push(row);
+        }
+        self.rows.push(row);
+    }
+}
+
+#[derive(Default)]
+pub struct LogContext {
+    pub errors: IssueRows,
+    pub warnings: IssueRows,
+    source: Vec<usize>,
+    in_step: bool,
+    closed: bool,
+}
+
+// 常规行号、%INCLUDE 的 +、折行的 ! 和宏展开 MPRINT 都可能携带程序回显。
+fn echoed_code(line: &LogLine) -> Option<&str> {
+    let text = line.text.trim_start();
+    let code = if text.starts_with("MPRINT(") {
+        text.split_once("):")?.1
+    } else if line.kind == LogKind::Statement && !line.text.contains('\x0c') {
+        text.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start()
+            .trim_start_matches(['+', '!'])
+    } else {
+        return None;
+    };
+    let code = code.trim_start();
+    (!code.is_empty()).then_some(code)
+}
+
+impl LogContext {
+    pub fn end_step(&mut self) {
+        self.source.clear();
+        self.in_step = false;
+        self.closed = false;
+        self.errors.matched = false;
+        self.warnings.matched = false;
+    }
+
+    pub fn append(&mut self, row: usize, line: &LogLine) {
+        if line.kind == LogKind::Separator || line.text.starts_with("[SASIDE]") {
+            self.end_step();
+        }
+        if matches!(line.kind, LogKind::Error | LogKind::Warning) {
+            let continuation = line.text.starts_with(char::is_whitespace)
+                && classify_line(&line.text) == LogKind::Normal;
+            let issue = if line.kind == LogKind::Error { &mut self.errors } else { &mut self.warnings };
+            issue.message(row, &self.source, continuation);
+            return;
+        }
+        let text = line.text.trim();
+        // SAS 语法错误常在 ERROR 之前单独给出下划线和编号。
+        let marker = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-' | b'_' | b'^'));
+        if marker {
+            if self.source.is_empty() { return; }
+        } else if let Some(code) = echoed_code(line) {
+            static START: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)^(?:data|proc)(?:\s+[^=\s]|\s*;|$)").unwrap()
+            });
+            static END: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)(?:^|;)\s*(?:run|quit)\s*(?:cancel\s*)?;\s*$").unwrap()
+            });
+            let starts = START.is_match(code);
+            let ends = END.is_match(code);
+            if starts || self.closed || (self.source.is_empty() && (self.errors.matched || self.warnings.matched)) {
+                self.end_step();
+                self.in_step = starts;
+            }
+            if ends && !self.in_step && self.source.is_empty() && code.matches(';').count() == 1 {
+                return; // 无需给独立的 RUN/QUIT 关联后续的工作区消息。
+            }
+            // RUN/QUIT 后的执行期错误仍属于本步，等下一条源码出现再切换。
+            self.closed = ends || (!self.in_step && code.ends_with(';'));
+        } else {
+            return;
+        }
+        self.source.push(row);
+        if self.errors.matched { self.errors.rows.push(row); }
+        if self.warnings.matched { self.warnings.rows.push(row); }
+    }
+}
+
 /// 支持流式分块解析 SAS 日志，逐行输出并维护跨块续行状态与统计信息。
 #[derive(Clone, Debug)]
 pub struct LogStreamParser {
@@ -160,6 +263,22 @@ pub fn export_log_bytes(lines: &[LogLine]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_keeps_macro_echo_and_excludes_unrelated_statements() {
+        let (lines, _) = parse_log(concat!(
+            "ERROR: standalone\n1 options source;\n2 +proc print\n3 +  data  = work.missing;\n",
+            "ERROR: missing\n4 +run;\n5 %make;\nMPRINT(MAKE): data test;\n",
+            "MPRINT(MAKE): set old;\nMPRINT(MAKE): run;\nWARNING: incomplete\n6 title 'ok';\n",
+        ));
+        let mut context = LogContext::default();
+        for (row, line) in lines.iter().enumerate() {
+            context.append(row, line);
+        }
+        assert_eq!(context.errors.rows, [0, 2, 3, 4, 5]);
+        assert!(context.errors.divider_before(2));
+        assert_eq!(context.warnings.rows, [7, 8, 9, 10]);
+    }
 
     #[test]
     fn export_log_has_utf8_bom_and_crlf() {

@@ -259,6 +259,87 @@ impl Workspace {
     }
 }
 
+/// 调试只改提交副本。LOG=LOG 是 SAS 的标准日志目标；保留 PRINT=、NEW 和原有行数。
+pub fn debug_code(code: &str) -> String {
+    use std::sync::LazyLock;
+    // 将引号（含双写转义）和注释当作一个词，避免改动示例文字和路径中的分号。
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?s)/\*.*?(?:\*/|\z)|%\*[^;]*;|'(?:''|[^'])*'|"(?:""|[^"])*"|\s+|\w+|."#,
+    ).unwrap());
+    let mut out = String::with_capacity(code.len());
+    let mut copied = 0;
+    let mut pos = 0;
+    let mut start = true;
+    let mut proc_name = false;
+    let mut printto = false;
+    let mut data_end = None;
+    let mut log = false;
+    let mut value = false;
+    while let Some(token) = TOKEN.find_at(code, pos) {
+        let t = token.as_str();
+        pos = token.end();
+        if t.starts_with(char::is_whitespace) || t == "\u{feff}" || t.starts_with("/*") || t.starts_with("%*") {
+            continue;
+        }
+        if start && t == "*" {
+            let Some(end) = code[pos..].find(';') else { break };
+            pos += end + 1;
+            continue;
+        }
+        if t == ";" {
+            // 行内数据不是 SAS 语句，即使其中有完整的 PROC PRINTTO 字样。
+            if let Some(end) = data_end.take() {
+                for line in code[pos..].split_inclusive('\n') {
+                    pos += line.len();
+                    if line.trim_start().starts_with(end) { break; }
+                }
+            }
+            start = true;
+            proc_name = false;
+            printto = false;
+            log = false;
+            value = false;
+            continue;
+        }
+        if value {
+            // 文件引用、目录项和宏表达式可能由多个词组成，如 %sysfunc(pathname(mylog))。
+            let mut depth = usize::from(t == "(");
+            while let Some(next) = TOKEN.find_at(code, pos) {
+                let part = next.as_str();
+                if part == ";" || (depth == 0 && (part.starts_with(char::is_whitespace) || part.starts_with("/*"))) { break; }
+                match part {
+                    "(" => depth += 1,
+                    ")" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                pos = next.end();
+            }
+            out.push_str(&code[copied..token.start()]);
+            out.push_str("log");
+            out.extend(code[token.start()..pos].chars().filter(|c| matches!(c, '\r' | '\n')));
+            copied = pos;
+            value = false;
+            continue;
+        }
+        data_end = if start {
+            match t.to_ascii_lowercase().as_str() {
+                "datalines" | "cards" | "lines" | "parmcards" => Some(";"),
+                "datalines4" | "cards4" | "lines4" | "parmcards4" => Some(";;;;"),
+                _ => None,
+            }
+        } else {
+            None // 例如 lines=1; 是赋值语句，不是行内数据。
+        };
+        if proc_name { printto = t.eq_ignore_ascii_case("printto"); }
+        proc_name = start && t.eq_ignore_ascii_case("proc");
+        start = t.eq_ignore_ascii_case("then") || t.eq_ignore_ascii_case("else");
+        value = log && t == "=";
+        log = printto && t.eq_ignore_ascii_case("log");
+    }
+    out.push_str(&code[copied..]);
+    out
+}
+
 fn user_code_arg(code: &str) -> Var {
     // IOM 会把文件开头的 BOM 当作 SAS 语句（ERROR 217-322），仅在提交时去掉它。
     Var::bstr(code.strip_prefix('\u{feff}').unwrap_or(code))
@@ -2149,6 +2230,51 @@ mod tests {
         let bytes = std::fs::read(&pdf_path).unwrap();
         assert!(bytes.starts_with(b"%PDF-1.7"));
         let _ = std::fs::remove_dir_all(pdf_path.parent().unwrap());
+    }
+
+    #[test]
+    fn debug_printto_only_replaces_log_targets() {
+        let unchanged = concat!(
+            "\u{feff}/* proc printto log=a; */ * don't redirect proc printto log=b;\n",
+            "%* proc printto log=c; %put proc printto log=d;\n",
+            "data a; x='a'';proc printto log=e;'; y=\"proc printto log=f;\"; run;\n",
+            "data raw; input x $; cards4;\nproc printto log=raw;\n;;;;\nrun;\n",
+            "proc printto print=lst new;run; proc printto;run;\n",
+            "data x; lines=1;run;\n",
+        );
+        let input = format!("{unchanged}PrOc /*x*/ PrintTo\n print='a;b.lst' LOG = \"&dir.中文 test.log\" new;run;\nproc printto log=ref;run;\n%if &ok %then proc printto log=%sysfunc(pathname(abc)) print=out; run;");
+        let expected = input.replace("\"&dir.中文 test.log\"", "log").replace("log=ref", "log=log")
+            .replace("%sysfunc(pathname(abc))", "log");
+        assert_eq!(super::debug_code(&input), expected);
+        assert_eq!(super::debug_code(&expected), expected);
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_debug_printto_keeps_log_in_workspace() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+        });
+        assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
+        let code = "filename dbg temp;\nproc printto log=dbg new; run;\n%put SASIDE_DEBUG_MARK;\nproc printto;run;";
+        for (program, visible) in [(code.to_string(), false), (super::debug_code(code), true)] {
+            engine.submit(program);
+            let mut log = String::new();
+            loop {
+                match events.recv_blocking().unwrap() {
+                    EngineEvent::RunStarted => {}
+                    EngineEvent::LogChunk(chunk) => log.push_str(&chunk),
+                    EngineEvent::RunFinished { log: tail, .. } => { log.push_str(&tail); break; }
+                    event => panic!("{event:?}"),
+                }
+            }
+            assert_eq!(log.lines().any(|l| l.trim() == "SASIDE_DEBUG_MARK"), visible, "{log}");
+            assert_eq!(crate::sas::log::parse_log(&log).1.errors, 0, "{log}");
+        }
+        engine.shutdown();
     }
 
     #[test]
