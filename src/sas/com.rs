@@ -1,12 +1,18 @@
 //! 极简 COM 后期绑定（IDispatch）封装，用于驱动本机 SAS 9.4 对象管理器。
 
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence};
 
-use windows::Win32::Foundation::{DISP_E_PARAMNOTFOUND, VARIANT_BOOL};
+use windows::Win32::Foundation::{
+    DISP_E_PARAMNOTFOUND, E_NOINTERFACE, E_POINTER, S_OK, VARIANT_BOOL,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance,
     CoInitializeEx, CoUninitialize, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
-    DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO, IDispatch,
+    DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO, IConnectionPoint, IConnectionPointContainer,
+    IDispatch,
 };
 use windows::Win32::System::Ole::{
     SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
@@ -15,7 +21,11 @@ use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_EMPTY, VT_ERROR, VT_I4,
     VT_NULL, VT_UNKNOWN, VT_VARIANT, VariantClear, VariantToBoolean, VariantToInt32,
 };
-use windows::core::{BSTR, GUID, IUnknown, Interface as _, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    TranslateMessage,
+};
+use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface as _, PCWSTR};
 
 const DISPID_PROPERTYPUT: i32 = -3;
 
@@ -370,11 +380,219 @@ pub fn call_method(obj: &IDispatch, name: &str, args: &[Var]) -> Result<Var, Str
     invoke_raw(obj, name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)
 }
 
+/// 在当前 STA 线程泵送待处理的 Win32/COM 消息，确保异步回调能够及时触发。
+pub fn pump_messages() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// 在当前 STA 线程等待消息到达或超时，兼顾 COM 回调低延迟响应与轮询节流。
+pub fn wait_for_messages(timeout_ms: u32) {
+    unsafe {
+        let _ = MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT);
+    }
+}
+
+// 来自 sas.tlb：CILanguageEvents (TKIND_INTERFACE, IUnknown 派生)。
+const IID_CILANGUAGE_EVENTS: GUID = GUID::from_u128(0xedbf0702_8b5a_11d0_9f3e_00a024bb830c);
+
+#[repr(C)]
+struct CILanguageEventsVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    proc_start: unsafe extern "system" fn(*mut c_void, *mut u16) -> HRESULT,
+    submit_complete: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    proc_complete: unsafe extern "system" fn(*mut c_void, *mut u16) -> HRESULT,
+    datastep_start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    datastep_complete: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    step_error: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+}
+
+/// 异步 Submit 完成状态信号，由 `CILanguageEvents::SubmitComplete` 置位。
+pub struct SubmitSignal {
+    done: AtomicBool,
+    sasrc: AtomicI32,
+}
+
+impl SubmitSignal {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            sasrc: AtomicI32::new(0),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn sasrc(&self) -> i32 {
+        self.sasrc.load(Ordering::Acquire)
+    }
+}
+
+#[repr(C)]
+struct LanguageEventSink {
+    vtbl: &'static CILanguageEventsVtbl,
+    ref_count: AtomicU32,
+    signal: Arc<SubmitSignal>,
+}
+
+static LANGUAGE_EVENTS_VTBL: CILanguageEventsVtbl = CILanguageEventsVtbl {
+    query_interface: sink_query_interface,
+    add_ref: sink_add_ref,
+    release: sink_release,
+    proc_start: sink_proc_event,
+    submit_complete: sink_submit_complete,
+    proc_complete: sink_proc_event,
+    datastep_start: sink_void_event,
+    datastep_complete: sink_void_event,
+    step_error: sink_void_event,
+};
+
+impl LanguageEventSink {
+    fn new_raw(signal: Arc<SubmitSignal>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            vtbl: &LANGUAGE_EVENTS_VTBL,
+            ref_count: AtomicU32::new(1),
+            signal,
+        }))
+    }
+}
+
+unsafe extern "system" fn sink_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if riid.is_null() {
+        unsafe { *ppv = std::ptr::null_mut() };
+        return E_NOINTERFACE;
+    }
+    let iid = unsafe { *riid };
+    if iid == IUnknown::IID || iid == IID_CILANGUAGE_EVENTS {
+        unsafe {
+            sink_add_ref(this);
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn sink_add_ref(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const LanguageEventSink) };
+    sink.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn sink_release(this: *mut c_void) -> u32 {
+    let sink = unsafe { &*(this as *const LanguageEventSink) };
+    let prev = sink.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this as *mut LanguageEventSink)) };
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn sink_submit_complete(this: *mut c_void, sasrc: i32) -> HRESULT {
+    let sink = unsafe { &*(this as *const LanguageEventSink) };
+    sink.signal.sasrc.store(sasrc, Ordering::Release);
+    sink.signal.done.store(true, Ordering::Release);
+    S_OK
+}
+
+unsafe extern "system" fn sink_proc_event(_this: *mut c_void, _procname: *mut u16) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn sink_void_event(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+/// 持有 `CILanguageEvents` 连接点订阅，Drop 时自动调用 `Unadvise`。
+pub struct LanguageEventSubscription {
+    cp: IConnectionPoint,
+    cookie: u32,
+    signal: Arc<SubmitSignal>,
+}
+
+impl LanguageEventSubscription {
+    pub fn attach(language: &IDispatch) -> Result<Self, String> {
+        let container: IConnectionPointContainer = language
+            .cast()
+            .map_err(|e| format!("LanguageService 不支持 IConnectionPointContainer: {e}"))?;
+        let cp = unsafe { container.FindConnectionPoint(&IID_CILANGUAGE_EVENTS) }
+            .map_err(|e| format!("未找到 CILanguageEvents 连接点: {e}"))?;
+        let signal = Arc::new(SubmitSignal::new());
+        let raw = LanguageEventSink::new_raw(signal.clone());
+        // 移交初始引用计数 1 给 IUnknown；Advise 内部会再次 AddRef。
+        let sink = unsafe { IUnknown::from_raw(raw.cast()) };
+        let cookie = unsafe { cp.Advise(&sink) }
+            .map_err(|e| format!("注册 CILanguageEvents 回调失败: {e}"))?;
+        Ok(Self { cp, cookie, signal })
+    }
+
+    pub fn signal(&self) -> &Arc<SubmitSignal> {
+        &self.signal
+    }
+}
+
+impl Drop for LanguageEventSubscription {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.cp.Unadvise(self.cookie);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::System::Com::SAFEARRAYBOUND;
     use windows::Win32::System::Ole::{SafeArrayCreate, SafeArrayPutElement};
+
+    #[test]
+    fn language_event_sink_handles_qi_refcount_and_submit_complete() {
+        let signal = Arc::new(SubmitSignal::new());
+        let raw = LanguageEventSink::new_raw(signal.clone()) as *mut c_void;
+        let unknown_iid = GUID::from_u128(0x11111111_2222_3333_4444_555555555555);
+        unsafe {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(sink_query_interface(raw, &unknown_iid, std::ptr::null_mut()), E_POINTER);
+            assert_eq!(sink_query_interface(raw, &unknown_iid, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+
+            assert_eq!(sink_query_interface(raw, &IUnknown::IID, &mut out), S_OK);
+            assert_eq!(out, raw);
+            assert_eq!(sink_release(out), 1);
+
+            assert_eq!(sink_query_interface(raw, &IID_CILANGUAGE_EVENTS, &mut out), S_OK);
+            assert_eq!(out, raw);
+            assert_eq!(sink_release(out), 1);
+
+            assert!(!signal.is_done());
+            assert_eq!(sink_submit_complete(raw, 2), S_OK);
+            assert!(signal.is_done());
+            assert_eq!(signal.sasrc(), 2);
+
+            assert_eq!(sink_release(raw), 0);
+        }
+    }
 
     #[test]
     fn formatted_rows_keep_column_order_and_reject_raw_numbers() {

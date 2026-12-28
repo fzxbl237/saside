@@ -1,6 +1,6 @@
 [package]
 name = "saside"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 
 [dependencies]
@@ -11,6 +11,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 async-channel = "2.5"
 globset = "0.4"

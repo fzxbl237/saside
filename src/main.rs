@@ -53,6 +53,12 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            // Windows Server / RDP 默认关闭系统客户端区域动画（SPI_GETCLIENTAREAANIMATION=FALSE），
+            // gpui-base 会据此开启 reduce_motion 导致所有 loading 动画静止。
+            gpui_kit::base::set_reduce_motion_preference(
+                gpui_kit::base::ReduceMotionPreference::Allow,
+                cx,
+            );
             gpui_kit::component::set_locale("zh-CN");
             bind_keys(cx);
             let bounds = Bounds::new(point(px(40.), px(40.)), size(px(1320.), px(800.)));
