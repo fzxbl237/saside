@@ -1,6 +1,6 @@
 [package]
 name = "saside"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,7 @@ gpui-kit = "1.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Ole",
@@ -16,6 +17,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 async-channel = "2.5"
+crc32fast = "1"
+flate2 = "1"
 globset = "0.4"
 icu_properties = "2.4"
 regex = "1"

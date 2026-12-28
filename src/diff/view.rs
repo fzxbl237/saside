@@ -4,10 +4,15 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+const TABLE_ZOOM_MIN: f32 = 0.5;
+const TABLE_ZOOM_MAX: f32 = 2.5;
+const TABLE_ZOOM_STEP: f32 = 0.1;
 
 use super::engine::{
     build_detail_sides, parse_numeric_tolerance, Cell, CellDiff, ColumnDiff, CompareRequest,
@@ -77,7 +82,10 @@ pub struct DiffView {
     picker: Option<PickerKind>,
     picker_search: Entity<InputState>,
 
-    row_scroll: UniformListScrollHandle,
+    pub(crate) row_scroll: UniformListScrollHandle,
+    pub(crate) h_scroll: ScrollHandle,
+    meta_scroll: ScrollHandle,
+    pub(crate) table_zoom: f32,
     _subs: Vec<Subscription>,
 
     on_request_library: Rc<dyn Fn(String, &mut Window, &mut App)>,
@@ -196,6 +204,9 @@ impl DiffView {
             picker: None,
             picker_search,
             row_scroll: UniformListScrollHandle::new(),
+            h_scroll: ScrollHandle::new(),
+            meta_scroll: ScrollHandle::new(),
+            table_zoom: 1.0,
             _subs: subs,
             on_request_library,
             on_request_diff,
@@ -260,6 +271,7 @@ impl DiffView {
         self.diff_hits.clear();
         self.search_hits.clear();
         self.selected_cell = None;
+        self.h_scroll.set_offset(point(px(0.), px(0.)));
         self.status = DiffLoadStatus::Idle;
         cx.notify();
     }
@@ -273,6 +285,7 @@ impl DiffView {
         self.tolerance = req.tolerance;
         self.status = DiffLoadStatus::Loading;
         self.selected_cell = None;
+        self.h_scroll.set_offset(point(px(0.), px(0.)));
         self.copy_notice = None;
         let title = format!("QC: {} vs {}", req.base_label(), req.comp_label());
         (self.on_title_changed)(title, cx);
@@ -305,6 +318,7 @@ impl DiffView {
                 self.diff = Some(data);
                 self.status = DiffLoadStatus::Ready;
                 self.selected_cell = None;
+                self.h_scroll.set_offset(point(px(0.), px(0.)));
                 self.rebuild_indices(cx);
                 // 若存在差异，默认聚焦第一个差异单元格便于直接看详情。
                 if let Some(&first) = self.diff_hits.first() {
@@ -348,9 +362,52 @@ impl DiffView {
         self.search_idx = 0;
     }
 
-    fn scroll_to_data_row(&mut self, data_row: usize) {
+    fn adjust_table_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (((self.table_zoom + delta) * 10.0).round() / 10.0)
+            .clamp(TABLE_ZOOM_MIN, TABLE_ZOOM_MAX);
+        if (next - self.table_zoom).abs() > f32::EPSILON {
+            self.table_zoom = next;
+            cx.notify();
+        }
+    }
+
+    fn reset_table_zoom(&mut self, cx: &mut Context<Self>) {
+        if (self.table_zoom - 1.0).abs() > f32::EPSILON {
+            self.table_zoom = 1.0;
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_cell(&mut self, data_row: usize, col_idx: usize) {
         if let Some(pos) = self.visible_rows.iter().position(|&r| r == data_row) {
             self.row_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+        }
+        if let Some(vis_ci) = self.visible_cols.iter().position(|&c| c == col_idx) {
+            let z = self.table_zoom;
+            let is_split = self.view_mode == DiffViewMode::Split;
+            let gutter_w = (56.0 * z).round();
+            let col_w = ((if is_split { 130.0 } else { 155.0 }) * z).round();
+            let col_left = gutter_w + vis_ci as f32 * col_w;
+            let col_right = col_left + col_w;
+            let viewport_w = f32::from(self.h_scroll.bounds().size.width);
+            if viewport_w > 0.0 {
+                let scrollbar_w = f32::from(Scrollbar::width());
+                let cur_x = f32::from(self.h_scroll.offset().x);
+                let visible_left = -cur_x;
+                let visible_right = visible_left + (viewport_w - scrollbar_w).max(0.0);
+                let max_x = f32::from(self.h_scroll.max_offset().x).max(0.0);
+                let next_x = if col_left < visible_left + gutter_w {
+                    -(col_left - gutter_w).max(0.0)
+                } else if col_right > visible_right {
+                    -(col_right - (viewport_w - scrollbar_w).max(0.0)).max(0.0)
+                } else {
+                    cur_x
+                }
+                .clamp(-max_x, 0.0);
+                if (next_x - cur_x).abs() > 0.5 {
+                    self.h_scroll.set_offset(point(px(next_x), px(0.)));
+                }
+            }
         }
     }
 
@@ -365,7 +422,7 @@ impl DiffView {
         }
         let target = self.diff_hits[self.diff_idx];
         self.selected_cell = Some(target);
-        self.scroll_to_data_row(target.0);
+        self.scroll_to_cell(target.0, target.1);
         cx.notify();
     }
 
@@ -380,7 +437,7 @@ impl DiffView {
         }
         let target = self.search_hits[self.search_idx];
         self.selected_cell = Some(target);
-        self.scroll_to_data_row(target.0);
+        self.scroll_to_cell(target.0, target.1);
         cx.notify();
     }
 
@@ -607,8 +664,11 @@ impl DiffView {
                     .when(self.view_mode != DiffViewMode::Unified, |b| b.outline())
                     .label("单表")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_mode = DiffViewMode::Unified;
-                        cx.notify();
+                        if this.view_mode != DiffViewMode::Unified {
+                            this.view_mode = DiffViewMode::Unified;
+                            this.h_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
                     })),
             )
             .child(
@@ -618,8 +678,11 @@ impl DiffView {
                     .when(self.view_mode != DiffViewMode::Split, |b| b.outline())
                     .label("双表")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_mode = DiffViewMode::Split;
-                        cx.notify();
+                        if this.view_mode != DiffViewMode::Split {
+                            this.view_mode = DiffViewMode::Split;
+                            this.h_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
                     })),
             )
             .child(
@@ -684,6 +747,16 @@ impl DiffView {
             .child(div().text_size(px(11.)).text_color(colors.muted_foreground).child(format!("差异 {diff_counter}")))
             .child(Button::new("diff-prev").xsmall().outline().label("上一差异").disabled(self.diff_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_diff(false, cx))))
             .child(Button::new("diff-next").xsmall().outline().label("下一差异").disabled(self.diff_hits.is_empty()).on_click(cx.listener(|this, _, _, cx| this.jump_diff(true, cx))))
+            .child({
+                let pct = (self.table_zoom * 100.0).round() as i32;
+                Button::new("diff-zoom-reset")
+                    .xsmall()
+                    .when(pct != 100, |b| b.outline())
+                    .when(pct == 100, |b| b.ghost())
+                    .label(format!("{pct}%"))
+                    .tooltip("Ctrl + 滚轮缩放表格，点击重置为 100%")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_table_zoom(cx)))
+            })
             .when_some(self.tolerance_err.clone(), |el, err| {
                 el.child(div().text_size(px(11.)).text_color(colors.danger).child(err))
             });
@@ -728,20 +801,31 @@ impl DiffView {
         }
 
         let is_split = self.view_mode == DiffViewMode::Split;
-        let gutter_w = 56.0_f32;
-        let col_w = if is_split { 130.0_f32 } else { 155.0_f32 };
+        let z = self.table_zoom;
+        let gutter_w = (56.0_f32 * z).round();
+        let col_w = ((if is_split { 130.0_f32 } else { 155.0_f32 }) * z).round();
+        let header_h = (28.0_f32 * z).round();
+        let row_h = (24.0_f32 * z).round();
+        let divider_w = (2.0_f32 * z).max(1.0).round();
+        let header_font = 11.5_f32 * z;
+        let gutter_font = 11.0_f32 * z;
+        let cell_font = 11.5_f32 * z;
+        let header_px = (8.0_f32 * z).round();
+        let cell_px = (6.0_f32 * z).round();
+        let scrollbar_w = f32::from(Scrollbar::width());
         let mono = colors.mono_font_family.clone();
 
         let total_w = if is_split {
-            (gutter_w + col_count as f32 * col_w) * 2.0 + 2.0
+            (gutter_w + col_count as f32 * col_w) * 2.0 + divider_w
         } else {
             gutter_w + col_count as f32 * col_w
         };
+        let content_w = total_w + scrollbar_w;
 
         let render_header_cells = |pane: GridPane| {
             let mut row = h_flex()
                 .flex_none()
-                .h(px(28.))
+                .h(px(header_h))
                 .items_center()
                 .bg(colors.sidebar)
                 .border_b_1()
@@ -751,13 +835,13 @@ impl DiffView {
                         .w(px(gutter_w))
                         .h_full()
                         .flex_none()
-                        .px(px(6.))
+                        .px(px(cell_px))
                         .flex()
                         .items_center()
                         .justify_center()
                         .border_r_1()
                         .border_color(colors.border)
-                        .text_size(px(11.))
+                        .text_size(px(gutter_font))
                         .text_color(colors.muted_foreground)
                         .child(match pane {
                             GridPane::Unified => "行(左/右)",
@@ -778,13 +862,13 @@ impl DiffView {
                         .w(px(col_w))
                         .h_full()
                         .flex_none()
-                        .px(px(8.))
+                        .px(px(header_px))
                         .flex()
                         .items_center()
                         .truncate()
                         .border_r_1()
                         .border_color(colors.border)
-                        .text_size(px(11.5))
+                        .text_size(px(header_font))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(format!("{}{suffix}", col.name)),
@@ -798,7 +882,7 @@ impl DiffView {
                 .flex_none()
                 .w(px(total_w))
                 .child(render_header_cells(GridPane::SplitLeft))
-                .child(div().w(px(2.)).h(px(28.)).bg(colors.primary.opacity(0.5)))
+                .child(div().w(px(divider_w)).h(px(header_h)).bg(colors.primary.opacity(0.5)))
                 .child(render_header_cells(GridPane::SplitRight))
                 .into_any_element()
         } else {
@@ -809,7 +893,7 @@ impl DiffView {
                 .into_any_element()
         };
 
-        let list = uniform_list(
+        let mut list = uniform_list(
             "diff-data-list",
             row_count,
             cx.processor(move |this, range: Range<usize>, _window, cx| {
@@ -842,7 +926,7 @@ impl DiffView {
                             .row_side_gutter_label(data_row, pane)
                             .unwrap_or_default();
                         let mut r = h_flex()
-                            .h(px(24.))
+                            .h(px(row_h))
                             .items_center()
                             .bg(row_bg)
                             .border_b_1()
@@ -852,14 +936,14 @@ impl DiffView {
                                     .w(px(gutter_w))
                                     .h_full()
                                     .flex_none()
-                                    .px(px(6.))
+                                    .px(px(cell_px))
                                     .flex()
                                     .items_center()
                                     .justify_end()
                                     .border_r_1()
                                     .border_color(border.opacity(0.6))
                                     .font_family(mono.clone())
-                                    .text_size(px(11.))
+                                    .text_size(px(gutter_font))
                                     .text_color(muted_fg)
                                     .child(gutter_txt),
                             );
@@ -898,7 +982,7 @@ impl DiffView {
                                     .w(px(col_w))
                                     .h_full()
                                     .flex_none()
-                                    .px(px(6.))
+                                    .px(px(cell_px))
                                     .flex()
                                     .items_center()
                                     .truncate()
@@ -908,7 +992,7 @@ impl DiffView {
                                     .border_color(border.opacity(0.6))
                                     .when(selected, |s| s.border_1().border_color(primary))
                                     .font_family(mono.clone())
-                                    .text_size(px(11.5))
+                                    .text_size(px(cell_font))
                                     .text_color(fg)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_cell = Some((data_row, ci));
@@ -923,15 +1007,15 @@ impl DiffView {
                     let row_el = if is_split {
                         h_flex()
                             .w(px(total_w))
-                            .h(px(24.))
+                            .h(px(row_h))
                             .child(build_side(GridPane::SplitLeft, cx))
-                            .child(div().w(px(2.)).h(px(24.)).bg(primary.opacity(0.45)))
+                            .child(div().w(px(divider_w)).h(px(row_h)).bg(primary.opacity(0.45)))
                             .child(build_side(GridPane::SplitRight, cx))
                             .into_any_element()
                     } else {
                         div()
                             .w(px(total_w))
-                            .h(px(24.))
+                            .h(px(row_h))
                             .child(build_side(GridPane::Unified, cx))
                             .into_any_element()
                     };
@@ -940,22 +1024,110 @@ impl DiffView {
                 out
             }),
         )
-        .h_full()
-        .w(px(total_w))
+        .size_full()
+        .pb(Scrollbar::width())
         .track_scroll(&self.row_scroll);
+        list.style().restrict_scroll_to_axis = Some(true);
+
+        let view_entity = cx.entity().clone();
+        let h_scroll_wheel = self.h_scroll.clone();
+        let wheel_interceptor = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_bounds, hitbox, window, _cx| {
+                let view = view_entity.clone();
+                let h_scroll = h_scroll_wheel.clone();
+                let line_height = window.line_height();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                        return;
+                    }
+                    if event.modifiers.control || event.modifiers.platform {
+                        let delta = event.delta.pixel_delta(line_height);
+                        let dy = f32::from(delta.y);
+                        if dy.abs() > f32::EPSILON {
+                            let step = if dy > 0.0 {
+                                TABLE_ZOOM_STEP
+                            } else {
+                                -TABLE_ZOOM_STEP
+                            };
+                            view.update(cx, |this, cx| this.adjust_table_zoom(step, cx));
+                        }
+                        cx.stop_propagation();
+                    } else if event.modifiers.shift {
+                        let delta = event.delta.pixel_delta(line_height);
+                        let dx = if !delta.x.is_zero() { delta.x } else { delta.y };
+                        if !dx.is_zero() {
+                            let max_x = h_scroll.max_offset().x.max(px(0.));
+                            let cur = h_scroll.offset();
+                            let next_x = (cur.x + dx).clamp(-max_x, px(0.));
+                            if next_x != cur.x {
+                                h_scroll.set_offset(point(next_x, cur.y));
+                                view.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
 
         div()
-            .id("diff-grid-hscroll")
+            .id("diff-grid-root")
+            .test_support()
+            .relative()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
-            .overflow_x_scroll()
+            .overflow_hidden()
+            .child(wheel_interceptor)
             .child(
-                v_flex()
-                    .h_full()
-                    .w(px(total_w))
-                    .child(header)
-                    .child(div().flex_1().min_h_0().child(list)),
+                div()
+                    .id("diff-grid-hscroll")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.h_scroll)
+                    .child(
+                        v_flex()
+                            .h_full()
+                            .w(px(content_w))
+                            .min_w_full()
+                            .child(header)
+                            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(list)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("diff-grid-vscrollbar-wrap")
+                    .absolute()
+                    .top(px(header_h))
+                    .right_0()
+                    .bottom(Scrollbar::width())
+                    .w(Scrollbar::width())
+                    .child(
+                        Scrollbar::vertical(&self.row_scroll)
+                            .id("diff-grid-vscrollbar")
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always),
+                    ),
+            )
+            .child(
+                div()
+                    .id("diff-grid-hscrollbar-wrap")
+                    .absolute()
+                    .left_0()
+                    .right(Scrollbar::width())
+                    .bottom_0()
+                    .h(Scrollbar::width())
+                    .child(
+                        Scrollbar::horizontal(&self.h_scroll)
+                            .id("diff-grid-hscrollbar")
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
             .into_any_element()
     }
@@ -979,11 +1151,11 @@ impl DiffView {
 
         let mut content = v_flex()
             .id("diff-meta-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.meta_scroll)
             .p(px(12.))
+            .pr(Scrollbar::width() + px(12.))
             .gap(px(12.))
             .child(
                 v_flex()
@@ -1072,7 +1244,28 @@ impl DiffView {
             }
         }
         content = content.child(var_box);
-        content.into_any_element()
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(content)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(Scrollbar::width())
+                    .child(
+                        Scrollbar::vertical(&self.meta_scroll)
+                            .id("diff-meta-vscrollbar")
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_detail_segments(
@@ -1504,6 +1697,7 @@ impl DiffView {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_start()
             .justify_center()

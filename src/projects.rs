@@ -98,6 +98,8 @@ pub struct ProjectSettings {
     pub remove_current_project_from_list: bool,
     #[serde(rename = "openInNewWindowWhenClickingInStatusBar")]
     pub open_in_new_window_when_clicking_in_status_bar: bool,
+    #[serde(rename = "autoCheckUpdates", default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for ProjectSettings {
@@ -132,6 +134,7 @@ impl Default for ProjectSettings {
             show_project_name_in_status_bar: true,
             remove_current_project_from_list: false,
             open_in_new_window_when_clicking_in_status_bar: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -385,6 +388,27 @@ pub fn save_color_theme(path: &Path, id: &str) -> Result<String, String> {
         serde_json::from_str(&text).map_err(|e| format!("settings.json 格式错误: {e}"))?
     };
     settings.insert("workbench.colorTheme".into(), id.into());
+    let updated = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n";
+    let parent = path.parent().ok_or("设置目录不可用")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, updated.as_bytes()).map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
+    Ok(updated)
+}
+
+pub fn save_auto_check_updates(path: &Path, enabled: bool) -> Result<String, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("无法读取 settings.json: {e}")),
+    };
+    let mut settings: serde_json::Map<String, serde_json::Value> = if text.trim().is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_str(&text).map_err(|e| format!("settings.json 格式错误: {e}"))?
+    };
+    settings.insert("autoCheckUpdates".into(), enabled.into());
     let updated = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n";
     let parent = path.parent().ok_or("设置目录不可用")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;

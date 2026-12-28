@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, ButtonRounded};
 use gpui_kit::component::checkbox::Checkbox;
@@ -26,7 +27,7 @@ use crate::projects::{
     DetectedKind, DetectedProject, Project, ProjectSettings, ProjectSort, display_path_for_save,
     ensure_projects_file, ensure_settings_file, git_branch, load_projects,
     load_settings, normalize_path, now_unix, path_key, projects_file, resolve_path, save_projects,
-    save_color_theme, save_settings, scan_projects, search, settings_file,
+    save_auto_check_updates, save_color_theme, save_settings, scan_projects, search, settings_file,
 };
 use crate::diff::{CompareRequest, DiffView};
 use crate::sas::eg_config::{self, EgIomProfile};
@@ -1724,6 +1725,40 @@ pub struct IdeApp {
     _iom_port_sub: Subscription,
     _iom_user_sub: Subscription,
     _iom_password_sub: Subscription,
+    update_status: UpdateStatus,
+    update_modal_open: bool,
+    update_check_seq: u64,
+    update_download_seq: u64,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_notes_scroll: ScrollHandle,
+}
+
+#[derive(Clone, Debug)]
+enum UpdateStatus {
+    Idle,
+    Checking { silent: bool },
+    UpToDate { latest_tag: String },
+    Available(crate::updater::ReleaseInfo),
+    Downloading {
+        release: crate::updater::ReleaseInfo,
+        received: u64,
+        total: Option<u64>,
+    },
+    Extracting(crate::updater::ReleaseInfo),
+    ReadyToRestart {
+        release: crate::updater::ReleaseInfo,
+        staged_exe: PathBuf,
+    },
+    Error {
+        message: String,
+        release_url: String,
+    },
+}
+
+enum UpdateDownloadEvent {
+    Progress { received: u64, total: Option<u64> },
+    Extracting,
+    Finished(Result<PathBuf, String>),
 }
 
 fn file_title(path: &Path) -> String {
@@ -2417,6 +2452,12 @@ impl IdeApp {
             _iom_port_sub: iom_port_sub,
             _iom_user_sub: iom_user_sub,
             _iom_password_sub: iom_password_sub,
+            update_status: UpdateStatus::Idle,
+            update_modal_open: false,
+            update_check_seq: 0,
+            update_download_seq: 0,
+            update_cancel: None,
+            update_notes_scroll: ScrollHandle::new(),
         };
         if let Some(e) = iom_config_error {
             this.push_log_lines(LogKind::Error, &format!("[SASIDE] {e}"));
@@ -2426,6 +2467,9 @@ impl IdeApp {
         this.refresh_project_statuses(cx);
         this.scan_detected_projects(cx, ProjectScanNotice::Silent);
         this.load_initial_explorer(initial_expanded, window, cx);
+        if !cfg!(test) && this.project_settings.auto_check_updates {
+            this.start_update_check(true, cx);
+        }
         this
     }
 
@@ -6082,12 +6126,235 @@ impl IdeApp {
         self.log_lines.push(LogLine {
             kind: LogKind::Note,
             text: format!(
-                "[SASIDE] SAS IDE · Rust + GPUI 界面，调用本机 SAS 9.4 COM 工作区 · 工作目录 {}",
+                "[SASIDE] SAS IDE v{} · Rust + GPUI 界面，调用本机 SAS 9.4 COM 工作区 · 工作目录 {}",
+                crate::updater::CURRENT_VERSION,
                 self.workspace_dir.display()
             ),
         });
         self.follow_log();
         cx.notify();
+    }
+
+    fn open_update_modal(&mut self, force_check: bool, cx: &mut Context<Self>) {
+        self.update_modal_open = true;
+        let can_check = matches!(
+            self.update_status,
+            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error { .. }
+        );
+        if force_check && can_check {
+            self.start_update_check(false, cx);
+        } else if matches!(self.update_status, UpdateStatus::Idle) {
+            self.start_update_check(false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn close_update_modal(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_status, UpdateStatus::Extracting(_)) {
+            return;
+        }
+        self.update_modal_open = false;
+        cx.notify();
+    }
+
+    fn start_update_check(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Extracting(_)
+        ) {
+            return;
+        }
+        self.update_check_seq = self.update_check_seq.wrapping_add(1);
+        let seq = self.update_check_seq;
+        self.update_status = UpdateStatus::Checking { silent };
+        if !silent {
+            cx.notify();
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = crate::updater::check_for_update();
+            let _ = tx.send_blocking(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.update_check_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(crate::updater::CheckOutcome::UpdateAvailable(release)) => {
+                        if silent {
+                            this.push_log_lines(
+                                LogKind::Note,
+                                &format!(
+                                    "[SASIDE] 发现新版本 {}（当前 v{}），可点击右下角版本号或“帮助 → 检查更新…”更新。",
+                                    release.tag_name,
+                                    crate::updater::CURRENT_VERSION
+                                ),
+                            );
+                        }
+                        this.update_status = UpdateStatus::Available(release);
+                    }
+                    Ok(crate::updater::CheckOutcome::UpToDate { latest_tag, .. }) => {
+                        this.update_status = UpdateStatus::UpToDate { latest_tag };
+                    }
+                    Err(message) => {
+                        if silent {
+                            this.update_status = UpdateStatus::Idle;
+                        } else {
+                            this.update_status = UpdateStatus::Error {
+                                message,
+                                release_url: crate::updater::releases_latest_page_url(),
+                            };
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(
+        &mut self,
+        release: crate::updater::ReleaseInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Extracting(_)
+        ) {
+            return;
+        }
+        self.update_download_seq = self.update_download_seq.wrapping_add(1);
+        let seq = self.update_download_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        let total = release.asset_size;
+        let rel_for_thread = release.clone();
+        self.update_status = UpdateStatus::Downloading {
+            release: release.clone(),
+            received: 0,
+            total,
+        };
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let tx_ext = tx.clone();
+            let res = crate::updater::download_and_stage_update(
+                &rel_for_thread,
+                &cancel,
+                move |received, total| {
+                    let _ = tx_prog.try_send(UpdateDownloadEvent::Progress { received, total });
+                },
+                move || {
+                    let _ = tx_ext.try_send(UpdateDownloadEvent::Extracting);
+                },
+            );
+            let _ = tx.try_send(UpdateDownloadEvent::Finished(res));
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(evt) = rx.recv().await {
+                let done = matches!(evt, UpdateDownloadEvent::Finished(_));
+                let ok = this.update(cx, |this, cx| {
+                    if this.update_download_seq != seq {
+                        return;
+                    }
+                    match evt {
+                        UpdateDownloadEvent::Progress { received, total } => {
+                            if let UpdateStatus::Downloading {
+                                received: r,
+                                total: t,
+                                ..
+                            } = &mut this.update_status
+                            {
+                                *r = received;
+                                *t = total.or(*t);
+                            }
+                        }
+                        UpdateDownloadEvent::Extracting => {
+                            this.update_status = UpdateStatus::Extracting(release.clone());
+                        }
+                        UpdateDownloadEvent::Finished(result) => {
+                            this.update_cancel = None;
+                            match result {
+                                Ok(staged_exe) => {
+                                    this.update_status = UpdateStatus::ReadyToRestart {
+                                        release: release.clone(),
+                                        staged_exe,
+                                    };
+                                }
+                                Err(message) if message == "已取消下载" => {
+                                    this.update_status = UpdateStatus::Available(release.clone());
+                                }
+                                Err(message) => {
+                                    this.update_status = UpdateStatus::Error {
+                                        message,
+                                        release_url: release.html_url.clone(),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.update_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    fn restart_and_apply_update(&mut self, staged_exe: PathBuf, cx: &mut Context<Self>) {
+        let release_url = match &self.update_status {
+            UpdateStatus::ReadyToRestart { release, .. } => release.html_url.clone(),
+            _ => crate::updater::releases_latest_page_url(),
+        };
+        match crate::updater::apply_and_spawn_restart(&staged_exe, Some(&self.workspace_dir)) {
+            Ok(()) => {
+                self.engine.shutdown();
+                cx.quit();
+            }
+            Err(message) => {
+                self.update_status = UpdateStatus::Error {
+                    message,
+                    release_url,
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.project_settings.auto_check_updates = enabled;
+        if let Err(e) = save_auto_check_updates(&self.settings_path, enabled) {
+            self.push_log_lines(
+                LogKind::Warning,
+                &format!("[SASIDE] 保存自动检查更新设置失败：{e}"),
+            );
+        }
+        cx.notify();
+    }
+
+    fn open_release_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = crate::updater::open_url_in_browser(url) {
+            self.push_log_lines(LogKind::Warning, &format!("[SASIDE] {e}"));
+            cx.notify();
+        }
     }
 
     fn submit_code(
@@ -6742,6 +7009,10 @@ impl IdeApp {
             menu.item(menu_item(&e, "快捷键说明", |this, _, cx| {
                 this.show_shortcuts(cx)
             }))
+            .item(menu_item(&e, "检查更新…", |this, _, cx| {
+                this.open_update_modal(true, cx)
+            }))
+            .separator()
             .item(menu_item(&e, "关于 SAS IDE", |this, _, cx| {
                 this.show_about(cx)
             }))
@@ -10910,6 +11181,500 @@ impl IdeApp {
                     .with_size(px(14.))
                     .text_color(hsla(FG)),
             )
+            .child({
+                let upd_app = entity.clone();
+                let (label, fg, bg) = match &self.update_status {
+                    UpdateStatus::Available(r) => (
+                        format!("↑ 新版本 {}", r.tag_name),
+                        gpui_kit::white(),
+                        hsla(ACCENT),
+                    ),
+                    UpdateStatus::Downloading {
+                        received, total, ..
+                    } => {
+                        let txt = match total {
+                            Some(t) if *t > 0 => format!(
+                                "↓ 更新中 {:.0}%",
+                                (*received as f64 / *t as f64 * 100.0).clamp(0.0, 100.0)
+                            ),
+                            _ => format!("↓ {}", crate::updater::format_bytes(*received)),
+                        };
+                        (txt, hsla(INFO_FG), hsla(INFO_BG))
+                    }
+                    UpdateStatus::Extracting(_) => {
+                        ("正在解压更新…".to_string(), hsla(INFO_FG), hsla(INFO_BG))
+                    }
+                    UpdateStatus::ReadyToRestart { release, .. } => (
+                        format!("↻ 重启更新 {}", release.tag_name),
+                        hsla(EDITOR_BG),
+                        hsla(SUCCESS_FG),
+                    ),
+                    _ => (
+                        format!("v{}", crate::updater::CURRENT_VERSION),
+                        hsla(MUTED),
+                        gpui_kit::transparent_black(),
+                    ),
+                };
+                div()
+                    .id("status-update")
+                    .test_support()
+                    .flex_none()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .bg(bg)
+                    .text_color(fg)
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .on_click(move |_, _, cx| {
+                        upd_app.update(cx, |this, cx| this.open_update_modal(false, cx));
+                    })
+                    .child(label)
+            })
+    }
+
+    fn render_update_modal(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
+        let colors = cx.theme();
+        let current = crate::updater::CURRENT_VERSION;
+        let close_app = entity.clone();
+        let close_bg_app = entity.clone();
+        let can_close = !matches!(self.update_status, UpdateStatus::Extracting(_));
+
+        let (status_badge, badge_fg, badge_bg, release_opt): (
+            String,
+            Hsla,
+            Hsla,
+            Option<&crate::updater::ReleaseInfo>,
+        ) = match &self.update_status {
+            UpdateStatus::Idle => (
+                "点击“检查更新”查询 GitHub Releases 最新版本".into(),
+                hsla(MUTED),
+                colors.muted.opacity(0.35),
+                None,
+            ),
+            UpdateStatus::Checking { .. } => (
+                "正在连接 GitHub Releases 检查更新…".into(),
+                colors.primary,
+                colors.primary.opacity(0.14),
+                None,
+            ),
+            UpdateStatus::UpToDate { latest_tag } => (
+                format!("当前已是最新版本（{latest_tag}）"),
+                hsla(SUCCESS_FG),
+                hsla(SUCCESS_FG).opacity(0.15),
+                None,
+            ),
+            UpdateStatus::Available(r) => (
+                format!("发现新版本 {}", r.tag_name),
+                colors.primary,
+                colors.primary.opacity(0.15),
+                Some(r),
+            ),
+            UpdateStatus::Downloading { release, .. } => (
+                format!("正在下载 {}…", release.tag_name),
+                hsla(INFO_FG),
+                hsla(INFO_BG),
+                Some(release),
+            ),
+            UpdateStatus::Extracting(release) => (
+                format!("正在解压并校验 {}…", release.tag_name),
+                hsla(INFO_FG),
+                hsla(INFO_BG),
+                Some(release),
+            ),
+            UpdateStatus::ReadyToRestart { release, .. } => (
+                format!("更新包 {} 已就绪，重启后生效", release.tag_name),
+                hsla(SUCCESS_FG),
+                hsla(SUCCESS_FG).opacity(0.16),
+                Some(release),
+            ),
+            UpdateStatus::Error { message, .. } => (
+                message.clone(),
+                hsla(ERROR_FG),
+                hsla(ERROR_BG),
+                None,
+            ),
+        };
+
+        let progress_el: Option<AnyElement> = match &self.update_status {
+            UpdateStatus::Downloading { received, total, .. } => {
+                let ratio = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (*received as f32 / t as f32).clamp(0.0, 1.0));
+                let detail = match total {
+                    Some(t) if *t > 0 => {
+                        let pct = ((*received as f64 / *t as f64) * 100.0).clamp(0.0, 100.0);
+                        format!(
+                            "{} / {} ({pct:.0}%)",
+                            crate::updater::format_bytes(*received),
+                            crate::updater::format_bytes(*t)
+                        )
+                    }
+                    _ => format!("已下载 {}", crate::updater::format_bytes(*received)),
+                };
+                Some(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(hsla(BORDER))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(hsla(ACCENT))
+                                        .w(relative(ratio.unwrap_or(0.35))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(hsla(MUTED))
+                                .child(detail),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdateStatus::Extracting(_) => Some(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(hsla(ACCENT).opacity(0.5))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+
+        let release_details: Option<AnyElement> = release_opt.map(|r| {
+            let mut meta_parts = vec![format!("资产：{}", r.asset_name)];
+            if let Some(sz) = r.asset_size {
+                meta_parts.push(format!("大小：{}", crate::updater::format_bytes(sz)));
+            }
+            if !r.published_at.is_empty() {
+                let date = r.published_at.split('T').next().unwrap_or(&r.published_at);
+                meta_parts.push(format!("发布：{date}"));
+            }
+            let notes = if r.body.trim().is_empty() {
+                "该版本未提供更新说明。".to_string()
+            } else {
+                r.body.trim().to_string()
+            };
+            v_flex()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(FG_BRIGHT))
+                                .child(r.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(hsla(MUTED))
+                                .child(format!("v{current} → {}", r.tag_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(hsla(MUTED))
+                        .child(meta_parts.join("  ·  ")),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(180.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(hsla(BORDER))
+                        .bg(hsla(EDITOR_BG))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("update-notes-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.update_notes_scroll)
+                                .p(px(10.))
+                                .pr(Scrollbar::width() + px(8.))
+                                .text_size(px(12.))
+                                .text_color(hsla(FG))
+                                .child(notes),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(Scrollbar::width())
+                                .child(
+                                    Scrollbar::vertical(&self.update_notes_scroll)
+                                        .id("update-notes-vscrollbar")
+                                        .viewport_from_layout()
+                                        .mode(ScrollbarMode::Always),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        });
+
+        let browser_url = match &self.update_status {
+            UpdateStatus::Available(r)
+            | UpdateStatus::Downloading { release: r, .. }
+            | UpdateStatus::Extracting(r)
+            | UpdateStatus::ReadyToRestart { release: r, .. } => r.html_url.clone(),
+            UpdateStatus::Error { release_url, .. } => release_url.clone(),
+            _ => crate::updater::releases_latest_page_url(),
+        };
+        let browser_app = entity.clone();
+
+        let primary_btn: Option<AnyElement> = match &self.update_status {
+            UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error { .. } => {
+                let app = entity.clone();
+                Some(
+                    Button::new("update-check-btn")
+                        .primary()
+                        .label("检查更新")
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(px(5.))
+                        .text_size(px(12.5))
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |this, cx| this.start_update_check(false, cx));
+                        })
+                        .into_any_element(),
+                )
+            }
+            UpdateStatus::Checking { .. } => Some(
+                Button::new("update-checking-btn")
+                    .primary()
+                    .loading(true)
+                    .disabled(true)
+                    .label("检查中")
+                    .h(px(28.))
+                    .px_3()
+                    .rounded(px(5.))
+                    .text_size(px(12.5))
+                    .into_any_element(),
+            ),
+            UpdateStatus::Available(r) => {
+                let app = entity.clone();
+                let rel = r.clone();
+                Some(
+                    Button::new("update-download-btn")
+                        .primary()
+                        .label("下载并准备更新")
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(px(5.))
+                        .text_size(px(12.5))
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |this, cx| this.start_update_download(rel.clone(), cx));
+                        })
+                        .into_any_element(),
+                )
+            }
+            UpdateStatus::Downloading { .. } => {
+                let app = entity.clone();
+                Some(
+                    Button::new("update-cancel-dl-btn")
+                        .outline()
+                        .label("取消下载")
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(px(5.))
+                        .text_size(px(12.5))
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |this, cx| this.cancel_update_download(cx));
+                        })
+                        .into_any_element(),
+                )
+            }
+            UpdateStatus::Extracting(_) => Some(
+                Button::new("update-extracting-btn")
+                    .primary()
+                    .loading(true)
+                    .disabled(true)
+                    .label("正在解压")
+                    .h(px(28.))
+                    .px_3()
+                    .rounded(px(5.))
+                    .text_size(px(12.5))
+                    .into_any_element(),
+            ),
+            UpdateStatus::ReadyToRestart { staged_exe, .. } => {
+                let app = entity.clone();
+                let staged = staged_exe.clone();
+                Some(
+                    Button::new("update-restart-btn")
+                        .primary()
+                        .label("立即重启并更新")
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(px(5.))
+                        .text_size(px(12.5))
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |this, cx| {
+                                this.restart_and_apply_update(staged.clone(), cx)
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+        };
+
+        div()
+            .id("update-modal-backdrop")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                close_bg_app.update(cx, |this, cx| this.close_update_modal(cx));
+            })
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                cx.stop_propagation();
+                this.close_update_modal(cx);
+            }))
+            .child(
+                v_flex()
+                    .id("update-modal")
+                    .test_support()
+                    .w(px(520.))
+                    .p(px(18.))
+                    .gap_3()
+                    .rounded(px(8.))
+                    .bg(hsla(CHROME_BG))
+                    .border_1()
+                    .border_color(hsla(BORDER))
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hsla(FG_BRIGHT))
+                                            .child("软件更新"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(hsla(BORDER))
+                                            .text_size(px(11.))
+                                            .text_color(hsla(FG))
+                                            .child(format!("当前 v{current}")),
+                                    ),
+                            )
+                            .child(
+                                Button::new("update-modal-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("×")
+                                    .disabled(!can_close)
+                                    .on_click(move |_, _, cx| {
+                                        close_app.update(cx, |this, cx| {
+                                            this.close_update_modal(cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(5.))
+                            .bg(badge_bg)
+                            .text_size(px(12.))
+                            .text_color(badge_fg)
+                            .child(status_badge),
+                    )
+                    .children(release_details)
+                    .children(progress_el)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .child(
+                                Checkbox::new("update-auto-check")
+                                    .small()
+                                    .label("启动时自动检查更新")
+                                    .checked(self.project_settings.auto_check_updates)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.toggle_auto_check_updates(*checked, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(MUTED_DIM))
+                                    .child(crate::updater::github_repo()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("update-open-browser")
+                                    .ghost()
+                                    .label("浏览器打开")
+                                    .h(px(28.))
+                                    .px_3()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.5))
+                                    .on_click(move |_, _, cx| {
+                                        browser_app.update(cx, |this, cx| {
+                                            this.open_release_in_browser(&browser_url, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("update-close-btn")
+                                    .ghost()
+                                    .label("关闭")
+                                    .disabled(!can_close)
+                                    .h(px(28.))
+                                    .px_3()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_update_modal(cx);
+                                    })),
+                            )
+                            .children(primary_btn),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -11202,6 +11967,9 @@ impl Render for IdeApp {
         }
         if self.iom_open {
             root = root.child(self.render_iom_connect_modal(&entity, cx));
+        }
+        if self.update_modal_open {
+            root = root.child(self.render_update_modal(&entity, cx));
         }
         if self.search.replacing {
             root = root.child(div().absolute().top_0().left_0().size_full().occlude());
@@ -14194,5 +14962,235 @@ mod search_tests {
         let saved = crate::explorer_state::load_from(&state_path).unwrap();
         assert_eq!(saved.workspace_for(ws1).unwrap().expanded_dirs, vec!["a"]);
         assert_eq!(saved.workspace_for(ws2).unwrap().expanded_dirs, vec!["x"]);
+    }
+
+    #[gpui_kit::test]
+    fn diff_table_has_scrollbars_vertical_wheel_and_ctrl_wheel_zoom(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+
+        let req = crate::diff::CompareRequest {
+            base_lib: "WORK".into(),
+            base_name: "WIDE_A".into(),
+            comp_lib: "WORK".into(),
+            comp_name: "WIDE_B".into(),
+            keys: vec!["COL_00".into()],
+            tolerance: 0.0,
+        };
+
+        let row_count = 60usize;
+        let col_count = 16usize;
+        let mk = |name: &str, bump: f64| {
+            let variables: Vec<crate::diff::ColumnMeta> = (0..col_count)
+                .map(|c| crate::diff::ColumnMeta {
+                    name: format!("COL_{c:02}"),
+                    is_numeric: c > 0,
+                    length: 12,
+                    varnum: c + 1,
+                    ..Default::default()
+                })
+                .collect();
+            let names: Vec<String> = variables.iter().map(|v| v.name.clone()).collect();
+            let columns: Vec<Vec<crate::diff::Cell>> = (0..col_count)
+                .map(|c| {
+                    (0..row_count)
+                        .map(|r| {
+                            if c == 0 {
+                                crate::diff::Cell::Text(format!("ID_{r:03}").into())
+                            } else {
+                                crate::diff::Cell::Number(r as f64 + c as f64 * 0.1 + if r == 2 && c == 1 { bump } else { 0.0 })
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            crate::diff::Dataset {
+                lib: "WORK".into(),
+                name: name.into(),
+                metadata: Some(crate::diff::DatasetMetadata {
+                    name: format!("WORK.{name}"),
+                    row_count: row_count as u64,
+                    column_count: col_count,
+                    ..Default::default()
+                }),
+                variables,
+                names,
+                formats: vec![None; col_count],
+                columns,
+                rows: row_count,
+            }
+        };
+
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_diff_tab(Some(req.clone()), w, cx));
+        });
+        cx.run_until_parked();
+        let seq = cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            match &tab.content {
+                super::TabContent::Diff(dv) => dv.read(cx).seq,
+                _ => panic!("expected Diff tab"),
+            }
+        });
+        events
+            .try_send(EngineEvent::DiffLoaded {
+                seq,
+                req,
+                result: Ok((mk("WIDE_A", 0.0), mk("WIDE_B", 1.0))),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (dv, grid_center) = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let grid_bounds = w.find("diff-grid-root").bounds();
+            assert!(grid_bounds.size.width > px(0.) && grid_bounds.size.height > px(0.));
+            let tab = view.read(cx).active_tab().unwrap();
+            let dv = match &tab.content {
+                super::TabContent::Diff(dv) => dv.clone(),
+                _ => panic!("expected Diff tab"),
+            };
+            let v_max = dv.read(cx).row_scroll.0.borrow().base_handle.max_offset().y;
+            let h_max = dv.read(cx).h_scroll.max_offset().x;
+            assert!(v_max > px(0.), "expected vertical overflow, got {v_max:?}");
+            assert!(h_max > px(0.), "expected horizontal overflow, got {h_max:?}");
+            (dv, grid_bounds.center())
+        });
+
+        // 普通滚轮垂直滚动。
+        cx.simulate_event(ScrollEvent {
+            position: grid_center,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+        let (vy_after_wheel, hx_after_wheel) = cx.update(|_, cx| {
+            let v = dv.read(cx);
+            (v.row_scroll.0.borrow().base_handle.offset().y, v.h_scroll.offset().x)
+        });
+        assert!(vy_after_wheel < px(0.), "expected vertical wheel scroll, got {vy_after_wheel:?}");
+        assert_eq!(hx_after_wheel, px(0.), "vertical wheel should not scroll horizontally");
+
+        // Ctrl + 滚轮向上放大表格且不滚动。
+        cx.simulate_event(ScrollEvent {
+            position: grid_center,
+            delta: ScrollDelta::Lines(point(0., 1.)),
+            modifiers: Modifiers { control: true, ..Default::default() },
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.update(|_, cx| {
+            let v = dv.read(cx);
+            assert!((v.table_zoom - 1.1).abs() < 1e-4, "expected zoom 1.1, got {}", v.table_zoom);
+            assert_eq!(v.row_scroll.0.borrow().base_handle.offset().y, vy_after_wheel);
+            assert_eq!(v.h_scroll.offset().x, hx_after_wheel);
+        });
+
+        // Ctrl + 滚轮向下缩小表格回 1.0 且不滚动。
+        cx.simulate_event(ScrollEvent {
+            position: grid_center,
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            modifiers: Modifiers { control: true, ..Default::default() },
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.update(|_, cx| {
+            let v = dv.read(cx);
+            assert!((v.table_zoom - 1.0).abs() < 1e-4, "expected zoom 1.0, got {}", v.table_zoom);
+            assert_eq!(v.row_scroll.0.borrow().base_handle.offset().y, vy_after_wheel);
+            assert_eq!(v.h_scroll.offset().x, hx_after_wheel);
+        });
+
+        // Shift + 滚轮水平滚动且不触发垂直滚动。
+        cx.simulate_event(ScrollEvent {
+            position: grid_center,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            modifiers: Modifiers { shift: true, ..Default::default() },
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.update(|w, cx| w.render_frame(cx));
+        cx.update(|_, cx| {
+            let v = dv.read(cx);
+            assert!(v.h_scroll.offset().x < px(0.), "expected horizontal shift+wheel scroll, got {:?}", v.h_scroll.offset().x);
+            assert_eq!(v.row_scroll.0.borrow().base_handle.offset().y, vy_after_wheel);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn update_modal_and_status_bar_reflect_states_and_toggle_auto_check(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        let mock_release = crate::updater::ReleaseInfo {
+            tag_name: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            name: "SAS IDE v9.9.9".into(),
+            body: "- 新增自动更新功能\n- 优化 diff 表格滚动条".into(),
+            html_url: "https://github.com/fzxbl237/saside/releases/tag/v9.9.9".into(),
+            published_at: "2026-12-28T00:00:00Z".into(),
+            asset_name: "saside-v9.9.9-windows-x64.zip".into(),
+            download_url: "https://example.com/saside-v9.9.9-windows-x64.zip".into(),
+            asset_size: Some(12 * 1024 * 1024),
+        };
+
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("status-update").bounds().size.width > px(0.));
+            assert!(!view.read(cx).update_modal_open);
+            assert!(view.read(cx).project_settings.auto_check_updates);
+        });
+
+        // 模拟发现新版本后点击右下角版本徽章打开更新弹窗。
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.update_status = super::UpdateStatus::Available(mock_release.clone());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("status-update", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).update_modal_open);
+            assert!(w.find("update-modal").bounds().size.width > px(0.));
+            assert!(w.find("update-download-btn").bounds().size.width > px(0.));
+        });
+
+        // 切换下载中状态与就绪待重启状态。
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.update_status = super::UpdateStatus::Downloading {
+                    release: mock_release.clone(),
+                    received: 6 * 1024 * 1024,
+                    total: Some(12 * 1024 * 1024),
+                };
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find("update-cancel-dl-btn").bounds().size.width > px(0.));
+
+            view.update(cx, |app, cx| {
+                app.update_status = super::UpdateStatus::ReadyToRestart {
+                    release: mock_release.clone(),
+                    staged_exe: dir.path().join("saside.exe.new"),
+                };
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find("update-restart-btn").bounds().size.width > px(0.));
+        });
+
+        // 切换“启动时自动检查更新”并确认持久化到 settings.json。
+        cx.update(|w, cx| {
+            w.click("update-auto-check", cx);
+            w.render_frame(cx);
+            assert!(!view.read(cx).project_settings.auto_check_updates);
+        });
+        let settings_text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        let settings_json: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+        assert_eq!(settings_json.get("autoCheckUpdates"), Some(&serde_json::Value::Bool(false)));
     }
 }

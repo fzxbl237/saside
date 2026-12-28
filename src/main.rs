@@ -9,6 +9,7 @@ mod rtf;
 mod sas;
 mod syntax;
 mod ui;
+mod updater;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input;
@@ -36,6 +37,7 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--engine-test") {
         let code = args

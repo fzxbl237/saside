@@ -6391,10 +6391,12 @@ dependencies = [
 
 [[package]]
 name = "saside"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "async-channel",
+ "crc32fast",
  "embed-resource",
+ "flate2",
  "globset",
  "gpui-kit",
  "icu_properties",
