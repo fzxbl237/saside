@@ -1949,6 +1949,88 @@ pub struct IdeApp {
     snippets: Arc<std::sync::RwLock<Vec<crate::snippets::CodeSnippet>>>,
     snippets_path: PathBuf,
     snippet_modal: Option<SnippetModalState>,
+    file_properties: Option<FilePropertiesModal>,
+    file_properties_seq: u64,
+}
+
+struct FilePropertiesInfo {
+    is_folder: bool,
+    kind_label: &'static str,
+    entry_path: String,
+    physical_path: Result<String, String>,
+    size_bytes: Option<u64>,
+}
+
+struct FilePropertiesModal {
+    name: String,
+    is_folder: bool,
+    kind_label: &'static str,
+    entry_path: String,
+    physical_path: Result<String, String>,
+    size_bytes: Option<u64>,
+    loading: bool,
+    copied: bool,
+    focus_handle: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+}
+
+fn inspect_file_properties(path: &Path, is_folder_hint: bool) -> FilePropertiesInfo {
+    let entry_path = crate::projects::clean_windows_path(&path.to_string_lossy());
+    let link_meta = std::fs::symlink_metadata(path).ok();
+    let is_reparse = link_meta.as_ref().is_some_and(is_link);
+    let target_meta = std::fs::metadata(path).ok();
+    let is_folder = target_meta
+        .as_ref()
+        .map(|m| m.is_dir())
+        .or_else(|| link_meta.as_ref().map(|m| m.is_dir()))
+        .unwrap_or(is_folder_hint);
+    let kind_label = match (is_reparse, target_meta.as_ref()) {
+        (true, Some(m)) if m.is_dir() => "符号链接 / 联接点（文件夹）",
+        (true, Some(m)) if m.is_file() => "符号链接（文件）",
+        (true, Some(_)) => "符号链接 / 联接点",
+        (true, None) => "符号链接 / 联接点（目标不可用）",
+        (false, Some(m)) if m.is_dir() => "文件夹",
+        (false, Some(m)) if m.is_file() => "文件",
+        (false, Some(_)) => "其他条目",
+        (false, None) => {
+            if is_folder_hint {
+                "文件夹（无法访问）"
+            } else {
+                "文件（无法访问）"
+            }
+        }
+    };
+    let size_bytes = target_meta.as_ref().filter(|m| m.is_file()).map(|m| m.len());
+    let physical_path = crate::projects::canonicalize_display_path(path);
+    FilePropertiesInfo {
+        is_folder,
+        kind_label,
+        entry_path,
+        physical_path,
+        size_bytes,
+    }
+}
+
+fn open_in_file_explorer(path: &str, is_folder: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if is_folder {
+            cmd.arg(path);
+        } else {
+            let safe = path.replace('"', "");
+            cmd.raw_arg(format!("/select,\"{safe}\""));
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开文件资源管理器：{e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, is_folder);
+        Err("当前平台暂不支持此操作".to_string())
+    }
 }
 
 struct SnippetModalState {
@@ -2711,6 +2793,8 @@ impl IdeApp {
             snippets: Arc::new(std::sync::RwLock::new(initial_snippets)),
             snippets_path,
             snippet_modal: None,
+            file_properties: None,
+            file_properties_seq: 0,
         };
         if let Some(e) = iom_config_error {
             this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
@@ -3847,6 +3931,7 @@ impl IdeApp {
     fn accepts_file_drop(&self) -> bool {
         self.theme_picker.is_none() && !self.search.replacing && !self.iom_open
             && !self.picker_open && !self.save_project_open && self.snippet_modal.is_none()
+            && self.file_properties.is_none()
     }
 
     // GPUI 0.3 的 FileDrop 不会切换键盘输入模式。此时窗口内松开也会被判为
@@ -4554,6 +4639,443 @@ impl IdeApp {
             self.explorer.anchor = Some(path.to_owned());
             cx.notify();
         }
+    }
+
+    fn on_explorer_focus_row(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.explorer.focused = Some(path.to_owned());
+        cx.notify();
+    }
+
+    fn open_file_properties(
+        &mut self,
+        path: PathBuf,
+        is_folder_hint: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_focus = if let Some(modal) = &self.file_properties {
+            modal.previous_focus.clone()
+        } else {
+            window.focused(cx)
+        };
+        let focus_handle = if let Some(modal) = &self.file_properties {
+            modal.focus_handle.clone()
+        } else {
+            cx.focus_handle()
+        };
+        focus_handle.focus(window, cx);
+        let name = file_title(&path);
+        let entry_path = crate::projects::clean_windows_path(&path.to_string_lossy());
+        self.file_properties_seq = self.file_properties_seq.wrapping_add(1);
+        let seq = self.file_properties_seq;
+        self.file_properties = Some(FilePropertiesModal {
+            name,
+            is_folder: is_folder_hint,
+            kind_label: if is_folder_hint { "文件夹" } else { "文件" },
+            entry_path,
+            physical_path: Ok(String::new()),
+            size_bytes: None,
+            loading: true,
+            copied: false,
+            focus_handle,
+            previous_focus,
+        });
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let info = bg
+                .spawn(async move { inspect_file_properties(&path, is_folder_hint) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.file_properties_seq != seq {
+                    return;
+                }
+                if let Some(modal) = this.file_properties.as_mut() {
+                    modal.is_folder = info.is_folder;
+                    modal.kind_label = info.kind_label;
+                    modal.entry_path = info.entry_path;
+                    modal.physical_path = info.physical_path;
+                    modal.size_bytes = info.size_bytes;
+                    modal.loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn close_file_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_properties_seq = self.file_properties_seq.wrapping_add(1);
+        let Some(modal) = self.file_properties.take() else {
+            return;
+        };
+        if let Some(focus) = modal.previous_focus {
+            focus.focus(window, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn copy_file_properties_path(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.file_properties.as_mut() else {
+            return;
+        };
+        if modal.loading {
+            return;
+        }
+        let text = match &modal.physical_path {
+            Ok(real) if !real.is_empty() => real.clone(),
+            _ => modal.entry_path.clone(),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        modal.copied = true;
+        self.status_detail = format!("已复制路径：{text}");
+        cx.notify();
+    }
+
+    fn render_file_properties_modal(
+        &self,
+        modal: &FilePropertiesModal,
+        entity: &Entity<IdeApp>,
+        cx: &Context<IdeApp>,
+    ) -> AnyElement {
+        let close_bg = entity.clone();
+        let close_x = entity.clone();
+        let close_btn = entity.clone();
+        let copy_app = entity.clone();
+        let reveal_app = entity.clone();
+
+        let title = if modal.is_folder {
+            "文件夹属性"
+        } else {
+            "文件属性"
+        };
+        let header_icon = if modal.is_folder {
+            svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON))
+        } else {
+            file_icon(16.)
+        };
+
+        let mono = cx.theme().mono_font_family.clone();
+        let real_path_opt = modal.physical_path.as_ref().ok().filter(|p| !p.is_empty());
+        let show_entry_path = !modal.loading
+            && match &modal.physical_path {
+                Ok(real) => !real.is_empty() && !real.eq_ignore_ascii_case(&modal.entry_path),
+                Err(_) => true,
+            };
+
+        let field_label = |text: &'static str| -> AnyElement {
+            div()
+                .flex_none()
+                .w(px(80.))
+                .text_size(px(12.))
+                .text_color(hsla(MUTED))
+                .child(text)
+                .into_any_element()
+        };
+
+        let mut rows: Vec<AnyElement> = vec![
+            h_flex()
+                .items_start()
+                .gap_2()
+                .child(field_label("名称"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(FG_BRIGHT))
+                        .child(modal.name.clone()),
+                )
+                .into_any_element(),
+            h_flex()
+                .items_start()
+                .gap_2()
+                .child(field_label("类型"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(hsla(FG))
+                        .child(modal.kind_label),
+                )
+                .into_any_element(),
+        ];
+
+        if let Some(bytes) = modal.size_bytes {
+            rows.push(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(field_label("大小"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(hsla(FG))
+                            .child(format!(
+                                "{}（{} 字节）",
+                                crate::updater::format_bytes(bytes),
+                                bytes
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let physical_box: AnyElement = if modal.loading {
+            div()
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(5.))
+                .bg(hsla(EDITOR_BG))
+                .border_1()
+                .border_color(hsla(BORDER))
+                .text_size(px(12.))
+                .text_color(hsla(MUTED))
+                .child("正在解析真实物理路径…")
+                .into_any_element()
+        } else {
+            match &modal.physical_path {
+                Ok(real) => div()
+                    .id("file-properties-physical-path-box")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(5.))
+                    .bg(hsla(EDITOR_BG))
+                    .border_1()
+                    .border_color(hsla(BORDER))
+                    .font_family(mono.clone())
+                    .text_size(px(12.))
+                    .text_color(hsla(FG_BRIGHT))
+                    .child(
+                        SelectableText::new("file-properties-physical-path", real.clone())
+                            .in_paint_order(),
+                    )
+                    .into_any_element(),
+                Err(err) => div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(5.))
+                    .bg(hsla(ERROR_BG))
+                    .border_1()
+                    .border_color(hsla(ERROR_FG).opacity(0.35))
+                    .text_size(px(12.))
+                    .text_color(hsla(ERROR_FG))
+                    .child(err.clone())
+                    .into_any_element(),
+            }
+        };
+
+        let mut path_section = v_flex()
+            .gap_1()
+            .pt_1()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(hsla(MUTED))
+                    .child("真实物理路径"),
+            )
+            .child(physical_box);
+
+        if show_entry_path {
+            path_section = path_section
+                .child(
+                    div()
+                        .pt_1()
+                        .text_size(px(12.))
+                        .text_color(hsla(MUTED))
+                        .child("当前入口路径"),
+                )
+                .child(
+                    div()
+                        .id("file-properties-entry-path-box")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .bg(hsla(EDITOR_BG).opacity(0.6))
+                        .border_1()
+                        .border_color(hsla(BORDER))
+                        .font_family(mono)
+                        .text_size(px(11.5))
+                        .text_color(hsla(FG))
+                        .child(
+                            SelectableText::new(
+                                "file-properties-entry-path",
+                                modal.entry_path.clone(),
+                            )
+                            .in_paint_order(),
+                        ),
+                );
+        }
+
+        let reveal_target = real_path_opt.cloned();
+        let reveal_is_folder = modal.is_folder;
+
+        div()
+            .id("file-properties-backdrop")
+            .test_support()
+            .key_context("FilePropertiesModal")
+            .track_focus(&modal.focus_handle)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, window, cx| {
+                close_bg.update(cx, |this, cx| this.close_file_properties(window, cx));
+            })
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                this.close_file_properties(window, cx);
+            }))
+            .on_action(|_: &RunSelection, _, _| {})
+            .on_action(|_: &SaveFile, _, _| {})
+            .on_action(|_: &CommentLines, _, _| {})
+            .on_action(|_: &UncommentLines, _, _| {})
+            .on_action(|_: &NewFile, _, _| {})
+            .on_action(|_: &OpenFile, _, _| {})
+            .on_action(|_: &GoToLine, _, _| {})
+            .on_action(|_: &EditorFind, _, _| {})
+            .on_action(|_: &EditorReplace, _, _| {})
+            .on_action(|_: &WorkspaceFind, _, _| {})
+            .on_action(|_: &WorkspaceReplace, _, _| {})
+            .on_action(|_: &SelectColorTheme, _, _| {})
+            .on_action(|_: &AddSelectionToSnippet, _, _| {})
+            .on_action(|_: &OpenSnippetManager, _, _| {})
+            .child(
+                v_flex()
+                    .id("file-properties-modal")
+                    .test_support()
+                    .w(px(520.))
+                    .max_w(relative(0.92))
+                    .p(px(16.))
+                    .gap_3()
+                    .rounded(px(8.))
+                    .bg(hsla(SURFACE))
+                    .border_1()
+                    .border_color(hsla(STRONG_BORDER))
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(header_icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(FG_BRIGHT))
+                                    .child(title),
+                            )
+                            .child(icon_action(
+                                "file-properties-close",
+                                svg_icon(ICON_CLOSE, 14., hsla(MUTED)),
+                                24.,
+                                14.,
+                                hsla(MUTED),
+                                hsla(HOVER_BG),
+                                move |_, window, cx| {
+                                    close_x.update(cx, |this, cx| {
+                                        this.close_file_properties(window, cx)
+                                    });
+                                },
+                            ).test_support()),
+                    )
+                    .child(v_flex().gap_1p5().children(rows).child(path_section))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(SUCCESS_FG))
+                                    .when(modal.copied, |s| s.child("已复制到剪贴板")),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("file-properties-reveal")
+                                            .outline()
+                                            .label("在资源管理器中显示")
+                                            .h(px(28.))
+                                            .px_3()
+                                            .rounded(px(5.))
+                                            .text_size(px(12.5))
+                                            .disabled(modal.loading || reveal_target.is_none())
+                                            .on_click(move |_, _, cx| {
+                                                let Some(path) = reveal_target.clone() else {
+                                                    return;
+                                                };
+                                                reveal_app.update(cx, |this, cx| {
+                                                    if let Err(err) =
+                                                        open_in_file_explorer(&path, reveal_is_folder)
+                                                    {
+                                                        this.status_detail = err;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("file-properties-copy")
+                                            .primary()
+                                            .label("复制路径")
+                                            .h(px(28.))
+                                            .px_3()
+                                            .rounded(px(5.))
+                                            .text_size(px(12.5))
+                                            .disabled(modal.loading)
+                                            .on_click(move |_, _, cx| {
+                                                copy_app.update(cx, |this, cx| {
+                                                    this.copy_file_properties_path(cx)
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("file-properties-done")
+                                            .ghost()
+                                            .label("关闭")
+                                            .h(px(28.))
+                                            .px_3()
+                                            .rounded(px(5.))
+                                            .text_size(px(12.5))
+                                            .on_click(move |_, window, cx| {
+                                                close_btn.update(cx, |this, cx| {
+                                                    this.close_file_properties(window, cx)
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn run_explorer_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5805,7 +6327,9 @@ impl IdeApp {
     }
 
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.snippet_modal.is_some() {
+        if self.file_properties.is_some() {
+            self.close_file_properties(window, cx);
+        } else if self.snippet_modal.is_some() {
             self.close_snippet_manager(window, cx);
         } else if self.theme_picker.is_some() {
             self.close_theme_picker(window, cx);
@@ -5975,6 +6499,7 @@ impl IdeApp {
             || self.save_project_open
             || self.search.replacing
             || self.snippet_modal.is_some()
+            || self.file_properties.is_some()
         {
             return;
         }
@@ -6045,6 +6570,7 @@ impl IdeApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.snippet_modal.is_some()
+            || self.file_properties.is_some()
             || self.theme_picker.is_some()
             || self.iom_open
             || self.picker_open
@@ -9293,20 +9819,50 @@ impl IdeApp {
         match row.kind {
             FileKind::Hint(text) => base.pl(px(indent + 20.)).text_color(hsla(MUTED))
                 .text_size(px(12.)).child(text).into_any_element(),
-            FileKind::Special => base.pl(px(indent + 20.)).text_color(hsla(MUTED))
-                .child(file_icon(15.).text_color(hsla(MUTED_DIM))).child(label)
-                .child(div().flex_none().text_size(px(11.)).child("链接或不可用"))
-                .into_any_element(),
-            FileKind::Folder { expanded } => base.id(("folder-row", i)).test_support()
-                .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
-                .when(self.explorer.focused.as_ref() == Some(path), |s| s.bg(hsla(SELECTED_BG)))
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.on_explorer_click(i, event.modifiers(), window, cx);
-                }))
-                .child(svg_icon(if expanded { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }, 16., hsla(MUTED)))
-                .child(svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)))
-                .child(label).into_any_element(),
+            FileKind::Special => {
+                let app = cx.entity();
+                let target = path.clone();
+                base.id(("special-row", i)).test_support()
+                    .pl(px(indent + 20.)).text_color(hsla(MUTED))
+                    .when(self.explorer.focused.as_ref() == Some(path), |s| s.bg(hsla(SELECTED_BG)))
+                    .child(file_icon(15.).text_color(hsla(MUTED_DIM))).child(label)
+                    .child(div().flex_none().text_size(px(11.)).child("链接或不可用"))
+                    .context_menu(move |menu, window, cx| {
+                        app.update(cx, |this, cx| {
+                            this.finish_explorer_create(true, window, cx);
+                            this.on_explorer_focus_row(&target, cx);
+                        });
+                        let prop_path = target.clone();
+                        menu.item(menu_item(&app, "属性", move |this, w, cx| {
+                            this.open_file_properties(prop_path.clone(), false, w, cx);
+                        }))
+                    })
+                    .into_any_element()
+            }
+            FileKind::Folder { expanded } => {
+                let app = cx.entity();
+                let target = path.clone();
+                base.id(("folder-row", i)).test_support()
+                    .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
+                    .when(self.explorer.focused.as_ref() == Some(path), |s| s.bg(hsla(SELECTED_BG)))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.on_explorer_click(i, event.modifiers(), window, cx);
+                    }))
+                    .context_menu(move |menu, window, cx| {
+                        app.update(cx, |this, cx| {
+                            this.finish_explorer_create(true, window, cx);
+                            this.on_explorer_focus_row(&target, cx);
+                        });
+                        let prop_path = target.clone();
+                        menu.item(menu_item(&app, "属性", move |this, w, cx| {
+                            this.open_file_properties(prop_path.clone(), true, w, cx);
+                        }))
+                    })
+                    .child(svg_icon(if expanded { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }, 16., hsla(MUTED)))
+                    .child(svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)))
+                    .child(label).into_any_element()
+            }
             FileKind::File => {
                 let active = self.active_tab().and_then(|t| t.path.as_ref()) == Some(path);
                 let running = self.submitted_files.front().and_then(Option::as_ref) == Some(path)
@@ -9368,12 +9924,17 @@ impl IdeApp {
                         } else {
                             menu
                         };
+                        let prop_path = target.clone();
                         menu.item(menu_item(&app, &format!("在选中文件中查找和替换 ({count})"), |this, w, cx| {
                             if !this.search.replacing {
                                 this.search.only = Some(this.explorer.selected.clone());
                                 this.search.selection = None;
                                 this.open_workspace_search(true, w, cx);
                             }
+                        }))
+                        .separator()
+                        .item(menu_item(&app, "属性", move |this, w, cx| {
+                            this.open_file_properties(prop_path.clone(), false, w, cx);
                         }))
                     })
                     .into_any_element()
@@ -9459,18 +10020,31 @@ impl IdeApp {
             let tree = v_flex().size_full()
                 .child(h_flex().group("explorer-heading").h(px(24.)).flex_none().items_center()
                     .hover(|s| s.bg(hsla(HOVER_BG)))
-                    .child(h_flex().id("explorer-root").test_support().flex_1().min_w_0().h_full()
-                        .pl_2().pr_1().gap_1().items_center().cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_explorer_create(window, cx);
-                            this.explorer.focused = None;
-                            this.explorer.collapsed = !this.explorer.collapsed;
-                            this.persist_explorer_state();
-                            cx.notify();
-                        }))
-                        .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
-                        .child(div().min_w_0().truncate().text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD).text_color(hsla(FG)).child(ws_name)))
+                    .child({
+                        let root_menu_app = entity.clone();
+                        let root_path = self.workspace_dir.clone();
+                        h_flex().id("explorer-root").test_support().flex_1().min_w_0().h_full()
+                            .pl_2().pr_1().gap_1().items_center().cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_explorer_create(window, cx);
+                                this.explorer.focused = None;
+                                this.explorer.collapsed = !this.explorer.collapsed;
+                                this.persist_explorer_state();
+                                cx.notify();
+                            }))
+                            .context_menu(move |menu, window, cx| {
+                                root_menu_app.update(cx, |this, cx| {
+                                    this.finish_explorer_create(true, window, cx);
+                                });
+                                let prop_path = root_path.clone();
+                                menu.item(menu_item(&root_menu_app, "属性", move |this, w, cx| {
+                                    this.open_file_properties(prop_path.clone(), true, w, cx);
+                                }))
+                            })
+                            .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
+                            .child(div().min_w_0().truncate().text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD).text_color(hsla(FG)).child(ws_name))
+                    })
                     .child(self.render_explorer_actions(cx)))
                 .when(!collapsed, |tree| {
                     let list = uniform_list(
@@ -13939,6 +14513,9 @@ impl Render for IdeApp {
         if self.snippet_modal.is_some() {
             root = root.child(self.render_snippet_modal(&entity, cx));
         }
+        if let Some(modal) = &self.file_properties {
+            root = root.child(self.render_file_properties_modal(modal, &entity, cx));
+        }
         if self.search.replacing {
             root = root.child(div().absolute().top_0().left_0().size_full().occlude());
         }
@@ -16232,6 +16809,141 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn explorer_properties_modal_shows_physical_path_for_file_folder_and_root(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let sub = root.join("programs");
+        let file = sub.join("hello.sas");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&file, "data a; run;").unwrap();
+        let expected_root = crate::projects::canonicalize_display_path(&root).unwrap();
+        let expected_sub = crate::projects::canonicalize_display_path(&sub).unwrap();
+        let expected_file = crate::projects::canonicalize_display_path(&file).unwrap();
+
+        let (view, cx) = open_workspace(cx, &root);
+
+        // 1. 根目录右键 -> 属性
+        cx.update(|w, cx| w.right_click("explorer-root", cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(0usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("file-properties-modal").is_some());
+            let modal = view.read(cx).file_properties.as_ref().unwrap();
+            assert!(modal.is_folder);
+            assert!(!modal.loading);
+            assert_eq!(modal.physical_path.as_deref(), Ok(expected_root.as_str()));
+            assert!(w.try_find("file-properties-physical-path-box").is_some());
+            assert!(w.try_find("file-properties-entry-path-box").is_none());
+            w.click("file-properties-done", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).file_properties.is_none()));
+
+        // 2. 子文件夹右键 -> 属性（不污染 file selected）
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(0usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert!(app.explorer.selected.is_empty());
+            let modal = app.file_properties.as_ref().unwrap();
+            assert!(modal.is_folder);
+            assert_eq!(modal.physical_path.as_deref(), Ok(expected_sub.as_str()));
+            w.click("file-properties-close", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).file_properties.is_none()));
+
+        // 3. 展开文件夹后，文件右键 -> 属性 -> 复制路径 -> Escape 关闭
+        cx.update(|w, cx| w.click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            // 文件菜单：0 运行，1 查找和替换，2 分隔线，3 属性
+            w.within("popup-menu").click(3usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let modal = view.read(cx).file_properties.as_ref().unwrap();
+            assert!(!modal.is_folder);
+            assert_eq!(modal.physical_path.as_deref(), Ok(expected_file.as_str()));
+            assert_eq!(modal.size_bytes, Some("data a; run;".len() as u64));
+            w.click("file-properties-copy", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).file_properties.as_ref().unwrap().copied);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(expected_file)
+            );
+        });
+        press(cx, "escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).file_properties.is_none()));
+    }
+
+    #[cfg(windows)]
+    #[gpui_kit::test]
+    fn explorer_properties_modal_resolves_junction_target(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("real_outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(dir.path())
+            .args(["/D", "/C", "mklink", "/J", r"project\link", "real_outside"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let expected_target = crate::projects::canonicalize_display_path(&outside).unwrap();
+        let expected_entry = crate::projects::clean_windows_path(&root.join("link").to_string_lossy());
+
+        let (view, cx) = open_workspace(cx, &root);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.right_click(("special-row", 0usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(0usize, cx);
+        });
+        cx.run_until_parked();
+        let corner = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let modal = view.read(cx).file_properties.as_ref().unwrap();
+            assert!(!modal.loading);
+            assert!(modal.is_folder);
+            assert_eq!(modal.kind_label, "符号链接 / 联接点（文件夹）");
+            assert_eq!(modal.entry_path, expected_entry);
+            assert_eq!(modal.physical_path.as_deref(), Ok(expected_target.as_str()));
+            assert!(w.try_find("file-properties-physical-path-box").is_some());
+            assert!(w.try_find("file-properties-entry-path-box").is_some());
+            w.find("file-properties-backdrop").bounds().origin + point(px(12.), px(12.))
+        });
+        cx.simulate_click(corner, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).file_properties.is_none()));
+    }
+
+    #[gpui_kit::test]
     fn explorer_tree_skips_binary_edits_and_runs_only_programs(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -18500,6 +19212,36 @@ mod search_tests {
             let rep = preview.read(cx).current_report().unwrap();
             assert!(rep.is_consistent(), "expected restored 2/2, got {rep:?}");
             assert!(w.try_find("rtf-page-status-ok").is_some());
+        });
+
+        // Verify continuous vertical scrolling moves smoothly from page 1 toward page 2 without clicking page buttons.
+        let scroll_pos = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let bounds = w.find("rtf-preview-root").bounds();
+            assert_eq!(preview.read(cx).current_page_num(), 1);
+            point(bounds.center().x, bounds.bottom() - px(120.))
+        });
+        cx.simulate_event(ScrollEvent {
+            position: scroll_pos,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1300.))),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.render_frame(cx);
+            let pv = preview.read(cx);
+            assert!(
+                pv.scroll_offset_y() < px(-200.),
+                "expected vertical scroll offset < -200, got {:?}",
+                pv.scroll_offset_y()
+            );
+            assert_eq!(
+                pv.current_page_num(),
+                2,
+                "expected live page indicator to advance to page 2 after scrolling"
+            );
         });
     }
 }

@@ -1,7 +1,8 @@
 //! 交互式 RTF 排版预览与列宽实时调优视图（基于自研 Rust RTF 排版引擎）。
 
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,8 +23,8 @@ use super::breaker::LayoutLine;
 use super::count_scheduled_pages;
 use super::font::FontSet;
 use super::layout::{
-    PaginationReport, PdfPageLayout, count_pages_parallel, layout_single_section,
-    table_column_edges_pt,
+    PaginationReport, PdfPageLayout, count_pages_parallel, extract_body_bounds_and_mins,
+    is_body_aligned_row, layout_single_section, table_column_edges_pt,
 };
 use super::model::{RtfBlock, RtfDocument, RtfTable};
 use super::parser::RtfParser;
@@ -39,6 +40,8 @@ const ZOOM_MAX: f32 = 2.5;
 const ZOOM_STEP: f32 = 0.1;
 const PAGE_CACHE_LIMIT: usize = 16;
 const RULER_HEIGHT: f32 = 24.0;
+const PAGE_LABEL_H: f32 = 22.0;
+const PAGE_GAP: f32 = 18.0;
 const DIVIDER_HIT_PX: f32 = 6.0;
 const NUDGE_TWIPS: i32 = 72; // 0.05 in
 const BG_CHECK_DEBOUNCE_MS: u64 = 60;
@@ -99,9 +102,10 @@ pub struct RtfPreviewView {
     cancel_gen: Arc<AtomicU64>,
 
     current_page: usize,
+    visible_range: Range<usize>,
     page_cache: VecDeque<(usize, Vec<PdfPageLayout>)>,
     zoom: f32,
-    scroll_handle: ScrollHandle,
+    pages_scroll: UniformListScrollHandle,
 
     drag: Option<ColumnDragState>,
     hovered_divider: Option<usize>,
@@ -111,9 +115,11 @@ pub struct RtfPreviewView {
     col_error: Option<String>,
     copy_notice: Option<String>,
 
-    overlay_geom: Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>>>,
-    edge_xs_cell: Rc<std::cell::RefCell<Vec<f32>>>,
-    paper_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    /// 每个可见页（0-based 全局页索引）对应的主体表格屏幕边界及主体列边界 X。
+    visible_overlays: Rc<RefCell<HashMap<usize, (Bounds<Pixels>, Vec<f32>)>>>,
+    /// 吸顶列标尺的屏幕边界与各列边界 X。
+    ruler_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    ruler_edges_cell: Rc<RefCell<Vec<f32>>>,
     viewport_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
 
     _load_task: Option<Task<()>>,
@@ -169,7 +175,7 @@ fn find_active_table_in_section<'a>(
         let RtfBlock::Table(table) = block else {
             continue;
         };
-        let (bounds, _) = super::layout::extract_bounds_and_mins(table);
+        let (bounds, _) = extract_body_bounds_and_mins(table);
         if bounds.len() >= 2 && bounds.len() - 1 == target_sig.col_count {
             let sig = TableSignature::from_bounds(&bounds);
             if sig == *target_sig {
@@ -177,12 +183,12 @@ fn find_active_table_in_section<'a>(
             }
         }
     }
-    // 回退：列数一致的首个表格
+    // 回退：主体列数一致的首个表格
     for block in &section.body {
         let RtfBlock::Table(table) = block else {
             continue;
         };
-        let (bounds, _) = super::layout::extract_bounds_and_mins(table);
+        let (bounds, _) = extract_body_bounds_and_mins(table);
         if bounds.len() >= 2 && bounds.len() - 1 == target_sig.col_count {
             return Some(table);
         }
@@ -352,9 +358,10 @@ impl RtfPreviewView {
             layout_gen: 0,
             cancel_gen: Arc::new(AtomicU64::new(0)),
             current_page: 1,
+            visible_range: 0..1,
             page_cache: VecDeque::new(),
             zoom: 1.0,
-            scroll_handle: ScrollHandle::new(),
+            pages_scroll: UniformListScrollHandle::new(),
             drag: None,
             hovered_divider: None,
             editing_col: None,
@@ -362,9 +369,9 @@ impl RtfPreviewView {
             page_input,
             col_error: None,
             copy_notice: None,
-            overlay_geom: Rc::new(Cell::new(None)),
-            edge_xs_cell: Rc::new(std::cell::RefCell::new(Vec::new())),
-            paper_bounds_cell: Rc::new(Cell::new(Bounds::default())),
+            visible_overlays: Rc::new(RefCell::new(HashMap::new())),
+            ruler_bounds_cell: Rc::new(Cell::new(None)),
+            ruler_edges_cell: Rc::new(RefCell::new(Vec::new())),
             viewport_bounds_cell: Rc::new(Cell::new(Bounds::default())),
             _load_task: None,
             _bg_check_task: None,
@@ -460,6 +467,16 @@ impl RtfPreviewView {
         self.report.as_ref()
     }
 
+    #[cfg(test)]
+    pub fn current_page_num(&self) -> usize {
+        self.current_page
+    }
+
+    #[cfg(test)]
+    pub fn scroll_offset_y(&self) -> Pixels {
+        self.pages_scroll.0.borrow().base_handle.offset().y
+    }
+
     pub fn set_unit(&mut self, unit: WidthUnit, cx: &mut Context<Self>) {
         self.unit = unit;
         cx.notify();
@@ -553,27 +570,57 @@ impl RtfPreviewView {
         self.cancel_gen.store(self.layout_gen, Ordering::Relaxed);
         self.page_cache.clear();
 
-        // 实时重排当前视口所在分节，并即时更新该分节局部页数提示。
-        let (sec_idx, _, first_num) = self
-            .report
-            .as_ref()
-            .map(|r| r.locate_page(self.current_page))
-            .unwrap_or((0, 0, 1));
-        if let Some(sec_pages) = self.ensure_section_cached(sec_idx, first_num) {
-            let local_cnt = sec_pages.len().max(1);
-            if let Some(rep) = self.report.as_mut() {
-                if let Some(slot) = rep.section_pages.get_mut(sec_idx) {
-                    if *slot != local_cnt {
-                        *slot = local_cnt;
-                        rep.actual_pages = rep.section_pages.iter().sum::<usize>().max(1);
-                        rep.overflow_sections = rep
-                            .section_pages
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &c)| (c > 1).then_some((i, c)))
-                            .collect();
+        // 实时重排当前视口内所有可见分节，并即时更新局部页数提示。
+        let mut secs_to_refresh: Vec<(usize, i32)> = Vec::new();
+        let mut seen_secs: HashSet<usize> = HashSet::new();
+        let total_pages = self.report.as_ref().map_or(1, |r| r.actual_pages.max(1));
+        let range = if self.visible_range.is_empty() {
+            (self.current_page.saturating_sub(1))..self.current_page.min(total_pages)
+        } else {
+            self.visible_range.clone()
+        };
+        for p_idx in range.start..range.end.min(total_pages) {
+            let (sec_idx, _, first_num) = self
+                .report
+                .as_ref()
+                .map(|r| r.locate_page(p_idx + 1))
+                .unwrap_or((0, 0, 1));
+            if seen_secs.insert(sec_idx) {
+                secs_to_refresh.push((sec_idx, first_num));
+            }
+        }
+        if secs_to_refresh.is_empty() {
+            let (sec_idx, _, first_num) = self
+                .report
+                .as_ref()
+                .map(|r| r.locate_page(self.current_page))
+                .unwrap_or((0, 0, 1));
+            secs_to_refresh.push((sec_idx, first_num));
+        }
+
+        let mut changed_report = false;
+        for (sec_idx, first_num) in secs_to_refresh {
+            if let Some(sec_pages) = self.ensure_section_cached(sec_idx, first_num) {
+                let local_cnt = sec_pages.len().max(1);
+                if let Some(rep) = self.report.as_mut() {
+                    if let Some(slot) = rep.section_pages.get_mut(sec_idx) {
+                        if *slot != local_cnt {
+                            *slot = local_cnt;
+                            changed_report = true;
+                        }
                     }
                 }
+            }
+        }
+        if changed_report {
+            if let Some(rep) = self.report.as_mut() {
+                rep.actual_pages = rep.section_pages.iter().sum::<usize>().max(1);
+                rep.overflow_sections = rep
+                    .section_pages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &c)| (c > 1).then_some((i, c)))
+                    .collect();
             }
         }
 
@@ -658,6 +705,8 @@ impl RtfPreviewView {
             .map(|r| r.locate_page(self.current_page))
             .unwrap_or((0, 0, 1));
         self.ensure_section_cached(sec_idx, first_num);
+        self.pages_scroll
+            .scroll_to_item(self.current_page - 1, ScrollStrategy::Top);
         self.sync_page_input(window, cx);
         cx.notify();
     }
@@ -742,6 +791,18 @@ impl RtfPreviewView {
         cx.notify();
     }
 
+    fn set_zoom(&mut self, next_zoom: f32, cx: &mut Context<Self>) {
+        let clamped = next_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        if (clamped - self.zoom).abs() < 0.001 {
+            return;
+        }
+        let anchor_page = self.current_page.saturating_sub(1);
+        self.zoom = clamped;
+        self.pages_scroll
+            .scroll_to_item(anchor_page, ScrollStrategy::Top);
+        cx.notify();
+    }
+
     fn fit_width(&mut self, cx: &mut Context<Self>) {
         let vw = f32::from(self.viewport_bounds_cell.get().size.width);
         let page_pt = self
@@ -753,24 +814,14 @@ impl RtfPreviewView {
         if vw > 100.0 && page_pt > 10.0 {
             let avail = (vw - 2.0 * DESK_PAD - 20.0).max(100.0);
             let target_zoom = (avail / (page_pt * PT_TO_PX_AT_100)).clamp(ZOOM_MIN, ZOOM_MAX);
-            self.zoom = (target_zoom * 20.0).round() / 20.0;
-            cx.notify();
+            self.set_zoom((target_zoom * 20.0).round() / 20.0, cx);
         }
     }
 
-    fn hit_test_divider(&self, pos: Point<Pixels>) -> Option<usize> {
-        let geom = self.overlay_geom.get()?;
-        let (table_bounds, ruler_bounds) = geom;
-        let in_y = (pos.y >= ruler_bounds.top() - px(2.) && pos.y <= ruler_bounds.bottom() + px(2.))
-            || (pos.y >= table_bounds.top() - px(2.) && pos.y <= table_bounds.bottom() + px(2.));
-        if !in_y {
-            return None;
-        }
-        let edges = self.edge_xs_cell.borrow();
+    fn hit_test_edges(mx: f32, edges: &[f32]) -> Option<usize> {
         if edges.len() < 3 {
             return None;
         }
-        let mx = f32::from(pos.x);
         let mut best: Option<(usize, f32)> = None;
         for (i, &ex) in edges[1..edges.len() - 1].iter().enumerate() {
             let dist = (mx - ex).abs();
@@ -779,6 +830,29 @@ impl RtfPreviewView {
             }
         }
         best.map(|(i, _)| i)
+    }
+
+    fn hit_test_divider(&self, pos: Point<Pixels>) -> Option<usize> {
+        let mx = f32::from(pos.x);
+        // 1. 优先命中吸顶列标尺
+        if let Some(rb) = self.ruler_bounds_cell.get() {
+            if pos.y >= rb.top() - px(2.) && pos.y <= rb.bottom() + px(2.) {
+                let edges = self.ruler_edges_cell.borrow();
+                if let Some(hit) = Self::hit_test_edges(mx, &edges) {
+                    return Some(hit);
+                }
+            }
+        }
+        // 2. 命中任意可见页面上的主体表格列参考线
+        let overlays = self.visible_overlays.borrow();
+        for (tb, edges) in overlays.values() {
+            if pos.y >= tb.top() - px(2.) && pos.y <= tb.bottom() + px(2.) {
+                if let Some(hit) = Self::hit_test_edges(mx, edges) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     fn paint_rtf_page(
@@ -1149,8 +1223,7 @@ impl RtfPreviewView {
                             .disabled(self.zoom <= ZOOM_MIN + 0.001)
                             .on_click(move |_, _, cx| {
                                 zoom_out_app.update(cx, |this, cx| {
-                                    this.zoom = (this.zoom - ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
-                                    cx.notify();
+                                    this.set_zoom(this.zoom - ZOOM_STEP, cx);
                                 });
                             }),
                     )
@@ -1170,8 +1243,7 @@ impl RtfPreviewView {
                             .disabled(self.zoom >= ZOOM_MAX - 0.001)
                             .on_click(move |_, _, cx| {
                                 zoom_in_app.update(cx, |this, cx| {
-                                    this.zoom = (this.zoom + ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
-                                    cx.notify();
+                                    this.set_zoom(this.zoom + ZOOM_STEP, cx);
                                 });
                             }),
                     )
@@ -1573,6 +1645,159 @@ impl RtfPreviewView {
             .into_any_element()
     }
 
+    fn render_sticky_ruler(
+        &self,
+        paper_w_px: f32,
+        scale: f32,
+        colors: &gpui_kit::component::ThemeColor,
+    ) -> AnyElement {
+        let edges_opt: Option<Vec<f64>> = self.doc.as_ref().and_then(|doc| {
+            let group = self.groups.get(self.active_group)?;
+            let (sec_idx, _, _) = self
+                .report
+                .as_ref()
+                .map(|r| r.locate_page(self.current_page))
+                .unwrap_or((0, 0, 1));
+            let table = find_active_table_in_section(doc, sec_idx, &group.signature)
+                .or_else(|| find_active_table_in_section(doc, group.first_section, &group.signature))?;
+            let setup = doc
+                .sections
+                .get(sec_idx)
+                .or_else(|| doc.sections.first())
+                .map(|s| &s.setup)?;
+            let overrides = self.current_overrides();
+            Some(table_column_edges_pt(table, setup, overrides.as_ref()).1)
+        });
+
+        let Some(edges_pt) = edges_opt else {
+            self.ruler_bounds_cell.set(None);
+            self.ruler_edges_cell.borrow_mut().clear();
+            return div().h(px(0.)).flex_none().into_any_element();
+        };
+
+        let labels = self
+            .active_group_ref()
+            .map(|g| g.column_labels.clone())
+            .unwrap_or_default();
+        let active_drag = self.drag.as_ref().map(|d| d.col_idx);
+        let hovered_divider = self.hovered_divider;
+        let pages_scroll = self.pages_scroll.clone();
+        let ruler_bounds_cell = self.ruler_bounds_cell.clone();
+        let ruler_edges_cell = self.ruler_edges_cell.clone();
+        let bg = colors.background;
+        let border = colors.border;
+        let fg = colors.muted_foreground;
+        let info = colors.info;
+        let desk_bg = hsla(0.61, 0.10, 0.14, 1.0);
+
+        div()
+            .w_full()
+            .h(px(RULER_HEIGHT + 8.))
+            .flex_none()
+            .bg(desk_bg)
+            .border_b_1()
+            .border_color(border.opacity(0.6))
+            .child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |bounds, _, window, cx| {
+                        let vp_w = f32::from(bounds.size.width).max(1.0);
+                        let scroll_x = f32::from(pages_scroll.0.borrow().base_handle.offset().x);
+                        let row_w = (paper_w_px + 2.0 * DESK_PAD).max(vp_w);
+                        let paper_left = f32::from(bounds.origin.x)
+                            + ((row_w - paper_w_px) / 2.0).max(DESK_PAD)
+                            + scroll_x;
+                        let ry = bounds.origin.y + px(4.);
+                        let track_bounds = Bounds::new(
+                            point(px(paper_left), ry),
+                            size(px(paper_w_px), px(RULER_HEIGHT)),
+                        );
+                        ruler_bounds_cell.set(Some(track_bounds));
+
+                        let edges_x: Vec<f32> = edges_pt
+                            .iter()
+                            .map(|&pt| paper_left + pt as f32 * scale)
+                            .collect();
+                        *ruler_edges_cell.borrow_mut() = edges_x.clone();
+
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            window.paint_quad(fill(track_bounds, bg).corner_radii(px(3.)));
+                            window.paint_quad(outline(track_bounds, border, BorderStyle::Solid));
+
+                            for i in 0..edges_x.len().saturating_sub(1) {
+                                let x0 = edges_x[i];
+                                let x1 = edges_x[i + 1];
+                                let w = (x1 - x0).max(4.0);
+                                let col_bounds = Bounds::new(
+                                    point(px(x0 + 2.0), ry),
+                                    size(px((w - 4.0).max(1.0)), px(RULER_HEIGHT)),
+                                );
+                                let title = labels
+                                    .get(i)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("列{}", i + 1));
+                                let run = TextRun {
+                                    len: title.len(),
+                                    font: Font {
+                                        family: ".SystemUIFont".into(),
+                                        features: FontFeatures::default(),
+                                        fallbacks: None,
+                                        weight: FontWeight::MEDIUM,
+                                        style: FontStyle::Normal,
+                                    },
+                                    color: fg,
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let shaped = window.text_system().shape_line(
+                                    title.into(),
+                                    px(10.5),
+                                    &[run],
+                                    None,
+                                );
+                                window.with_content_mask(
+                                    Some(ContentMask { bounds: col_bounds }),
+                                    |window| {
+                                        let tx = if f32::from(shaped.width) < w - 4.0 {
+                                            x0 + (w - f32::from(shaped.width)) * 0.5
+                                        } else {
+                                            x0 + 3.0
+                                        };
+                                        let lh = (shaped.ascent + shaped.descent).max(px(1.0));
+                                        let ty = ry
+                                            + (px(RULER_HEIGHT) - lh) * 0.5;
+                                        let _ = shaped.paint(
+                                            point(px(tx), ty),
+                                            lh,
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                );
+                                if i + 2 < edges_x.len() {
+                                    let is_hl = active_drag == Some(i) || hovered_divider == Some(i);
+                                    let lw = if is_hl { px(2.0) } else { px(1.0) };
+                                    let grip = Bounds::new(
+                                        point(px(x1) - lw * 0.5, ry + px(3.0)),
+                                        size(lw, px(RULER_HEIGHT - 6.0)),
+                                    );
+                                    window.paint_quad(fill(
+                                        grip,
+                                        if is_hl { info } else { border },
+                                    ));
+                                }
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
     fn interaction_overlay(&self, entity: &Entity<Self>) -> impl IntoElement {
         let view = entity.clone();
         let vp_cell = self.viewport_bounds_cell.clone();
@@ -1591,10 +1816,15 @@ impl RtfPreviewView {
                     if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
                     }
-                    if !bounds.contains(&event.position) {
-                        return;
-                    }
                     down_app.update(cx, |this, cx| {
+                        let in_vp = bounds.contains(&event.position);
+                        let in_ruler = this
+                            .ruler_bounds_cell
+                            .get()
+                            .is_some_and(|rb| rb.contains(&event.position));
+                        if !in_vp && !in_ruler {
+                            return;
+                        }
                         if let Some(col_idx) = this.hit_test_divider(event.position) {
                             this.drag = Some(ColumnDragState {
                                 col_idx,
@@ -1631,15 +1861,22 @@ impl RtfPreviewView {
                                 }
                             }
                             cx.stop_propagation();
-                        } else if bounds.contains(&event.position) {
-                            let hit = this.hit_test_divider(event.position);
-                            if hit != this.hovered_divider {
-                                this.hovered_divider = hit;
+                        } else {
+                            let in_vp = bounds.contains(&event.position);
+                            let in_ruler = this
+                                .ruler_bounds_cell
+                                .get()
+                                .is_some_and(|rb| rb.contains(&event.position));
+                            if in_vp || in_ruler {
+                                let hit = this.hit_test_divider(event.position);
+                                if hit != this.hovered_divider {
+                                    this.hovered_divider = hit;
+                                    cx.notify();
+                                }
+                            } else if this.hovered_divider.is_some() {
+                                this.hovered_divider = None;
                                 cx.notify();
                             }
-                        } else if this.hovered_divider.is_some() {
-                            this.hovered_divider = None;
-                            cx.notify();
                         }
                     });
                 });
@@ -1658,18 +1895,37 @@ impl RtfPreviewView {
                 });
 
                 window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture
-                        && event.modifiers.control
-                        && bounds.contains(&event.position)
-                    {
-                        let dy = f32::from(event.delta.pixel_delta(line_height).y);
-                        if dy.abs() > 0.1 {
-                            wheel_app.update(cx, |this, cx| {
-                                let delta = if dy > 0.0 { ZOOM_STEP } else { -ZOOM_STEP };
-                                this.zoom = (this.zoom + delta).clamp(ZOOM_MIN, ZOOM_MAX);
-                                cx.notify();
-                            });
-                            cx.stop_propagation();
+                    if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
+                        let delta = event.delta.pixel_delta(line_height);
+                        if event.modifiers.control {
+                            let dy = f32::from(delta.y);
+                            if dy.abs() > 0.1 {
+                                wheel_app.update(cx, |this, cx| {
+                                    let step = if dy > 0.0 { ZOOM_STEP } else { -ZOOM_STEP };
+                                    this.set_zoom(this.zoom + step, cx);
+                                });
+                                cx.stop_propagation();
+                            }
+                        } else if event.modifiers.shift {
+                            let dx = if !delta.x.is_zero() { delta.x } else { delta.y };
+                            if !dx.is_zero() {
+                                let changed = wheel_app.update(cx, |this, cx| {
+                                    let scroll = &this.pages_scroll.0.borrow().base_handle;
+                                    let max_x = scroll.max_offset().x.max(px(0.));
+                                    let cur = scroll.offset();
+                                    let next_x = (cur.x + dx).clamp(-max_x, px(0.));
+                                    if next_x != cur.x {
+                                        scroll.set_offset(point(next_x, cur.y));
+                                        cx.notify();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if changed {
+                                    cx.stop_propagation();
+                                }
+                            }
                         }
                     }
                 });
@@ -1718,250 +1974,261 @@ impl Render for RtfPreviewView {
                 .into_any_element();
         }
 
-        let (sec_idx, sub_page, first_num) = self
-            .report
-            .as_ref()
-            .map(|r| r.locate_page(self.current_page))
-            .unwrap_or((0, 0, 1));
-        let sec_pages = self
-            .ensure_section_cached(sec_idx, first_num)
-            .unwrap_or_default();
-        let sec_page_count = sec_pages.len().max(1);
-        let page = sec_pages
-            .get(sub_page.min(sec_pages.len().saturating_sub(1)))
-            .cloned();
-
+        let total_pages = self.report.as_ref().map_or(1, |r| r.actual_pages.max(1));
         let scale = self.zoom * PT_TO_PX_AT_100;
-        let (page_w_pt, page_h_pt) = page
+        let (base_w_pt, base_h_pt) = self
+            .doc
             .as_ref()
-            .map(|p| (p.width as f32, p.height as f32))
+            .and_then(|d| {
+                let (sec_idx, _, _) = self
+                    .report
+                    .as_ref()
+                    .map(|r| r.locate_page(self.current_page))
+                    .unwrap_or((0, 0, 1));
+                d.sections.get(sec_idx).or_else(|| d.sections.first())
+            })
+            .map(|s| (s.setup.width() as f32, s.setup.height() as f32))
             .unwrap_or((612.0, 792.0));
-        let paper_w_px = (page_w_pt * scale).max(100.0);
-        let paper_h_px = (page_h_pt * scale).max(100.0);
+        let paper_w_px = (base_w_pt * scale).max(100.0);
+        let paper_h_px = (base_h_pt * scale).max(100.0);
+        let item_h = PAGE_LABEL_H + paper_h_px + PAGE_GAP;
+        let vp_w = f32::from(self.viewport_bounds_cell.get().size.width).max(400.0);
+        let row_w = (paper_w_px + 2.0 * DESK_PAD).max(vp_w);
 
-        let overrides = self.current_overrides();
-        let table_edges_pt: Option<(f64, Vec<f64>)> = self.doc.as_ref().and_then(|doc| {
-            let group = self.groups.get(self.active_group)?;
-            let table = find_active_table_in_section(doc, sec_idx, &group.signature)?;
-            let setup = &doc.sections.get(sec_idx)?.setup;
-            Some(table_column_edges_pt(table, setup, overrides.as_ref()))
-        });
+        let sticky_ruler = self.render_sticky_ruler(paper_w_px, scale, colors);
+        let desk_bg = hsla(0.61, 0.10, 0.14, 1.0);
+        let resize_cursor = self.drag.is_some() || self.hovered_divider.is_some();
 
-        let table_vspan_pt: Option<(f64, f64)> = page.as_ref().and_then(|p| {
-            let mut top = f64::INFINITY;
-            let mut bottom = f64::NEG_INFINITY;
-            for t in &p.tables {
-                for r in &t.rows {
-                    if r.y < top {
-                        top = r.y;
-                    }
-                    if r.y + r.height > bottom {
-                        bottom = r.y + r.height;
-                    }
-                }
-            }
-            (top.is_finite() && bottom > top).then_some((top, bottom))
-        });
+        let pages_list = uniform_list(
+            "rtf-pages-list",
+            total_pages,
+            cx.processor(move |this, range: Range<usize>, window, cx| {
+                this.visible_range = range.clone();
+                this.visible_overlays
+                    .borrow_mut()
+                    .retain(|&idx, _| idx >= range.start && idx < range.end);
 
-        let is_overflow_sec = sec_page_count > 1;
-        let sec_start_page = self
-            .report
-            .as_ref()
-            .map_or(1, |r| r.section_start_page(sec_idx));
-
-        let overflow_banner: Option<AnyElement> = if is_overflow_sec {
-            let mut sub_btns = h_flex().gap_1().items_center();
-            for s in 0..sec_page_count.min(8) {
-                let target_p = sec_start_page + s;
-                let active = s == sub_page;
-                let app = entity.clone();
-                sub_btns = sub_btns.child(
-                    div()
-                        .id(("rtf-subpage", s))
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .bg(if active {
-                            hsla(0.0, 0.72, 0.45, 0.9)
-                        } else {
-                            hsla(0.0, 0.72, 0.45, 0.25)
-                        })
-                        .text_color(rgb(0xFFFFFF))
-                        .on_click(move |_, w, cx| {
-                            app.update(cx, |this, cx| this.jump_to_page(target_p, w, cx));
-                        })
-                        .child(format!("第 {} 页", s + 1)),
-                );
-            }
-            Some(
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(5.))
-                    .gap_2()
-                    .items_center()
-                    .bg(hsla(0.0, 0.72, 0.35, 0.22))
-                    .border_b_1()
-                    .border_color(hsla(0.0, 0.72, 0.48, 0.45))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(0.0, 0.85, 0.72, 1.0))
-                            .child(format!(
-                                "超页告警：本节（计划第 {} 页）已扩展为 {sec_page_count} 页，请调宽列或精简内容以保持页码一致。",
-                                sec_idx + 1
-                            )),
+                // 根据垂直滚动偏移实时同步当前页码
+                let (scroll_top, vp_h) = {
+                    let h = &this.pages_scroll.0.borrow().base_handle;
+                    (
+                        (-f32::from(h.offset().y)).max(0.0),
+                        f32::from(h.bounds().size.height).max(200.0),
                     )
-                    .child(sub_btns)
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+                };
+                let live_page = (((scroll_top + vp_h * 0.25) / item_h).floor() as usize + 1)
+                    .clamp(1, total_pages);
+                if live_page != this.current_page {
+                    this.current_page = live_page;
+                    let view = cx.entity().clone();
+                    let next_text = live_page.to_string();
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.page_input.read(cx).focus_handle(cx).is_focused(window) {
+                                this.page_input.update(cx, |s, cx| {
+                                    if s.value() != next_text {
+                                        s.set_value(next_text, window, cx);
+                                    }
+                                });
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
 
-        let doc_arc = self.doc.clone();
-        let page_for_paint = page.clone();
-        let overlay_cell = self.overlay_geom.clone();
-        let edge_xs_cell = self.edge_xs_cell.clone();
-        let paper_bounds_cell = self.paper_bounds_cell.clone();
-        let hovered_divider = self.hovered_divider;
-        let active_drag = self.drag.as_ref().map(|d| d.col_idx);
-        let widths_snapshot = self.widths_twips.clone();
-        let base_col = self.base_col;
-        let ruler_edges = table_edges_pt.clone();
-        let labels = self
-            .active_group_ref()
-            .map(|g| g.column_labels.clone())
-            .unwrap_or_default();
+                let mut items = Vec::with_capacity(range.len());
+                let overrides = this.current_overrides();
+                let doc_arc = this.doc.clone();
+                let hovered_divider = this.hovered_divider;
+                let active_drag = this.drag.as_ref().map(|d| d.col_idx);
+                let widths_snapshot = this.widths_twips.clone();
+                let base_col = this.base_col;
 
-        let page_canvas = canvas(
-            move |bounds, _, _| bounds,
-            move |bounds, _, window, cx| {
-                paper_bounds_cell.set(bounds);
-                let mut geom = TableOverlayGeom::default();
-                if let Some((_, ref edges_pt)) = table_edges_pt {
-                    let edges_x_f32: Vec<f32> = edges_pt
-                        .iter()
-                        .map(|&pt| f32::from(bounds.origin.x) + pt as f32 * scale)
-                        .collect();
-                    let edges_x: Vec<Pixels> = edges_x_f32.iter().copied().map(px).collect();
-                    *edge_xs_cell.borrow_mut() = edges_x_f32;
-                    let (top_pt, bot_pt) = table_vspan_pt.unwrap_or((36.0, page_h_pt as f64 - 36.0));
-                    let left = edges_x.first().copied().unwrap_or(bounds.left());
-                    let right = edges_x.last().copied().unwrap_or(bounds.right());
-                    let tb = Bounds::new(
-                        point(left, bounds.origin.y + px(top_pt as f32 * scale)),
-                        size(
-                            (right - left).max(px(1.0)),
-                            px(((bot_pt - top_pt) as f32 * scale).max(16.0)),
-                        ),
-                    );
-                    let rb = Bounds::new(
-                        point(left, bounds.origin.y - px(RULER_HEIGHT + 4.0)),
-                        size((right - left).max(px(1.0)), px(RULER_HEIGHT)),
-                    );
-                    geom = TableOverlayGeom {
-                        table_bounds: Some(tb),
-                        edges_x,
+                for page_idx in range {
+                    let global_page = page_idx + 1;
+                    let (sec_idx, sub_page, first_num) = this
+                        .report
+                        .as_ref()
+                        .map(|r| r.locate_page(global_page))
+                        .unwrap_or((0, 0, 1));
+                    let sec_pages = this
+                        .ensure_section_cached(sec_idx, first_num)
+                        .unwrap_or_default();
+                    let sec_page_count = sec_pages.len().max(1);
+                    let is_overflow_sec = sec_page_count > 1;
+                    let page = sec_pages
+                        .get(sub_page.min(sec_pages.len().saturating_sub(1)))
+                        .cloned();
+
+                    let (p_w_pt, p_h_pt) = page
+                        .as_ref()
+                        .map(|p| (p.width as f32, p.height as f32))
+                        .unwrap_or((base_w_pt, base_h_pt));
+                    let cur_w_px = (p_w_pt * scale).max(100.0);
+                    let cur_h_px = (p_h_pt * scale).max(100.0).min(paper_h_px);
+
+                    let active_edges_info: Option<(Vec<f64>, Vec<i32>)> = doc_arc
+                        .as_ref()
+                        .and_then(|doc| {
+                            let group = this.groups.get(this.active_group)?;
+                            let table = find_active_table_in_section(doc, sec_idx, &group.signature)?;
+                            let setup = &doc.sections.get(sec_idx)?.setup;
+                            let (_, edges, body_bounds) =
+                                table_column_edges_pt(table, setup, overrides.as_ref());
+                            Some((edges, body_bounds))
+                        });
+
+                    let body_vspan_pt: Option<(f64, f64)> = match (&page, &active_edges_info) {
+                        (Some(p), Some((_, body_bounds))) => {
+                            let mut top = f64::INFINITY;
+                            let mut bottom = f64::NEG_INFINITY;
+                            for t in &p.tables {
+                                for r in &t.rows {
+                                    if is_body_aligned_row(&r.model, body_bounds) {
+                                        if r.y < top {
+                                            top = r.y;
+                                        }
+                                        if r.y + r.height > bottom {
+                                            bottom = r.y + r.height;
+                                        }
+                                    }
+                                }
+                            }
+                            (top.is_finite() && bottom > top).then_some((top, bottom))
+                        }
+                        _ => None,
                     };
-                    overlay_cell.set(Some((tb, rb)));
-                } else {
-                    edge_xs_cell.borrow_mut().clear();
-                    overlay_cell.set(None);
-                }
 
-                if let (Some(p), Some(d)) = (&page_for_paint, &doc_arc) {
-                    Self::paint_rtf_page(
-                        p,
-                        d,
-                        bounds,
-                        scale,
-                        Some(&geom),
-                        hovered_divider,
-                        active_drag,
-                        &widths_snapshot,
-                        base_col,
-                        window,
-                        cx,
-                    );
-                }
-            },
-        )
-        .w(px(paper_w_px))
-        .h(px(paper_h_px));
+                    let overlays_map = this.visible_overlays.clone();
+                    let doc_for_paint = doc_arc.clone();
+                    let widths_for_paint = widths_snapshot.clone();
+                    let edges_for_paint = active_edges_info.map(|(e, _)| e);
 
-        let ruler_strip: AnyElement = if let Some((_, edges_pt)) = ruler_edges {
-            let mut ruler = div()
-                .relative()
-                .w(px(paper_w_px))
-                .h(px(RULER_HEIGHT))
-                .mb(px(4.))
-                .rounded(px(3.))
-                .bg(colors.background)
-                .border_1()
-                .border_color(colors.border);
-            for i in 0..edges_pt.len().saturating_sub(1) {
-                let x0 = edges_pt[i] as f32 * scale;
-                let x1 = edges_pt[i + 1] as f32 * scale;
-                let w = (x1 - x0).max(4.0);
-                let title = labels
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("列{}", i + 1));
-                ruler = ruler.child(
-                    div()
-                        .absolute()
-                        .left(px(x0))
-                        .top_0()
-                        .w(px(w))
-                        .h(px(RULER_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .overflow_hidden()
-                        .px(px(2.))
-                        .text_size(px(10.5))
-                        .text_color(colors.muted_foreground)
-                        .child(title),
-                );
-                if i + 2 < edges_pt.len() {
-                    let is_hl = active_drag == Some(i) || hovered_divider == Some(i);
-                    ruler = ruler.child(
-                        div()
-                            .absolute()
-                            .left(px(x1 - 3.0))
-                            .top_0()
-                            .w(px(6.0))
-                            .h(px(RULER_HEIGHT))
-                            .cursor_col_resize()
-                            .flex()
+                    let page_canvas = canvas(
+                        move |bounds, _, _| bounds,
+                        move |bounds, _, window, cx| {
+                            let mut geom = TableOverlayGeom::default();
+                            if let Some(ref edges_pt) = edges_for_paint {
+                                let edges_x_f32: Vec<f32> = edges_pt
+                                    .iter()
+                                    .map(|&pt| f32::from(bounds.origin.x) + pt as f32 * scale)
+                                    .collect();
+                                let edges_x: Vec<Pixels> =
+                                    edges_x_f32.iter().copied().map(px).collect();
+                                let (top_pt, bot_pt) = body_vspan_pt
+                                    .unwrap_or((36.0, p_h_pt as f64 - 36.0));
+                                let left = edges_x.first().copied().unwrap_or(bounds.left());
+                                let right = edges_x.last().copied().unwrap_or(bounds.right());
+                                let tb = Bounds::new(
+                                    point(left, bounds.origin.y + px(top_pt as f32 * scale)),
+                                    size(
+                                        (right - left).max(px(1.0)),
+                                        px(((bot_pt - top_pt) as f32 * scale).max(16.0)),
+                                    ),
+                                );
+                                overlays_map.borrow_mut().insert(page_idx, (tb, edges_x_f32));
+                                geom = TableOverlayGeom {
+                                    table_bounds: Some(tb),
+                                    edges_x,
+                                };
+                            }
+
+                            if let (Some(p), Some(d)) = (&page, &doc_for_paint) {
+                                Self::paint_rtf_page(
+                                    p,
+                                    d,
+                                    bounds,
+                                    scale,
+                                    Some(&geom),
+                                    hovered_divider,
+                                    active_drag,
+                                    &widths_for_paint,
+                                    base_col,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    )
+                    .w(px(cur_w_px))
+                    .h(px(cur_h_px));
+
+                    let caption = if is_overflow_sec {
+                        h_flex()
+                            .h(px(PAGE_LABEL_H))
+                            .w(px(cur_w_px))
                             .items_center()
-                            .justify_center()
+                            .justify_between()
                             .child(
                                 div()
-                                    .w(px(if is_hl { 2.0 } else { 1.0 }))
-                                    .h(px(16.0))
-                                    .rounded(px(1.))
-                                    .bg(if is_hl {
-                                        colors.info
+                                    .text_size(px(11.))
+                                    .text_color(hsla(0.0, 0.85, 0.72, 1.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!(
+                                        "超页 · 计划第 {} 节（第 {}/{} 页）",
+                                        sec_idx + 1,
+                                        sub_page + 1,
+                                        sec_page_count
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(0.0, 0.0, 0.70, 1.0))
+                                    .child(format!("第 {global_page} / {total_pages} 页")),
+                            )
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .h(px(PAGE_LABEL_H))
+                            .w(px(cur_w_px))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(0.0, 0.0, 0.65, 1.0))
+                                    .child(format!("计划第 {} 节", sec_idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(0.0, 0.0, 0.65, 1.0))
+                                    .child(format!("第 {global_page} / {total_pages} 页")),
+                            )
+                            .into_any_element()
+                    };
+
+                    items.push(
+                        v_flex()
+                            .w(px(row_w))
+                            .h(px(item_h))
+                            .items_center()
+                            .pt(px(4.))
+                            .child(caption)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .shadow_lg()
+                                    .border_2()
+                                    .border_color(if is_overflow_sec {
+                                        hsla(0.0, 0.80, 0.55, 0.90)
                                     } else {
-                                        colors.border
-                                    }),
-                            ),
+                                        hsla(0.0, 0.0, 0.0, 0.18)
+                                    })
+                                    .child(page_canvas),
+                            )
+                            .into_any_element(),
                     );
                 }
-            }
-            ruler.into_any_element()
-        } else {
-            div().h(px(0.)).into_any_element()
-        };
-
-        let desk_bg = hsla(0.61, 0.10, 0.14, 1.0);
-        let resize_cursor = active_drag.is_some() || hovered_divider.is_some();
+                items
+            }),
+        )
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(Some(0))
+        .pb(Scrollbar::width())
+        .track_scroll(&self.pages_scroll)
+        .size_full();
 
         v_flex()
             .id("rtf-preview-root")
@@ -1973,7 +2240,7 @@ impl Render for RtfPreviewView {
             .child(self.render_toolbar(&entity, cx))
             .child(self.render_copy_bar(&entity, cx))
             .child(self.render_column_strip(&entity, cx))
-            .when_some(overflow_banner, |el, b| el.child(b))
+            .child(sticky_ruler)
             .child(
                 div()
                     .relative()
@@ -1982,42 +2249,19 @@ impl Render for RtfPreviewView {
                     .min_w_0()
                     .bg(desk_bg)
                     .when(resize_cursor, |el| el.cursor_col_resize())
-                    .child(
-                        div()
-                            .id("rtf-preview-viewport")
-                            .size_full()
-                            .overflow_scroll()
-                            .track_scroll(&self.scroll_handle)
-                            .child(
-                                v_flex()
-                                    .p(px(DESK_PAD))
-                                    .min_w_full()
-                                    .items_center()
-                                    .child(ruler_strip)
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .shadow_lg()
-                                            .border_2()
-                                            .border_color(if is_overflow_sec {
-                                                hsla(0.0, 0.80, 0.55, 0.90)
-                                            } else {
-                                                hsla(0.0, 0.0, 0.0, 0.18)
-                                            })
-                                            .child(page_canvas),
-                                    ),
-                            ),
-                    )
+                    .child(pages_list)
                     .child(self.interaction_overlay(&entity))
                     .child(
                         div()
                             .absolute()
                             .top_0()
-                            .bottom_0()
                             .right_0()
+                            .bottom(Scrollbar::width())
+                            .w(Scrollbar::width())
                             .child(
-                                Scrollbar::vertical(&self.scroll_handle)
+                                Scrollbar::vertical(&self.pages_scroll)
                                     .id("rtf-preview-vscroll")
+                                    .viewport_from_layout()
                                     .mode(ScrollbarMode::Always),
                             ),
                     )
@@ -2025,11 +2269,13 @@ impl Render for RtfPreviewView {
                         div()
                             .absolute()
                             .left_0()
-                            .right_0()
+                            .right(Scrollbar::width())
                             .bottom_0()
+                            .h(Scrollbar::width())
                             .child(
-                                Scrollbar::horizontal(&self.scroll_handle)
+                                Scrollbar::horizontal(&self.pages_scroll)
                                     .id("rtf-preview-hscroll")
+                                    .viewport_from_layout()
                                     .mode(ScrollbarMode::Always),
                             ),
                     ),

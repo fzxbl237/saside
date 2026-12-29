@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -97,6 +97,107 @@ impl PdfPageLayout {
     }
 }
 
+pub(crate) const BOUND_SNAP_TWIPS: i32 = 10;
+
+pub(crate) fn snap_twips(v: i32) -> i32 {
+    ((v + BOUND_SNAP_TWIPS / 2) / BOUND_SNAP_TWIPS) * BOUND_SNAP_TWIPS
+}
+
+pub(crate) fn match_bound_index(bounds: &[i32], twips: i32) -> Option<usize> {
+    if let Ok(i) = bounds.binary_search(&twips) {
+        return Some(i);
+    }
+    let mut best: Option<(usize, i32)> = None;
+    for (i, &b) in bounds.iter().enumerate() {
+        let diff = (b - twips).abs();
+        if diff <= BOUND_SNAP_TWIPS && best.is_none_or(|(_, d)| diff < d) {
+            best = Some((i, diff));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// 判断某一行是否属于主体表格行（或与主体列边界严格对齐的跨列合并表头行）。
+pub(crate) fn is_body_aligned_row(row: &RtfTableRow, body_bounds: &[i32]) -> bool {
+    if body_bounds.len() < 3 || row.cells.len() < 2 {
+        return false;
+    }
+    let mut positive_cells = 0usize;
+    for cell in &row.cells {
+        if cell.right_twips <= 0 {
+            continue;
+        }
+        positive_cells += 1;
+        match match_bound_index(&body_bounds[1..], cell.right_twips) {
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    positive_cells >= 2
+}
+
+/// 从可能包含标题行、页码行、脚注行的单个 `RtfTable` 中识别主体表格的列边界与最小列宽。
+pub(crate) fn extract_body_bounds_and_mins(table: &RtfTable) -> (Vec<i32>, Vec<i32>) {
+    // 统计各多列行的量化列边界模式，按 (行数 × 列数, 列数) 选出主体列网格。
+    let mut patterns: HashMap<Vec<i32>, (usize, Vec<i32>)> = HashMap::new();
+    for row in &table.rows {
+        let mut row_bounds = vec![0i32];
+        let mut prev = 0i32;
+        for cell in &row.cells {
+            if cell.right_twips > prev {
+                row_bounds.push(cell.right_twips);
+                prev = cell.right_twips;
+            }
+        }
+        let col_count = row_bounds.len().saturating_sub(1);
+        if col_count < 2 {
+            continue;
+        }
+        let snapped: Vec<i32> = row_bounds.iter().map(|&b| snap_twips(b)).collect();
+        patterns
+            .entry(snapped)
+            .and_modify(|(cnt, _)| *cnt += 1)
+            .or_insert((1, row_bounds));
+    }
+
+    let Some((_, body_bounds)) = patterns
+        .into_values()
+        .max_by_key(|(cnt, bounds)| {
+            let cols = bounds.len().saturating_sub(1);
+            (cnt.saturating_mul(cols), cols)
+        })
+    else {
+        return extract_bounds_and_mins(table);
+    };
+
+    let mut min = vec![20i32; body_bounds.len().saturating_sub(1)];
+    for row in &table.rows {
+        if !is_body_aligned_row(row, &body_bounds) {
+            continue;
+        }
+        let mut left = 0i32;
+        for cell in &row.cells {
+            let right = cell.right_twips;
+            if right <= left {
+                continue;
+            }
+            if let (Some(li), Some(ri)) = (
+                match_bound_index(&body_bounds, left),
+                match_bound_index(&body_bounds, right),
+            ) {
+                if ri == li + 1 && cell.pad_right_flag == 3 {
+                    let pad = (cell.pad_right.max(0.0) * 20.0).round_ties_even() as i32;
+                    if pad + 20 > min[li] {
+                        min[li] = pad + 20;
+                    }
+                }
+            }
+            left = right;
+        }
+    }
+    (body_bounds, min)
+}
+
 pub(crate) fn extract_bounds_and_mins(table: &RtfTable) -> (Vec<i32>, Vec<i32>) {
     let mut set = BTreeSet::new();
     set.insert(0);
@@ -136,6 +237,7 @@ pub(crate) fn extract_bounds_and_mins(table: &RtfTable) -> (Vec<i32>, Vec<i32>) 
 struct TableGrid {
     bounds: Vec<i32>,
     x: Vec<f64>,
+    body_override: Option<(Vec<i32>, Vec<f64>)>,
 }
 
 impl TableGrid {
@@ -145,19 +247,29 @@ impl TableGrid {
 
     fn new_with_overrides(table: &RtfTable, overrides: Option<&ColumnWidthOverrides>) -> Self {
         let (bounds, min) = extract_bounds_and_mins(table);
-        let override_widths = overrides.and_then(|ov| ov.lookup(&bounds));
         let mut x = vec![0.0f64; bounds.len()];
         for i in 1..bounds.len() {
-            let col_twips = match override_widths {
-                Some(ow) => ow[i - 1].max(min[i - 1]),
-                None => (bounds[i] - bounds[i - 1]).max(min[i - 1]),
-            };
-            x[i] = x[i - 1] + col_twips as f64 / 20.0;
+            x[i] = x[i - 1] + (bounds[i] - bounds[i - 1]).max(min[i - 1]) as f64 / 20.0;
         }
-        Self { bounds, x }
+
+        let body_override = overrides.and_then(|ov| {
+            let (body_bounds, body_mins) = extract_body_bounds_and_mins(table);
+            let ow = ov.lookup(&body_bounds)?;
+            let mut bx = vec![0.0f64; body_bounds.len()];
+            for i in 1..body_bounds.len() {
+                bx[i] = bx[i - 1] + ow[i - 1].max(body_mins[i - 1]) as f64 / 20.0;
+            }
+            Some((body_bounds, bx))
+        });
+
+        Self {
+            bounds,
+            x,
+            body_override,
+        }
     }
 
-    fn x(&self, twips: i32) -> f64 {
+    fn orig_x(&self, twips: i32) -> f64 {
         if twips <= 0 {
             return 0.0;
         }
@@ -167,28 +279,53 @@ impl TableGrid {
         }
     }
 
+    fn x_for_row(&self, row: &RtfTableRow, twips: i32) -> f64 {
+        if twips <= 0 {
+            return 0.0;
+        }
+        if let Some((ref body_bounds, ref bx)) = self.body_override {
+            if is_body_aligned_row(row, body_bounds) {
+                if let Some(idx) = match_bound_index(body_bounds, twips) {
+                    return bx[idx];
+                }
+            }
+        }
+        self.orig_x(twips)
+    }
+
     fn width(&self, row: &RtfTableRow) -> f64 {
-        row.cells.last().map_or(0.0, |c| self.x(c.right_twips))
+        row.cells
+            .last()
+            .map_or(0.0, |c| self.x_for_row(row, c.right_twips))
     }
 }
 
-/// 返回表格在页面坐标系中的起始 X 及各原子列边界 X（单位：pt）。
+/// 返回表格主体列在页面坐标系中的起始 X、各主体原子列边界 X（单位：pt）以及主体列边界签名（twips）。
 pub fn table_column_edges_pt(
     table: &RtfTable,
     setup: &PageSetup,
     overrides: Option<&ColumnWidthOverrides>,
-) -> (f64, Vec<f64>) {
-    let grid = TableGrid::new_with_overrides(table, overrides);
+) -> (f64, Vec<f64>, Vec<i32>) {
+    let (body_bounds, body_mins) = extract_body_bounds_and_mins(table);
+    let override_widths = overrides.and_then(|ov| ov.lookup(&body_bounds));
+    let mut rel_x = vec![0.0f64; body_bounds.len()];
+    for i in 1..body_bounds.len() {
+        let col_twips = match override_widths {
+            Some(ow) => ow[i - 1].max(body_mins[i - 1]),
+            None => (body_bounds[i] - body_bounds[i - 1]).max(body_mins[i - 1]),
+        };
+        rel_x[i] = rel_x[i - 1] + col_twips as f64 / 20.0;
+    }
     let table_x = setup.left() + table.left_offset;
     let body_width = setup.text_width();
-    let row_width = table.rows.first().map_or(0.0, |r| grid.width(r));
+    let row_width = rel_x.last().copied().unwrap_or(0.0);
     let x0 = if table.alignment == HAlign::Center && row_width < body_width {
         table_x + (body_width - row_width) / 2.0
     } else {
         table_x
     };
-    let edges = grid.x.iter().map(|dx| x0 + dx).collect();
-    (x0, edges)
+    let edges = rel_x.iter().map(|dx| x0 + dx).collect();
+    (x0, edges, body_bounds)
 }
 
 pub fn empty_face(
@@ -566,7 +703,7 @@ fn build_row(
     for model in &row.cells {
         let right = table_x
             + match grid {
-                Some(g) => g.x(model.right_twips),
+                Some(g) => g.x_for_row(row, model.right_twips),
                 None => model.right_twips as f64 / 20.0,
             };
         let width = (right - left).max(0.0);
@@ -1532,7 +1669,7 @@ fn measure_row_metrics(
     let mut height = 0.0f64;
 
     for (idx, model) in row.cells.iter().enumerate() {
-        let right = grid.x(model.right_twips);
+        let right = grid.x_for_row(row, model.right_twips);
         let width = (right - left).max(0.0);
         let pad_left = model.pad_left.max(0.0);
         let pad_right = model.pad_right.max(0.0);

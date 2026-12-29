@@ -274,7 +274,7 @@ fn trim_trailing_separators(s: &str) -> String {
     trimmed.to_string()
 }
 
-fn clean_windows_path(s: &str) -> String {
+pub fn clean_windows_path(s: &str) -> String {
     let replaced = s.trim().replace('/', "\\");
     let unprefixed = strip_windows_verbatim_prefix(&replaced);
     trim_trailing_separators(&unprefixed)
@@ -296,6 +296,12 @@ pub fn resolve_path(raw: &str) -> PathBuf {
 pub fn display_path_for_save(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     clean_windows_path(&canon.to_string_lossy())
+}
+
+/// 解析真实物理路径（解析符号链接、联接点、8.3 短名与映射盘等），并去掉 Windows `\\?\` 前缀。
+pub fn canonicalize_display_path(path: &Path) -> Result<String, String> {
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("无法解析真实路径：{e}"))?;
+    Ok(clean_windows_path(&canon.to_string_lossy()))
 }
 
 pub fn fallback_name(raw_root: &str) -> String {

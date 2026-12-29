@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::layout::extract_bounds_and_mins;
+use super::layout::{extract_body_bounds_and_mins, is_body_aligned_row, match_bound_index};
 use super::model::{RtfBlock, RtfDocument, RtfTable};
 
 const NORMAL_MIN_TWIPS: i32 = 216; // 0.15 in
@@ -148,15 +148,22 @@ fn extract_column_labels(table: &RtfTable, bounds: &[i32]) -> Vec<String> {
 
     let leading_headers = table.rows.iter().take_while(|r| r.header).count();
     let max_scan = table.rows.len().min(leading_headers.max(15));
+    let filter_body = bounds.len() >= 3;
 
     for (row_idx, row) in table.rows.iter().enumerate().take(max_scan) {
+        if filter_body && !is_body_aligned_row(row, bounds) {
+            continue;
+        }
         let mut left = 0i32;
         for cell in &row.cells {
             let right = cell.right_twips;
             if right <= left {
                 continue;
             }
-            if let (Ok(li), Ok(ri)) = (bounds.binary_search(&left), bounds.binary_search(&right)) {
+            if let (Some(li), Some(ri)) = (
+                match_bound_index(bounds, left),
+                match_bound_index(bounds, right),
+            ) {
                 let span = ri.saturating_sub(li);
                 if span > 0 {
                     let mut raw = String::new();
@@ -198,7 +205,7 @@ fn extract_column_labels(table: &RtfTable, bounds: &[i32]) -> Vec<String> {
     labels
 }
 
-/// 扫描文档正文中的所有表格（忽略页眉/页脚），按列边界签名聚合。
+/// 扫描文档正文中的所有表格（忽略页眉/页脚与标题/脚注行），按主体列边界签名聚合。
 pub fn extract_table_column_groups(doc: &RtfDocument) -> Vec<TableColumnGroup> {
     let mut groups: HashMap<TableSignature, TableColumnGroup> = HashMap::new();
     let mut seen_in_section: HashMap<TableSignature, usize> = HashMap::new();
@@ -208,7 +215,7 @@ pub fn extract_table_column_groups(doc: &RtfDocument) -> Vec<TableColumnGroup> {
             let RtfBlock::Table(table) = block else {
                 continue;
             };
-            let (bounds, mins) = extract_bounds_and_mins(table);
+            let (bounds, mins) = extract_body_bounds_and_mins(table);
             if bounds.len() < 2 {
                 continue;
             }
@@ -759,5 +766,61 @@ mod tests {
         assert_eq!(g.column_labels[3], "AESEV");
         // Skip the 40-twip sliver column at index 0.
         assert_eq!(g.default_base_col(), 1);
+    }
+
+    #[test]
+    fn clinical_listing_with_title_and_footnote_rows_extracts_exact_8_body_columns() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}",
+            r"\paperw15840\paperh12240\margl720\margr720\margt720\margb720",
+            // Row 0: 2-col title + Page 1 of 387 with NON-body split (5600) and wider edge (14200)
+            r"\trowd\cellx5600\cellx14200\pard\intbl\fs16 Doma Biopharmaceutical (Suzhou) Co., Ltd.\cell\pard\intbl Page 1 of 387\cell\row",
+            // Row 1: 1-col title row
+            r"\trowd\cellx13800\pard\intbl\fs16 Listing 16.2.8.1.3 Blood Chemistry Results\cell\row",
+            // Row 2: 8-col ruled body header
+            r"\trowd\clbrdrb\brdrs\brdrw15\cellx1440\clbrdrb\brdrs\brdrw15\cellx3240\clbrdrb\brdrs\brdrw15\cellx5040\clbrdrb\brdrs\brdrw15\cellx8280\clbrdrb\brdrs\brdrw15\cellx9720\clbrdrb\brdrs\brdrw15\cellx10980\clbrdrb\brdrs\brdrw15\cellx12360\clbrdrb\brdrs\brdrw15\cellx13680",
+            r"\pard\intbl\fs16 Participant No.\cell\pard\intbl Visit\cell\pard\intbl Exam Date (Study Day)\cell\pard\intbl Lab Test Name\cell\pard\intbl Results(CHG)\cell\pard\intbl Reference Value\cell\pard\intbl Investigator's Judgement\cell\pard\intbl Description of Abnormal Results\cell\row",
+            // Rows 3..12: 10 body data rows
+            r"\trowd\cellx1440\cellx3240\cellx5040\cellx8280\cellx9720\cellx10980\cellx12360\cellx13680\pard\intbl\fs16 6102-001\cell\pard\intbl Screening\cell\pard\intbl 2025-02-11\cell\pard\intbl Albumin\cell\pard\intbl 43\cell\pard\intbl 34 - 45\cell\pard\intbl Normal\cell\pard\intbl \cell\row",
+            r"\trowd\cellx1440\cellx3240\cellx5040\cellx8280\cellx9720\cellx10980\cellx12360\cellx13680\pard\intbl\fs16 6102-001\cell\pard\intbl Screening\cell\pard\intbl 2025-02-11\cell\pard\intbl Amylase\cell\pard\intbl 56\cell\pard\intbl 20 - 110\cell\pard\intbl Normal\cell\pard\intbl \cell\row",
+            r"\trowd\cellx1440\cellx3240\cellx5040\cellx8280\cellx9720\cellx10980\cellx12360\cellx13680\pard\intbl\fs16 6102-001\cell\pard\intbl Screening\cell\pard\intbl 2025-02-11\cell\pard\intbl Calcium\cell\pard\intbl 2.32\cell\pard\intbl 2.15 - 2.55\cell\pard\intbl Normal\cell\pard\intbl \cell\row",
+            // Row 6: 1-col footnote row
+            r"\trowd\cellx14000\pard\intbl\fs16 Abbreviation: ND = Not Done\cell\row",
+            r"}"
+        );
+        let doc = super::super::parser::RtfParser::new(rtf.as_bytes()).parse();
+        let fonts = super::super::font::FontSet::load(&doc).unwrap();
+        let groups = extract_table_column_groups(&doc);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.col_count(), 8, "expected 8 body columns, got {:?}", g.column_labels);
+        assert_eq!(
+            g.column_labels,
+            vec![
+                "Participant No.",
+                "Visit",
+                "Exam Date (Study Day)",
+                "Lab Test Name",
+                "Results(CHG)",
+                "Reference Value",
+                "Investigator's Judgement",
+                "Description of Abnormal…",
+            ]
+        );
+        assert_eq!(g.default_base_col(), 0);
+
+        // Resizing body columns must NOT alter title (row 0) or footnote (row 6) widths.
+        let new_widths = resize_column_proportional(&g.default_widths_twips, &g.min_widths_twips, 0, 2880);
+        let ov = ColumnWidthOverrides::single(g.signature.clone(), new_widths);
+        let pages = super::super::layout::layout_single_section(&doc, &fonts, 0, Some(&ov), 1);
+        let rows = &pages[0].tables[0].rows;
+        assert_eq!(rows.len(), 7);
+        // Row 0 title/page edges unchanged (5600/20 = 280pt, 14200/20 = 710pt)
+        assert!((rows[0].cells[0].width - 280.0).abs() < 1e-6);
+        assert!((rows[0].cells[1].width - 430.0).abs() < 1e-6);
+        // Row 2 body header col 0 resized to 2880/20 = 144pt
+        assert!((rows[2].cells[0].width - 144.0).abs() < 1e-6);
+        // Row 6 footnote unchanged (14000/20 = 700pt)
+        assert!((rows[6].cells[0].width - 700.0).abs() < 1e-6);
     }
 }

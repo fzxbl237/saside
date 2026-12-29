@@ -35,6 +35,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-/", ui::UncommentLines, None),
         KeyBinding::new("ctrl-space", input::ShowCompletions, None),
         KeyBinding::new("escape", input::Escape, Some("LogPanel")),
+        KeyBinding::new("escape", input::Escape, Some("FilePropertiesModal")),
         KeyBinding::new("ctrl-z", input::Undo, None),
         KeyBinding::new("ctrl-y", input::Redo, None),
         KeyBinding::new("ctrl-x", input::Cut, None),
