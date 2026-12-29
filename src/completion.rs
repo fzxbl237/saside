@@ -21,6 +21,7 @@ use lsp_types::{
 };
 
 use crate::annotations::{DatasetCatalog, byte_to_lsp_pos, extract_declared_datasets};
+use crate::snippets::{CodeSnippet, expand_body_for_completion};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogFetch {
@@ -2019,12 +2020,86 @@ fn find_enclosing_ds_option(stmt_toks: &[LexTok]) -> Option<(String, Option<Stri
     Some((owner.text.clone(), inner_opt))
 }
 
-/// SAS Enterprise Guide 风格上下文自动补全主入口。
+fn build_snippet_items(
+    doc_text: &str,
+    replace_start: usize,
+    cursor: usize,
+    prefix: &str,
+    snippets: &[CodeSnippet],
+    exact_only: bool,
+) -> Vec<CompletionItem> {
+    if snippets.is_empty() {
+        return Vec::new();
+    }
+    let p_lower = prefix.to_ascii_lowercase();
+    let mut items = Vec::new();
+    for snippet in snippets {
+        let trigger_lower = snippet.trigger.to_ascii_lowercase();
+        if exact_only {
+            if trigger_lower != p_lower {
+                continue;
+            }
+            let detail = if snippet.description.is_empty() {
+                "代码片段 (Tab)".to_string()
+            } else {
+                format!("代码片段 · {} (Tab)", snippet.description)
+            };
+            let doc = format!("```sas\n{}\n```", snippet.body);
+            let new_text = expand_body_for_completion(doc_text, replace_start, &snippet.body);
+            items.push(make_item(
+                doc_text,
+                replace_start,
+                cursor,
+                snippet.trigger.clone(),
+                new_text,
+                CompletionItemKind::SNIPPET,
+                detail,
+                Some(&doc),
+                format!("000_{trigger_lower}"),
+            ));
+        } else if let Some(score) = match_score(&snippet.trigger, &p_lower) {
+            let detail = if snippet.description.is_empty() {
+                "代码片段 (Tab)".to_string()
+            } else {
+                format!("代码片段 · {} (Tab)", snippet.description)
+            };
+            let doc = format!("```sas\n{}\n```", snippet.body);
+            let new_text = expand_body_for_completion(doc_text, replace_start, &snippet.body);
+            items.push(make_item(
+                doc_text,
+                replace_start,
+                cursor,
+                snippet.trigger.clone(),
+                new_text,
+                CompletionItemKind::SNIPPET,
+                detail,
+                Some(&doc),
+                format!("00{score}_{trigger_lower}"),
+            ));
+        }
+    }
+    items
+}
+
+/// SAS Enterprise Guide 风格上下文自动补全主入口（无自定义代码片段）。
+#[cfg(test)]
 pub fn build_sas_completion_items(
     doc_text: &str,
     cursor_offset: usize,
     invoked: bool,
     catalog: &mut DatasetCatalog,
+    fetcher: Option<&CatalogFetcher>,
+) -> Vec<CompletionItem> {
+    build_sas_completion_items_with_snippets(doc_text, cursor_offset, invoked, catalog, &[], fetcher)
+}
+
+/// SAS Enterprise Guide 风格上下文自动补全主入口（含用户代码片段）。
+pub fn build_sas_completion_items_with_snippets(
+    doc_text: &str,
+    cursor_offset: usize,
+    invoked: bool,
+    catalog: &mut DatasetCatalog,
+    snippets: &[CodeSnippet],
     fetcher: Option<&CatalogFetcher>,
 ) -> Vec<CompletionItem> {
     let mut cursor = cursor_offset.min(doc_text.len());
@@ -2091,11 +2166,24 @@ pub fn build_sas_completion_items(
         );
     }
 
-    // 5. 宏语句 / 自定义宏调用 `%...`
+    // 5. 宏语句 / 自定义宏调用 `%...`（同时包含以 `%` 开头的代码片段）
     if prefix.starts_with('%') {
         let p_lower = prefix[1..].to_ascii_lowercase();
         let mut items = Vec::new();
         let mut seen = HashSet::new();
+        let pct_snippets: Vec<CodeSnippet> = snippets
+            .iter()
+            .filter(|s| s.trigger.starts_with('%'))
+            .cloned()
+            .collect();
+        items.extend(build_snippet_items(
+            doc_text,
+            replace_start,
+            cursor,
+            &prefix,
+            &pct_snippets,
+            false,
+        ));
         for m in &doc_syms.macros {
             if let Some(score) = match_score(m, &p_lower) {
                 if seen.insert(m.to_ascii_lowercase()) {
@@ -2359,7 +2447,7 @@ pub fn build_sas_completion_items(
     // 14. `PROC <name>` 过程体语句（句首）
     if let StepKind::ProcBody(ref pname) = doc_syms.step_kind {
         if prior_toks.is_empty() && (invoked || !prefix.is_empty()) {
-            return build_entries(
+            let mut items = build_entries(
                 doc_text,
                 replace_start,
                 cursor,
@@ -2370,6 +2458,20 @@ pub fn build_sas_completion_items(
                 ],
                 60,
             );
+            if !prefix.contains('.') {
+                let exact_only = !invoked && prefix.len() < 2;
+                items.extend(build_snippet_items(
+                    doc_text,
+                    replace_start,
+                    cursor,
+                    &prefix,
+                    snippets,
+                    exact_only,
+                ));
+            }
+            items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+            items.truncate(60);
+            return items;
         }
         if pname == "sql" && (invoked || prefix.len() >= 2) {
             return build_entries(
@@ -2386,12 +2488,25 @@ pub fn build_sas_completion_items(
         }
     }
 
-    // 15. 通用兜底：仅在手动 Ctrl+Space 或至少输入 2 个字符时弹出，避免单字母或空格刷屏
+    // 15. 通用兜底：仅在手动 Ctrl+Space 或至少输入 2 个字符时弹出，避免单字母或空格刷屏；
+    //     句首/行首若存在精确匹配的代码片段仍允许弹出。
+    let snippet_items = if prior_toks.is_empty() && !prefix.contains('.') && (invoked || !prefix.is_empty()) {
+        build_snippet_items(
+            doc_text,
+            replace_start,
+            cursor,
+            &prefix,
+            snippets,
+            !invoked && prefix.len() < 2,
+        )
+    } else {
+        Vec::new()
+    };
     if !invoked && prefix.len() < 2 {
-        return Vec::new();
+        return snippet_items;
     }
 
-    let mut items = Vec::new();
+    let mut items = snippet_items;
     match doc_syms.step_kind {
         StepKind::DataStep => {
             items.extend(build_entries(
@@ -2452,12 +2567,21 @@ pub fn sas_completion_highlighter(query: &str, item: &CompletionItem) -> Vec<Ran
 
 pub struct SasCompletionProvider {
     catalog: Arc<RwLock<DatasetCatalog>>,
+    snippets: Arc<RwLock<Vec<CodeSnippet>>>,
     fetcher: Option<CatalogFetcher>,
 }
 
 impl SasCompletionProvider {
-    pub fn new(catalog: Arc<RwLock<DatasetCatalog>>, fetcher: Option<CatalogFetcher>) -> Self {
-        Self { catalog, fetcher }
+    pub fn new(
+        catalog: Arc<RwLock<DatasetCatalog>>,
+        snippets: Arc<RwLock<Vec<CodeSnippet>>>,
+        fetcher: Option<CatalogFetcher>,
+    ) -> Self {
+        Self {
+            catalog,
+            snippets,
+            fetcher,
+        }
     }
 }
 
@@ -2472,12 +2596,18 @@ impl CompletionProvider for SasCompletionProvider {
     ) -> Task<Result<CompletionResponse>> {
         let doc_text = text.to_string();
         let invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
+        let snippet_snapshot = self
+            .snippets
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default();
         let items = match self.catalog.write() {
-            Ok(mut cat) => build_sas_completion_items(
+            Ok(mut cat) => build_sas_completion_items_with_snippets(
                 &doc_text,
                 offset,
                 invoked,
                 &mut cat,
+                &snippet_snapshot,
                 self.fetcher.as_ref(),
             ),
             Err(_) => Vec::new(),
@@ -2487,7 +2617,7 @@ impl CompletionProvider for SasCompletionProvider {
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         new_text.chars().any(|c| {
-            matches!(c, '@' | '(' | ',' | '=' | '.' | '_' | '%' | '&' | ' ')
+            matches!(c, '@' | '(' | ',' | '=' | '.' | '_' | '-' | '%' | '&' | ' ')
                 || c.is_ascii_alphanumeric()
         })
     }
@@ -2653,5 +2783,51 @@ mod tests {
         assert!(build_sas_completion_items(bom, bom.len(), false, &mut cat, None)
             .iter()
             .any(|i| i.label == "compare"));
+    }
+
+    #[test]
+    fn snippets_appear_in_completion_and_respect_indent() {
+        let mut cat = sample_catalog();
+        let snippets = crate::snippets::default_snippets();
+        let doc = "data _null_;\n    sql";
+        let items = build_sas_completion_items_with_snippets(
+            doc,
+            doc.len(),
+            false,
+            &mut cat,
+            &snippets,
+            None,
+        );
+        let first = items.first().expect("snippet completion item");
+        assert_eq!(first.label, "sql");
+        assert_eq!(first.kind, Some(CompletionItemKind::SNIPPET));
+        assert!(first.detail.as_deref().unwrap_or("").contains("代码片段"));
+        match first.documentation.as_ref().unwrap() {
+            Documentation::String(s) => assert!(s.contains("proc sql;")),
+            _ => panic!("expected string doc"),
+        }
+        match first.text_edit.as_ref().unwrap() {
+            CompletionTextEdit::Edit(edit) => {
+                assert_eq!(
+                    edit.new_text,
+                    "proc sql;\n        create table  as\n        select *\n        from ;\n    quit;"
+                );
+                assert_eq!(edit.range.start.line, 1);
+                assert_eq!(edit.range.start.character, 4);
+                assert_eq!(edit.range.end.character, 7);
+            }
+            _ => panic!("expected Edit"),
+        }
+        // 注释中不弹出代码片段
+        let comment = "/* sql";
+        assert!(build_sas_completion_items_with_snippets(
+            comment,
+            comment.len(),
+            false,
+            &mut cat,
+            &snippets,
+            None,
+        )
+        .is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! 在独立 STA 线程上托管 SAS 9.4 工作区（经 COM 对象管理器），
 //! 并通过通道与 UI 线程通信。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -62,13 +62,20 @@ pub struct DatasetPayload {
     pub rows: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ConnectionConfig {
     pub host: String,
     pub protocol: i32,
     pub port: i32,
     pub user: String,
     pub password: String,
+    pub use_metadata: bool,
+    pub logical_name: String,
+    pub use_iwa: bool,
+    pub security_package: String,
+    pub security_package_list: String,
+    pub encryption_algorithm: String,
+    pub encryption_level: i32,
 }
 
 impl ConnectionConfig {
@@ -78,6 +85,11 @@ impl ConnectionConfig {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
+        };
+        let env_bool = |key: &str| {
+            env_var(key).is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            })
         };
         Self {
             host: env_var("SASIDE_SAS_HOST").unwrap_or_else(|| "localhost".to_string()),
@@ -89,15 +101,84 @@ impl ConnectionConfig {
                 .unwrap_or(0),
             user: env_var("SASIDE_SAS_USER").unwrap_or_default(),
             password: env_var("SASIDE_SAS_PASSWORD").unwrap_or_default(),
+            use_metadata: env_bool("SASIDE_SAS_METADATA"),
+            logical_name: env_var("SASIDE_SAS_LOGICAL_NAME").unwrap_or_default(),
+            use_iwa: env_bool("SASIDE_SAS_IWA"),
+            security_package: env_var("SASIDE_SAS_SECURITY_PACKAGE").unwrap_or_default(),
+            security_package_list: env_var("SASIDE_SAS_SECURITY_PACKAGE_LIST").unwrap_or_default(),
+            encryption_algorithm: env_var("SASIDE_SAS_ENCRYPTION_ALGORITHM").unwrap_or_default(),
+            encryption_level: env_var("SASIDE_SAS_ENCRYPTION_LEVEL")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0)
+                .clamp(0, 2),
         }
     }
 
+    #[allow(dead_code)]
     pub fn iom(host: String, port: i32, user: String, password: String) -> Self {
-        Self { host: host.trim().to_string(), protocol: 2, port, user, password }
+        Self {
+            host: host.trim().to_string(),
+            protocol: 2,
+            port,
+            user,
+            password,
+            use_metadata: false,
+            logical_name: String::new(),
+            use_iwa: false,
+            security_package: String::new(),
+            security_package_list: String::new(),
+            encryption_algorithm: String::new(),
+            encryption_level: 0,
+        }
+    }
+
+    pub fn from_iom_config(cfg: &crate::iom_config::IomConfig) -> Self {
+        let use_metadata = cfg.mode == crate::iom_config::IomConnectionMode::Metadata;
+        let protocol = if cfg.use_ssl { 3 } else { 2 };
+        let encryption_algorithm = cfg.encryption_algorithm.trim().to_string();
+        let encryption_level = if cfg.encryption_level > 0 {
+            i32::from(cfg.encryption_level.min(2))
+        } else if !encryption_algorithm.is_empty() {
+            2
+        } else {
+            0
+        };
+        let mut security_package = cfg.security_package.trim().to_string();
+        let mut security_package_list = cfg.security_package_list.trim().to_string();
+        if cfg.use_iwa {
+            if security_package.is_empty() {
+                security_package = "Negotiate".to_string();
+            }
+            if security_package_list.is_empty() {
+                security_package_list = "Kerberos,NTLM".to_string();
+            }
+        }
+        Self {
+            host: cfg.host.trim().to_string(),
+            protocol,
+            port: i32::from(cfg.port),
+            user: if cfg.use_iwa {
+                String::new()
+            } else {
+                cfg.user.trim().to_string()
+            },
+            password: if cfg.use_iwa {
+                String::new()
+            } else {
+                cfg.password()
+            },
+            use_metadata,
+            logical_name: cfg.logical_name.trim().to_string(),
+            use_iwa: cfg.use_iwa,
+            security_package,
+            security_package_list,
+            encryption_algorithm,
+            encryption_level,
+        }
     }
 
     pub fn is_local_default(&self) -> bool {
-        self.host == "localhost" && self.protocol == 0 && self.port == 0
+        self.host == "localhost" && self.protocol == 0 && self.port == 0 && !self.use_metadata
     }
 }
 
@@ -136,7 +217,23 @@ pub enum EngineEvent {
         name: String,
         result: Result<Vec<crate::annotations::ColumnMeta>, String>,
     },
+    IoTuningApplied {
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    FastCacheStatus {
+        cached_libs: Vec<CachedLibState>,
+        sasfile_pins: Vec<(String, String)>,
+        notice: Result<String, String>,
+    },
     Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedLibState {
+    pub lib: String,
+    pub cached_tables: usize,
+    pub full_cached: bool,
 }
 
 pub(crate) enum Command {
@@ -149,8 +246,13 @@ pub(crate) enum Command {
     ConvertRtfToPdf { path: String },
     RefreshLibraries,
     LoadLibrary { lib: String },
-    LoadCompletionCatalog,
+    LoadCompletionCatalog { libs: Option<Vec<String>> },
     LoadDatasetColumns { lib: String, name: String },
+    ApplyIoTuning { enabled: bool },
+    CacheLibrary { lib: String, tables: Option<Vec<String>>, refresh: bool },
+    RestoreLibrary { lib: String },
+    SasfilePin { lib: String, name: String, load: bool },
+    ClearAllFastCache,
     Cancel,
     Shutdown,
 }
@@ -240,8 +342,36 @@ impl EngineHandle {
             .map_err(|_| "SAS 引擎已停止".to_string())
     }
 
-    pub fn load_completion_catalog(&self) {
-        let _ = self.tx.send(Command::LoadCompletionCatalog);
+    pub fn load_completion_catalog(&self, libs: Option<Vec<String>>) {
+        let _ = self.tx.send(Command::LoadCompletionCatalog { libs });
+    }
+
+    pub fn apply_io_tuning(&self, enabled: bool) {
+        let _ = self.tx.send(Command::ApplyIoTuning { enabled });
+    }
+
+    pub fn cache_library(&self, lib: &str, tables: Option<Vec<String>>, refresh: bool) {
+        let _ = self.tx.send(Command::CacheLibrary {
+            lib: lib.to_string(),
+            tables,
+            refresh,
+        });
+    }
+
+    pub fn restore_library(&self, lib: &str) {
+        let _ = self.tx.send(Command::RestoreLibrary { lib: lib.to_string() });
+    }
+
+    pub fn sasfile_pin(&self, lib: &str, name: &str, load: bool) {
+        let _ = self.tx.send(Command::SasfilePin {
+            lib: lib.to_string(),
+            name: name.to_string(),
+            load,
+        });
+    }
+
+    pub fn clear_all_fast_cache(&self) {
+        let _ = self.tx.send(Command::ClearAllFastCache);
     }
 
     #[cfg(test)]
@@ -288,6 +418,13 @@ struct DatasetMeta {
     modate: String,
 }
 
+struct CachedLibRecord {
+    orig_paths: Vec<String>,
+    cache_dir: String,
+    cached_tables: HashSet<String>,
+    full_cached: bool,
+}
+
 struct Workspace {
     workspace: IDispatch,
     language: IDispatch,
@@ -295,6 +432,8 @@ struct Workspace {
     event_sub: Option<com::LanguageEventSubscription>,
     ods_sub: Option<com::OdsFileSubscription>,
     data_mem_sub: Option<com::DataMemberSubscription>,
+    cached_libs: HashMap<String, CachedLibRecord>,
+    sasfile_pins: HashSet<(String, String)>,
 }
 
 impl Workspace {
@@ -548,9 +687,9 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     };
                     let _ = ev_tx.send_blocking(EngineEvent::LibraryMembers { lib, result });
                 }
-                Command::LoadCompletionCatalog => {
+                Command::LoadCompletionCatalog { libs } => {
                     let result = match ws.as_ref() {
-                        Some(w) => query_completion_catalog(&w.language),
+                        Some(w) => query_completion_catalog(&w.language, libs.as_deref()),
                         None => Err("SAS 工作区尚未连接".into()),
                     };
                     let _ = ev_tx.send_blocking(EngineEvent::CompletionCatalogLoaded(result));
@@ -565,6 +704,73 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         name,
                         result,
                     });
+                }
+                Command::ApplyIoTuning { enabled } => {
+                    let result = match ws.as_ref() {
+                        Some(w) => apply_io_tuning(&w.language, enabled),
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::IoTuningApplied { enabled, result });
+                }
+                Command::CacheLibrary { lib, tables, refresh } => {
+                    match ws.as_mut() {
+                        Some(w) => {
+                            let notice = cache_library(w, &lib, tables.as_deref(), refresh);
+                            emit_fast_cache_status(w, notice, &ev_tx);
+                        }
+                        None => {
+                            let _ = ev_tx.send_blocking(EngineEvent::FastCacheStatus {
+                                cached_libs: Vec::new(),
+                                sasfile_pins: Vec::new(),
+                                notice: Err("SAS 工作区尚未连接".into()),
+                            });
+                        }
+                    }
+                }
+                Command::RestoreLibrary { lib } => {
+                    match ws.as_mut() {
+                        Some(w) => {
+                            let notice = restore_library(w, &lib);
+                            emit_fast_cache_status(w, notice, &ev_tx);
+                        }
+                        None => {
+                            let _ = ev_tx.send_blocking(EngineEvent::FastCacheStatus {
+                                cached_libs: Vec::new(),
+                                sasfile_pins: Vec::new(),
+                                notice: Err("SAS 工作区尚未连接".into()),
+                            });
+                        }
+                    }
+                }
+                Command::SasfilePin { lib, name, load } => {
+                    match ws.as_mut() {
+                        Some(w) => {
+                            let notice = sasfile_pin(w, &lib, &name, load);
+                            emit_fast_cache_status(w, notice, &ev_tx);
+                        }
+                        None => {
+                            let _ = ev_tx.send_blocking(EngineEvent::FastCacheStatus {
+                                cached_libs: Vec::new(),
+                                sasfile_pins: Vec::new(),
+                                notice: Err("SAS 工作区尚未连接".into()),
+                            });
+                        }
+                    }
+                }
+                Command::ClearAllFastCache => {
+                    match ws.as_mut() {
+                        Some(w) => {
+                            let notice = clear_all_fast_cache(w);
+                            emit_fast_cache_status(w, notice, &ev_tx);
+                        }
+                        None => {
+                            let _ = ev_tx.send_blocking(EngineEvent::FastCacheStatus {
+                                cached_libs: Vec::new(),
+                                sasfile_pins: Vec::new(),
+                                notice: Err("SAS 工作区尚未连接".into()),
+                            });
+                        }
+                    }
                 }
                 Command::Cancel => {
                     deferred.retain(|c| !matches!(c, Command::Submit { .. }));
@@ -596,53 +802,337 @@ fn ensure_workspace(ws: &mut Option<Workspace>, config: &ConnectionConfig) -> Re
     Ok(())
 }
 
+const METADATA_SERVER_CLASS_ID: &str = "2887E7D7-4780-11D4-879F-00C04F38F0DB";
+const WORKSPACE_SERVER_CLASS_ID: &str = "440196D4-90F0-11D0-9F41-00A024BB830C";
+
 fn workspace_info(config: &ConnectionConfig) -> String {
     if config.is_local_default() {
-        "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string()
-    } else if config.protocol == 2 {
-        format!("SAS 9.4 工作区已连接（IOM {}:{}）", config.host, config.port)
+        return "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string();
+    }
+    let mut tags = Vec::new();
+    if config.use_iwa {
+        tags.push("IWA".to_string());
+    }
+    if config.encryption_level > 0 && !config.encryption_algorithm.is_empty() {
+        tags.push(config.encryption_algorithm.clone());
+    }
+    let suffix = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", tags.join("/"))
+    };
+    if config.use_metadata {
+        let logical = if config.logical_name.trim().is_empty() {
+            "默认工作区"
+        } else {
+            config.logical_name.trim()
+        };
+        format!(
+            "SAS 9.4 工作区已连接（Metadata {}:{} / {}{suffix}）",
+            config.host, config.port, logical
+        )
+    } else if config.protocol == 2 || config.protocol == 3 {
+        let proto = if config.protocol == 3 { "IOM-SSL" } else { "IOM" };
+        format!(
+            "SAS 9.4 工作区已连接（{proto} {}:{}{suffix}）",
+            config.host, config.port
+        )
     } else {
         format!("SAS 9.4 工作区已连接（{}）", config.host)
     }
 }
 
-fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
-    let host = &config.host;
-    let protocol = config.protocol;
-    let port = config.port;
-    let user = &config.user;
-    let password = &config.password;
+fn apply_server_def_security(server_def: &IDispatch, config: &ConnectionConfig) -> Result<(), String> {
+    com::put_property(server_def, "MachineDNSName", Var::bstr(&config.host))?;
+    com::put_property(server_def, "Protocol", Var::i4(config.protocol))?;
+    com::put_property(server_def, "Port", Var::i4(config.port))?;
 
-    let factory = com::create_dispatch("SASObjectManager.ObjectFactory")?;
-    let server_def = com::create_dispatch("SASObjectManager.ServerDef")?;
-    com::put_property(&server_def, "MachineDNSName", Var::bstr(host))?;
-    com::put_property(&server_def, "Protocol", Var::i4(protocol))?;
-    com::put_property(&server_def, "Port", Var::i4(port))?;
-    let conn = format!("主机={host}, 协议={protocol}, 端口={port}");
-    let ws_var = com::call_method(
+    let sec_pkg = if config.use_iwa && config.security_package.trim().is_empty() {
+        "Negotiate"
+    } else {
+        config.security_package.trim()
+    };
+    if !sec_pkg.is_empty() {
+        com::put_property(server_def, "BridgeSecurityPackage", Var::bstr(sec_pkg))?;
+    }
+    let sec_list = if config.use_iwa && config.security_package_list.trim().is_empty() {
+        "Kerberos,NTLM"
+    } else {
+        config.security_package_list.trim()
+    };
+    if !sec_list.is_empty() {
+        com::put_property(server_def, "BridgeSecurityPackageList", Var::bstr(sec_list))?;
+    }
+    let enc_alg = config.encryption_algorithm.trim();
+    if !enc_alg.is_empty() {
+        com::put_property(server_def, "BridgeEncryptionAlgorithm", Var::bstr(enc_alg))?;
+    }
+    let enc_level = if config.encryption_level > 0 {
+        config.encryption_level.clamp(1, 2)
+    } else if !enc_alg.is_empty() {
+        2
+    } else {
+        0
+    };
+    if enc_level > 0 {
+        com::put_property(server_def, "BridgeEncryptionLevel", Var::i4(enc_level))?;
+    }
+    Ok(())
+}
+
+fn is_workspace_def(class_id: &str, prog_id: &str) -> bool {
+    let cid = class_id.trim().trim_matches(|c| c == '{' || c == '}');
+    cid.eq_ignore_ascii_case(WORKSPACE_SERVER_CLASS_ID)
+        || prog_id.to_ascii_lowercase().contains("sas.workspace")
+}
+
+/// 从 Metadata 返回的 `(LogicalName, ClassIdentifier, ProgID)` 列表中解析目标工作区逻辑名。
+fn resolve_workspace_logical_name(
+    requested: &str,
+    defs: &[(String, String, String)],
+) -> Result<String, String> {
+    let ws_defs: Vec<&(String, String, String)> = defs
+        .iter()
+        .filter(|(_, cid, pid)| is_workspace_def(cid, pid))
+        .collect();
+    let pool: Vec<&(String, String, String)> = if !ws_defs.is_empty() {
+        ws_defs
+    } else {
+        defs.iter().collect()
+    };
+    if pool.is_empty() {
+        return Err("Metadata 服务器未返回可用的工作区服务器定义".to_string());
+    }
+
+    let req = requested.trim();
+    if req.is_empty() {
+        return Ok(pool[0].0.clone());
+    }
+    let req_lower = req.to_ascii_lowercase();
+    let prefix_lower = format!("{req_lower} - ");
+
+    if let Some((name, _, _)) = pool.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(req)) {
+        return Ok(name.clone());
+    }
+    if let Some((name, _, _)) = pool
+        .iter()
+        .find(|(n, _, _)| n.to_ascii_lowercase().starts_with(&prefix_lower))
+    {
+        return Ok(name.clone());
+    }
+    if let Some((name, _, _)) = pool
+        .iter()
+        .find(|(n, _, _)| n.to_ascii_lowercase().contains(&req_lower))
+    {
+        return Ok(name.clone());
+    }
+
+    let available = pool
+        .iter()
+        .map(|(n, _, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    Err(format!(
+        "在 Metadata 服务器中未找到逻辑工作区服务器“{req}”。可用服务器：{available}"
+    ))
+}
+
+fn decorate_connect_error(mut err: String, config: &ConnectionConfig) -> String {
+    if err.contains("0x80010108")
+        && (!config.use_iwa || config.encryption_level == 0 || !config.use_metadata)
+    {
+        err.push_str(
+            "\n提示：0x80010108 通常表示加密算法/安全包不匹配或需改用 Metadata Server（8561）连接。",
+        );
+    }
+    err
+}
+
+fn create_workspace_via_metadata(config: &ConnectionConfig) -> Result<IDispatch, String> {
+    let conn = format!(
+        "Metadata={}:{}, 协议={}, 逻辑名={}",
+        config.host,
+        config.port,
+        config.protocol,
+        if config.logical_name.trim().is_empty() {
+            "<自动>"
+        } else {
+            config.logical_name.trim()
+        }
+    );
+    let factory = com::create_dispatch("SASObjectManager.ObjectFactoryMulti2")?;
+    let omr_def = com::create_dispatch("SASObjectManager.ServerDef")?;
+    apply_server_def_security(&omr_def, config)?;
+    com::put_property(
+        &omr_def,
+        "ClassIdentifier",
+        Var::bstr(METADATA_SERVER_CLASS_ID),
+    )?;
+
+    let (login_user, login_pass) = if config.use_iwa {
+        ("", "")
+    } else {
+        (config.user.as_str(), config.password.as_str())
+    };
+    let omr_var = com::call_method(
         &factory,
-        "CreateObjectByServer",
+        "CreateOMRConnection",
         &[
-            Var::bstr("SASIDE"),
-            Var::boolean(true),
-            Var::dispatch(&server_def),
-            Var::bstr(user),
-            Var::bstr(password),
+            Var::dispatch(&omr_def),
+            Var::bstr(login_user),
+            Var::bstr(login_pass),
         ],
     )
-    .map_err(|e| {
-        if config.is_local_default() {
-            format!(
-                "{e} [{conn}]。\n请确认本机已安装并授权与当前 64 位程序匹配的 SAS 9.4 本地工作区提供程序；\
-                 若 SAS EG 连接的是远程工作区服务器，可打开“运行 → SAS IOM 连接配置…”填写地址、端口、用户名和密码，\
-                 或设置环境变量 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / \
-                 SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
+    .map_err(|e| decorate_connect_error(format!("{e} [{conn}]"), config))?;
+    let p_iomi = omr_var.as_unknown()?;
+
+    // best-effort 绑定仓库以读取逻辑工作区服务器定义
+    let _ = com::call_method(&factory, "SetRepository", &[Var::unknown(&p_iomi)]);
+    let mut defs: Vec<(String, String, String)> = Vec::new();
+    if let Ok(logical_defs) = com::get_property(&factory, "LogicalNameDefs")
+        .and_then(|v| v.as_dispatch())
+        && let Ok(items) = com::enum_dispatches(&logical_defs)
+    {
+        for item in items {
+            let name = com::get_property(&item, "LogicalName")
+                .ok()
+                .and_then(|v| v.as_bstr())
+                .unwrap_or_default();
+            if name.trim().is_empty() {
+                continue;
+            }
+            let cid = com::get_property(&item, "ClassIdentifier")
+                .ok()
+                .and_then(|v| v.as_bstr())
+                .unwrap_or_default();
+            let pid = com::get_property(&item, "ProgID")
+                .ok()
+                .and_then(|v| v.as_bstr())
+                .unwrap_or_default();
+            defs.push((name.trim().to_string(), cid, pid));
+        }
+    }
+
+    let candidates: Vec<String> = if !defs.is_empty() {
+        vec![resolve_workspace_logical_name(&config.logical_name, &defs)?]
+    } else {
+        let req = config.logical_name.trim();
+        if req.is_empty() {
+            return Err(format!(
+                "未能从 Metadata 服务器枚举逻辑服务器列表，请填写逻辑服务器名（如 SASApp）[{conn}]"
+            ));
+        }
+        let mut list = vec![req.to_string()];
+        if !req.to_ascii_lowercase().contains("workspace") {
+            list.push(format!("{req} - Logical Workspace Server"));
+        }
+        list
+    };
+
+    let mut last_err = String::new();
+    for resolved_name in candidates {
+        let ws_res = if config.use_iwa || login_user.is_empty() {
+            com::call_method(
+                &factory,
+                "CreateObjectByOMR",
+                &[
+                    Var::bstr("SASIDE"),
+                    Var::boolean(true),
+                    Var::unknown(&p_iomi),
+                    Var::bstr(&resolved_name),
+                    Var::bstr(""),
+                ],
             )
         } else {
-            format!("{e} [{conn}]")
+            let login_def = com::create_dispatch("SASObjectManager.LoginDef")?;
+            com::put_property(&login_def, "LoginName", Var::bstr(login_user))?;
+            com::put_property(&login_def, "Password", Var::bstr(login_pass))?;
+            match com::call_method(
+                &factory,
+                "CreateObjectByLogicalNameAndLogins",
+                &[
+                    Var::bstr("SASIDE"),
+                    Var::boolean(true),
+                    Var::unknown(&p_iomi),
+                    Var::bstr(&resolved_name),
+                    Var::dispatch(&login_def),
+                    Var::dispatch(&login_def),
+                    Var::bstr(""),
+                ],
+            ) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    let _ = com::call_method(
+                        &factory,
+                        "SetOMRLoginDef",
+                        &[Var::dispatch(&login_def)],
+                    );
+                    com::call_method(
+                        &factory,
+                        "CreateObjectByOMR",
+                        &[
+                            Var::bstr("SASIDE"),
+                            Var::boolean(true),
+                            Var::unknown(&p_iomi),
+                            Var::bstr(&resolved_name),
+                            Var::bstr(""),
+                        ],
+                    )
+                }
+            }
+        };
+        match ws_res {
+            Ok(ws_var) => return ws_var.as_dispatch(),
+            Err(e) => {
+                last_err = format!("{e} [逻辑服务器={resolved_name}, {conn}]");
+            }
         }
-    })?;
-    let workspace = ws_var.as_dispatch()?;
+    }
+    Err(decorate_connect_error(last_err, config))
+}
+
+fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
+    let workspace = if config.use_metadata {
+        create_workspace_via_metadata(config)?
+    } else {
+        let host = &config.host;
+        let protocol = config.protocol;
+        let port = config.port;
+        let (login_user, login_pass) = if config.use_iwa {
+            ("", "")
+        } else {
+            (config.user.as_str(), config.password.as_str())
+        };
+
+        let factory = com::create_dispatch("SASObjectManager.ObjectFactory")?;
+        let server_def = com::create_dispatch("SASObjectManager.ServerDef")?;
+        apply_server_def_security(&server_def, config)?;
+        let conn = format!("主机={host}, 协议={protocol}, 端口={port}");
+        let ws_var = com::call_method(
+            &factory,
+            "CreateObjectByServer",
+            &[
+                Var::bstr("SASIDE"),
+                Var::boolean(true),
+                Var::dispatch(&server_def),
+                Var::bstr(login_user),
+                Var::bstr(login_pass),
+            ],
+        )
+        .map_err(|e| {
+            if config.is_local_default() {
+                format!(
+                    "{e} [{conn}]。\n请确认本机已安装并授权与当前 64 位程序匹配的 SAS 9.4 本地工作区提供程序；\
+                     若 SAS EG 连接的是远程工作区服务器，可打开“运行 → SAS IOM 连接配置…”填写地址、端口、用户名和密码，\
+                     或设置环境变量 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / \
+                     SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
+                )
+            } else {
+                decorate_connect_error(format!("{e} [{conn}]"), config)
+            }
+        })?;
+        ws_var.as_dispatch()?
+    };
     let language = com::get_property(&workspace, "LanguageService")?.as_dispatch()?;
     let _ = com::put_property(&language, "SuspendOnError", Var::boolean(false));
     let event_sub = com::LanguageEventSubscription::attach(&language).ok();
@@ -654,7 +1144,15 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
         .and_then(|v| v.as_dispatch())
         .and_then(com::DataMemberSubscription::attach)
         .ok();
-    Ok(Workspace { workspace, language, event_sub, ods_sub, data_mem_sub })
+    Ok(Workspace {
+        workspace,
+        language,
+        event_sub,
+        ods_sub,
+        data_mem_sub,
+        cached_libs: HashMap::new(),
+        sasfile_pins: HashSet::new(),
+    })
 }
 
 fn convert_rtf_to_pdf(
@@ -1316,9 +1814,11 @@ fn run_submit(
             return true;
         }
         finish_debug(&run_log);
-        let output_files = extract_output_files(&ods_events, &run_log);
+        let fast_mappings = super::fast_io::parse_fast_flush_mappings(&run_log);
+        let (output_files, fast_path_map) =
+            remap_staged_outputs(extract_output_files(&ods_events, &run_log), &fast_mappings);
         if !output_files.is_empty() {
-            let checks = check_rtf_output_pages(&w.workspace, &output_files);
+            let checks = check_rtf_output_pages(&w.workspace, &output_files, &fast_path_map);
             let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
             if !checks.is_empty() {
                 let _ = ev_tx.send_blocking(EngineEvent::RtfPageChecks(checks));
@@ -1349,9 +1849,11 @@ fn run_submit(
                 let has_mem_sub = data_mem_collector.is_some();
                 let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
                 finish_debug(&log);
-                let output_files = extract_output_files(&ods_events, &log);
+                let fast_mappings = super::fast_io::parse_fast_flush_mappings(&log);
+                let (output_files, fast_path_map) =
+                    remap_staged_outputs(extract_output_files(&ods_events, &log), &fast_mappings);
                 if !output_files.is_empty() {
-                    let checks = check_rtf_output_pages(&w.workspace, &output_files);
+                    let checks = check_rtf_output_pages(&w.workspace, &output_files, &fast_path_map);
                     let _ = ev_tx.send_blocking(EngineEvent::OutputFiles(output_files));
                     if !checks.is_empty() {
                         let _ = ev_tx.send_blocking(EngineEvent::RtfPageChecks(checks));
@@ -1590,7 +2092,43 @@ fn extract_proc_compare_requests(
     out
 }
 
-fn check_rtf_output_pages(workspace: &IDispatch, output_files: &[OutputFileInfo]) -> Vec<RtfPageCheck> {
+fn remap_staged_outputs(
+    mut output_files: Vec<OutputFileInfo>,
+    fast_mappings: &[(String, String)],
+) -> (Vec<OutputFileInfo>, HashMap<String, String>) {
+    let mut fast_path_map: HashMap<String, String> = HashMap::new();
+    if fast_mappings.is_empty() {
+        return (output_files, fast_path_map);
+    }
+    for (fast, orig) in fast_mappings {
+        fast_path_map.insert(orig.to_ascii_lowercase(), fast.clone());
+    }
+    let mut seen = HashSet::new();
+    for file in &mut output_files {
+        if let Some((_, orig)) = fast_mappings
+            .iter()
+            .find(|(fast, _)| fast.eq_ignore_ascii_case(&file.path))
+        {
+            file.path = orig.clone();
+        }
+    }
+    output_files.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
+    for (_, orig) in fast_mappings {
+        if seen.insert(orig.to_ascii_lowercase()) {
+            output_files.push(OutputFileInfo {
+                path: orig.clone(),
+                kind: output_kind(orig, "", ""),
+            });
+        }
+    }
+    (output_files, fast_path_map)
+}
+
+fn check_rtf_output_pages(
+    workspace: &IDispatch,
+    output_files: &[OutputFileInfo],
+    fast_path_map: &HashMap<String, String>,
+) -> Vec<RtfPageCheck> {
     let mut checks = Vec::new();
     for file in output_files {
         let is_rtf = file.kind.eq_ignore_ascii_case("RTF")
@@ -1598,11 +2136,14 @@ fn check_rtf_output_pages(workspace: &IDispatch, output_files: &[OutputFileInfo]
         if !is_rtf {
             continue;
         }
-        let local = std::path::Path::new(&file.path);
+        let read_path = fast_path_map
+            .get(&file.path.to_ascii_lowercase())
+            .map_or(file.path.as_str(), String::as_str);
+        let local = std::path::Path::new(read_path);
         let bytes = if local.is_file() {
             std::fs::read(local).map_err(|e| format!("读取 RTF 文件失败: {e}"))
         } else {
-            com::read_remote_file(workspace, &file.path, MAX_REMOTE_OUTPUT_BYTES)
+            com::read_remote_file(workspace, read_path, MAX_REMOTE_OUTPUT_BYTES)
         };
         let result = bytes.and_then(|data| crate::rtf::analyze_rtf_pages(&data));
         checks.push(RtfPageCheck {
@@ -1881,14 +2422,326 @@ fn query_library_datasets(language: &IDispatch, lib: &str) -> Result<Vec<Dataset
     Ok(out)
 }
 
-fn query_completion_catalog(language: &IDispatch) -> Result<Vec<(String, Vec<String>)>, String> {
-    let body = r#"
+fn query_completion_catalog(
+    language: &IDispatch,
+    libs: Option<&[String]>,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let where_clause = match libs {
+        Some(list) if !list.is_empty() => {
+            let mut quoted = Vec::new();
+            for lib in list {
+                let up = lib.trim().to_ascii_uppercase();
+                if valid_sas_name(&up) {
+                    quoted.push(format!("'{up}'"));
+                }
+            }
+            if quoted.is_empty() {
+                return Ok(Vec::new());
+            }
+            format!("memtype in ('DATA', 'VIEW') and upcase(libname) in ({})", quoted.join(", "))
+        }
+        Some(_) => return Ok(Vec::new()),
+        None => {
+            "memtype in ('DATA', 'VIEW') and upcase(libname) not in ('MAPS', 'MAPSSAS', 'MAPSGFK')"
+                .to_string()
+        }
+    };
+    let body = format!(
+        r#"
         set sashelp.vmember(keep=libname memname memtype);
-        where memtype in ('DATA', 'VIEW')
-          and upcase(libname) not in ('MAPS', 'MAPSSAS', 'MAPSGFK');
+        where {where_clause};
         if _n_ > 5000 then stop;
-        putlog '@SI:M|' libname '|' memname;"#;
-    parse_completion_catalog(&metadata_log(language, body)?)
+        putlog '@SI:M|' libname '|' memname;"#
+    );
+    parse_completion_catalog(&metadata_log(language, &body)?)
+}
+
+fn sas_quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn apply_io_tuning(language: &IDispatch, enabled: bool) -> Result<(), String> {
+    let opts = if enabled {
+        "options bufsize=64k bufno=20 ibufsize=max ibufno=16;"
+    } else {
+        "options bufsize=0 bufno=1 ibufsize=0 ibufno=0;"
+    };
+    let code = format!(
+        "%let _si_n=%sysfunc(getoption(notes));\n\
+         options nonotes;\n\
+         {opts}\n\
+         options &_si_n;\n\
+         %symdel _si_n / nowarn;"
+    );
+    let log = internal_log(language, &code)?;
+    if let Some(err) = log
+        .lines()
+        .find(|l| super::log::classify_line(l) == super::log::LogKind::Error)
+    {
+        return Err(err.trim().to_string());
+    }
+    Ok(())
+}
+
+fn emit_fast_cache_status(
+    w: &Workspace,
+    notice: Result<String, String>,
+    ev_tx: &AsyncSender<EngineEvent>,
+) {
+    let mut cached_libs: Vec<CachedLibState> = w
+        .cached_libs
+        .iter()
+        .map(|(lib, rec)| CachedLibState {
+            lib: lib.clone(),
+            cached_tables: rec.cached_tables.len(),
+            full_cached: rec.full_cached,
+        })
+        .collect();
+    cached_libs.sort_by(|a, b| a.lib.cmp(&b.lib));
+    let mut sasfile_pins: Vec<(String, String)> = w.sasfile_pins.iter().cloned().collect();
+    sasfile_pins.sort();
+    let _ = ev_tx.send_blocking(EngineEvent::FastCacheStatus {
+        cached_libs,
+        sasfile_pins,
+        notice,
+    });
+}
+
+fn cache_library(
+    w: &mut Workspace,
+    lib: &str,
+    tables: Option<&[String]>,
+    refresh: bool,
+) -> Result<String, String> {
+    let started = Instant::now();
+    let lib_up = lib.trim().to_ascii_uppercase();
+    if !valid_sas_name(&lib_up) {
+        return Err(format!("无效的逻辑库名: {lib}"));
+    }
+    if matches!(lib_up.as_str(), "WORK" | "SASHELP" | "SASUSER") || lib_up.starts_with("MAPS") {
+        return Err(format!("系统库 {lib_up} 无需缓存到高速盘"));
+    }
+
+    if !w.cached_libs.contains_key(&lib_up) {
+        let meta_body = format!(
+            r#"
+            set sashelp.vlibnam(keep=libname engine level path);
+            where upcase(libname)='{lib_up}';
+            putlog '@SI:P|' engine '|' level :best32. '|' path;"#
+        );
+        let log = metadata_log(&w.language, &meta_body)?;
+        let rows = metadata_rows(&log)?;
+        let Some((eng, orig_paths)) = super::fast_io::parse_lib_meta_rows(&rows) else {
+            return Err(format!("无法获取逻辑库 {lib_up} 的物理路径（可能未分配）"));
+        };
+        if !matches!(eng.as_str(), "V9" | "BASE" | "V8" | "V7" | "V6") {
+            return Err(format!("逻辑库 {lib_up} 的引擎 ({eng}) 不支持高速盘缓存"));
+        }
+        let dir_body = format!(
+            r#"
+            length _w _d $512;
+            _w = pathname('work');
+            _d = dcreate('_saside_cache_{lib_up}', _w);
+            if missing(_d) then _d = cats(_w, ifc(index(_w, '\') > 0, '\', '/'), '_saside_cache_{lib_up}');
+            putlog '@SI:DIR|' _d;"#
+        );
+        let dir_log = metadata_log(&w.language, &dir_body)?;
+        let dir_rows = metadata_rows(&dir_log)?;
+        let cache_dir = dir_rows
+            .iter()
+            .find_map(|r| r.strip_prefix("DIR|").map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("无法在服务器 WORK 下创建缓存目录（{lib_up}）"))?;
+        w.cached_libs.insert(
+            lib_up.clone(),
+            CachedLibRecord {
+                orig_paths,
+                cache_dir,
+                cached_tables: HashSet::new(),
+                full_cached: false,
+            },
+        );
+    }
+
+    let (orig_paths, cache_dir, to_copy, skip_copy) = {
+        let rec = w.cached_libs.get(&lib_up).expect("inserted above");
+        let to_copy = match tables {
+            Some(list) => {
+                let mut valid = Vec::new();
+                for t in list {
+                    let tu = t.trim().to_ascii_uppercase();
+                    if valid_sas_name(&tu)
+                        && (refresh || !rec.cached_tables.contains(&tu))
+                        && !valid.contains(&tu)
+                    {
+                        valid.push(tu);
+                    }
+                }
+                Some(valid)
+            }
+            None => None,
+        };
+        let skip = match (&to_copy, refresh) {
+            (Some(v), false) => v.is_empty(),
+            (None, false) => rec.full_cached,
+            _ => false,
+        };
+        (rec.orig_paths.clone(), rec.cache_dir.clone(), to_copy, skip)
+    };
+
+    if skip_copy {
+        let count = w.cached_libs.get(&lib_up).map_or(0, |r| r.cached_tables.len());
+        return Ok(format!("{lib_up} 所需数据已在服务器高速盘缓存中（共 {count} 张表）"));
+    }
+
+    let orig_list = orig_paths
+        .iter()
+        .map(|p| sas_quote_str(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cache_q = sas_quote_str(&cache_dir);
+    let select_stmt = match &to_copy {
+        Some(list) if !list.is_empty() => format!("select {};", list.join(" ")),
+        _ => String::new(),
+    };
+    let copy_code = format!(
+        "%let _si_n=%sysfunc(getoption(notes));\n\
+         options nonotes;\n\
+         libname _si_orig ({orig_list}) access=readonly;\n\
+         libname _si_fast {cache_q};\n\
+         proc copy in=_si_orig out=_si_fast memtype=data;\n\
+           {select_stmt}\n\
+         run;\n\
+         %put @SI:BEGIN;\n\
+         data _null_;\n\
+           set sashelp.vtable(keep=libname memname memtype);\n\
+           where libname='_SI_FAST' and memtype='DATA';\n\
+           putlog '@SI:T|' memname;\n\
+         run;\n\
+         %put @SI:END;\n\
+         libname _si_orig clear;\n\
+         libname _si_fast clear;\n\
+         libname {lib_up} ({cache_q} {orig_list}) access=readonly;\n\
+         options &_si_n;\n\
+         %symdel _si_n / nowarn;"
+    );
+    let log = internal_log(&w.language, &copy_code)?;
+    let copied_tables: HashSet<String> = metadata_rows(&log)
+        .map_err(|e| format!("缓存 {lib_up} 失败: {e}"))?
+        .into_iter()
+        .filter_map(|r| r.strip_prefix("T|").map(|s| s.trim().to_ascii_uppercase()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if copied_tables.is_empty()
+        && let Some(err) = log
+            .lines()
+            .find(|l| super::log::classify_line(l) == super::log::LogKind::Error)
+    {
+        return Err(format!("缓存 {lib_up} 失败: {}", err.trim()));
+    }
+    let count = {
+        let rec = w.cached_libs.get_mut(&lib_up).expect("present");
+        rec.cached_tables = copied_tables;
+        if tables.is_none() {
+            rec.full_cached = true;
+        }
+        rec.cached_tables.len()
+    };
+    Ok(format!(
+        "已缓存 {lib_up} 到服务器高速盘（共 {count} 张表，用时 {} ms）",
+        started.elapsed().as_millis()
+    ))
+}
+
+fn restore_library(w: &mut Workspace, lib: &str) -> Result<String, String> {
+    let lib_up = lib.trim().to_ascii_uppercase();
+    let Some(rec) = w.cached_libs.remove(&lib_up) else {
+        return Ok(format!("{lib_up} 当前未使用高速盘缓存"));
+    };
+    let pins: Vec<String> = w
+        .sasfile_pins
+        .iter()
+        .filter(|(l, _)| l == &lib_up)
+        .map(|(_, n)| n.clone())
+        .collect();
+    let mut close_stmts = String::new();
+    for name in &pins {
+        close_stmts.push_str(&format!("sasfile {lib_up}.{name} close;\n"));
+        w.sasfile_pins.remove(&(lib_up.clone(), name.clone()));
+    }
+    let orig_list = rec
+        .orig_paths
+        .iter()
+        .map(|p| sas_quote_str(p))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let code = format!(
+        "%let _si_n=%sysfunc(getoption(notes));\n\
+         options nonotes;\n\
+         {close_stmts}\
+         libname {lib_up} ({orig_list});\n\
+         options &_si_n;\n\
+         %symdel _si_n / nowarn;"
+    );
+    let log = internal_log(&w.language, &code)?;
+    if let Some(err) = log
+        .lines()
+        .find(|l| super::log::classify_line(l) == super::log::LogKind::Error)
+    {
+        return Err(format!("恢复逻辑库 {lib_up} 失败: {}", err.trim()));
+    }
+    Ok(format!("已恢复逻辑库 {lib_up} 为原始路径"))
+}
+
+fn sasfile_pin(w: &mut Workspace, lib: &str, name: &str, load: bool) -> Result<String, String> {
+    let lib_up = lib.trim().to_ascii_uppercase();
+    let name_up = name.trim().to_ascii_uppercase();
+    if !valid_sas_name(&lib_up) || !valid_sas_name(&name_up) {
+        return Err(format!("无效的数据集名: {lib}.{name}"));
+    }
+    let action = if load { "load" } else { "close" };
+    let code = format!(
+        "%let _si_n=%sysfunc(getoption(notes));\n\
+         options nonotes;\n\
+         sasfile {lib_up}.{name_up} {action};\n\
+         options &_si_n;\n\
+         %symdel _si_n / nowarn;"
+    );
+    let log = internal_log(&w.language, &code)?;
+    if let Some(err) = log
+        .lines()
+        .find(|l| super::log::classify_line(l) == super::log::LogKind::Error)
+    {
+        return Err(format!(
+            "SASFILE {} {lib_up}.{name_up} 失败: {}",
+            action.to_ascii_uppercase(),
+            err.trim()
+        ));
+    }
+    if load {
+        w.sasfile_pins.insert((lib_up.clone(), name_up.clone()));
+        Ok(format!("已将 {lib_up}.{name_up} 常驻服务器内存 (SASFILE LOAD)"))
+    } else {
+        w.sasfile_pins.remove(&(lib_up.clone(), name_up.clone()));
+        Ok(format!("已释放 {lib_up}.{name_up} 服务器内存 (SASFILE CLOSE)"))
+    }
+}
+
+fn clear_all_fast_cache(w: &mut Workspace) -> Result<String, String> {
+    let pins: Vec<(String, String)> = w.sasfile_pins.iter().cloned().collect();
+    for (lib, name) in pins {
+        let _ = sasfile_pin(w, &lib, &name, false);
+    }
+    let libs: Vec<String> = w.cached_libs.keys().cloned().collect();
+    let count = libs.len();
+    for lib in libs {
+        restore_library(w, &lib)?;
+    }
+    Ok(if count > 0 {
+        format!("已清除 {count} 个逻辑库的服务器高速缓存并释放内存钉住")
+    } else {
+        "已释放全部服务器内存钉住".to_string()
+    })
 }
 
 fn parse_completion_catalog(log: &str) -> Result<Vec<(String, Vec<String>)>, String> {
@@ -2412,6 +3265,8 @@ pub fn run_engine_cli(code: String) -> i32 {
                 | EngineEvent::LibraryMembers { .. }
                 | EngineEvent::CompletionCatalogLoaded(_)
                 | EngineEvent::DatasetColumnsLoaded { .. }
+                | EngineEvent::IoTuningApplied { .. }
+                | EngineEvent::FastCacheStatus { .. }
             ) => {}
             Ok(EngineEvent::RunFailed(e)) => {
                 eprintln!("[engine] 运行失败: {e}");
@@ -2480,6 +3335,7 @@ mod tests {
         let events = engine.events();
         engine.connect(ConnectionConfig {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
         let code = concat!(
@@ -2520,6 +3376,7 @@ mod tests {
         let events = engine.events();
         engine.connect(ConnectionConfig {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
         let run = |code: &str, debug: bool| {
@@ -2596,6 +3453,7 @@ mod tests {
         let next = || events.recv_blocking().unwrap();
         engine.connect(ConnectionConfig {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+            ..Default::default()
         });
         match next() {
             EngineEvent::WorkspaceReady { .. } => {}
@@ -2687,6 +3545,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -2834,6 +3693,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -2972,6 +3832,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3046,6 +3907,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3138,6 +4000,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3287,6 +4150,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3373,6 +4237,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3487,6 +4352,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3576,6 +4442,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3659,6 +4526,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3817,6 +4685,7 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
+            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3833,7 +4702,7 @@ mod tests {
             }
         }
 
-        engine.load_completion_catalog();
+        engine.load_completion_catalog(None);
         let catalog = match next() {
             EngineEvent::CompletionCatalogLoaded(res) => res.expect("catalog ok"),
             other => panic!("expected CompletionCatalogLoaded, got {other:?}"),
@@ -3861,5 +4730,239 @@ mod tests {
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_executes_layer1_and_layer2_fast_io_optimizations() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("slow_raw");
+        let out_rtf = dir.path().join("fast_report.rtf");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+            ..Default::default()
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        // 1. Layer 1: 大缓冲 I/O 调优
+        engine.apply_io_tuning(true);
+        match next() {
+            EngineEvent::IoTuningApplied { enabled: true, result } => result.expect("io tuning ok"),
+            other => panic!("expected IoTuningApplied, got {other:?}"),
+        }
+
+        // 创建测试用外部慢盘库（含两张表）
+        let setup = format!(
+            "libname slowraw '{}';\n\
+             data slowraw.dm; set sashelp.class; run;\n\
+             data slowraw.ae; set sashelp.cars(obs=10); run;\n",
+            lib_dir.display()
+        );
+        engine.submit(setup);
+        loop {
+            match next() {
+                EngineEvent::RunFinished { .. } => break,
+                EngineEvent::RunStarted { .. }
+                | EngineEvent::LogChunk(_)
+                | EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        // 2. Layer 1: 增量补全目录查询（仅查 WORK 与 SLOWRAW）
+        engine.load_completion_catalog(Some(vec!["WORK".into(), "SLOWRAW".into()]));
+        match next() {
+            EngineEvent::CompletionCatalogLoaded(Ok(groups)) => {
+                assert!(groups.iter().any(|(l, m)| l == "SLOWRAW" && m.iter().any(|x| x.eq_ignore_ascii_case("DM"))));
+                assert!(!groups.iter().any(|(l, _)| l == "SASHELP"));
+            }
+            other => panic!("expected incremental catalog, got {other:?}"),
+        }
+
+        // 3. Layer 2: 按表选择性缓存 SLOWRAW.DM，串联库仍能读取未缓存的 SLOWRAW.AE
+        engine.cache_library("SLOWRAW", Some(vec!["DM".into()]), false);
+        match next() {
+            EngineEvent::FastCacheStatus { cached_libs, notice, .. } => {
+                let msg = notice.expect("cache ok");
+                assert!(msg.contains("SLOWRAW"), "{msg}");
+                assert_eq!(cached_libs.len(), 1);
+                assert_eq!(cached_libs[0].cached_tables, 1);
+                assert!(!cached_libs[0].full_cached);
+            }
+            other => panic!("expected FastCacheStatus, got {other:?}"),
+        }
+
+        engine.submit("data work.chk_both; set slowraw.dm(obs=3); run; data work.chk_ae; set slowraw.ae(obs=3); run;".into());
+        loop {
+            match next() {
+                EngineEvent::RunFinished { datasets, .. } => {
+                    let list = datasets.expect("datasets ok");
+                    assert!(list.iter().any(|d| d.name.eq_ignore_ascii_case("CHK_BOTH") && d.nobs == 3));
+                    assert!(list.iter().any(|d| d.name.eq_ignore_ascii_case("CHK_AE") && d.nobs == 3));
+                    break;
+                }
+                EngineEvent::RunStarted { .. }
+                | EngineEvent::LogChunk(_)
+                | EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        // 4. Layer 2: SASFILE LOAD / CLOSE
+        engine.sasfile_pin("SLOWRAW", "DM", true);
+        match next() {
+            EngineEvent::FastCacheStatus { sasfile_pins, notice, .. } => {
+                assert!(notice.is_ok(), "{notice:?}");
+                assert_eq!(sasfile_pins, vec![("SLOWRAW".to_string(), "DM".to_string())]);
+            }
+            other => panic!("expected FastCacheStatus, got {other:?}"),
+        }
+        engine.sasfile_pin("SLOWRAW", "DM", false);
+        match next() {
+            EngineEvent::FastCacheStatus { sasfile_pins, notice, .. } => {
+                assert!(notice.is_ok(), "{notice:?}");
+                assert!(sasfile_pins.is_empty());
+            }
+            other => panic!("expected FastCacheStatus, got {other:?}"),
+        }
+
+        // 5. Layer 2: 清除缓存并恢复可写原路径
+        engine.clear_all_fast_cache();
+        match next() {
+            EngineEvent::FastCacheStatus { cached_libs, sasfile_pins, notice } => {
+                assert!(notice.is_ok(), "{notice:?}");
+                assert!(cached_libs.is_empty());
+                assert!(sasfile_pins.is_empty());
+            }
+            other => panic!("expected FastCacheStatus, got {other:?}"),
+        }
+
+        // 6. Layer 2: ODS 高速暂存 -> WORK 落盘 -> fcopy 回传 -> RTF 页码校验
+        let ods_src = format!(
+            "ods rtf file='{}';\n\
+             proc print data=sashelp.class(obs=5); run;\n\
+             ods rtf close;\n",
+            out_rtf.display()
+        );
+        let staged = crate::sas::fast_io::stage_ods_outputs(&ods_src);
+        assert_eq!(staged.staged_count, 1);
+        engine.submit(staged.code);
+        let mut raw_log = String::new();
+        let mut out_files = Vec::new();
+        let mut rtf_checks = Vec::new();
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } => {}
+                EngineEvent::LogChunk(c) => raw_log.push_str(&c),
+                EngineEvent::OutputFiles(f) => out_files = f,
+                EngineEvent::RtfPageChecks(c) => rtf_checks = c,
+                EngineEvent::ProcCompareDetected(_) => {}
+                EngineEvent::RunFinished { log, .. } => {
+                    raw_log.push_str(&log);
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(out_rtf.is_file(), "staged RTF not flushed back!\n{raw_log}");
+        assert!(out_files.iter().any(|f| f.file_name().eq_ignore_ascii_case("fast_report.rtf")), "{out_files:?}");
+        assert_eq!(rtf_checks.len(), 1, "{rtf_checks:?}");
+        assert!(rtf_checks[0].result.is_ok(), "{rtf_checks:?}");
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    fn resolves_metadata_workspace_logical_names() {
+        use super::resolve_workspace_logical_name;
+        let defs = vec![
+            (
+                "SASApp - Stored Process Server".to_string(),
+                "12345678-0000-0000-0000-000000000000".to_string(),
+                "SAS.StoredProcess".to_string(),
+            ),
+            (
+                "SASApp - Logical Workspace Server".to_string(),
+                "{440196D4-90F0-11D0-9F41-00A024BB830C}".to_string(),
+                "SAS.Workspace.1.0".to_string(),
+            ),
+            (
+                "SASGrid - Logical Workspace Server".to_string(),
+                "440196d4-90f0-11d0-9f41-00a024bb830c".to_string(),
+                "".to_string(),
+            ),
+        ];
+        // 前缀匹配
+        assert_eq!(
+            resolve_workspace_logical_name("SASApp", &defs).unwrap(),
+            "SASApp - Logical Workspace Server"
+        );
+        // 留空自动选择第一个 Workspace Server
+        assert_eq!(
+            resolve_workspace_logical_name("", &defs).unwrap(),
+            "SASApp - Logical Workspace Server"
+        );
+        // 精确匹配
+        assert_eq!(
+            resolve_workspace_logical_name("SASGrid - Logical Workspace Server", &defs).unwrap(),
+            "SASGrid - Logical Workspace Server"
+        );
+        // 包含匹配
+        assert_eq!(
+            resolve_workspace_logical_name("grid", &defs).unwrap(),
+            "SASGrid - Logical Workspace Server"
+        );
+        // 未命中列出可用服务器
+        let err = resolve_workspace_logical_name("NoSuchApp", &defs).unwrap_err();
+        assert!(err.contains("SASApp - Logical Workspace Server"));
+        assert!(err.contains("SASGrid - Logical Workspace Server"));
+    }
+
+    #[test]
+    fn connection_config_from_iom_config_maps_security_and_mode() {
+        use super::{ConnectionConfig, workspace_info};
+        let cfg = crate::iom_config::IomConfig::new("meta.example.com", 8561, "ignored", "secret")
+            .unwrap()
+            .with_security_options(
+                crate::iom_config::IomConnectionMode::Metadata,
+                "SASApp",
+                true,
+                false,
+                "",
+                "",
+                "AES",
+                2,
+            );
+        let conn = ConnectionConfig::from_iom_config(&cfg);
+        assert!(conn.use_metadata);
+        assert_eq!(conn.protocol, 2);
+        assert_eq!(conn.port, 8561);
+        assert_eq!(conn.logical_name, "SASApp");
+        assert!(conn.use_iwa);
+        assert!(conn.user.is_empty());
+        assert!(conn.password.is_empty());
+        assert_eq!(conn.security_package, "Negotiate");
+        assert_eq!(conn.security_package_list, "Kerberos,NTLM");
+        assert_eq!(conn.encryption_algorithm, "AES");
+        assert_eq!(conn.encryption_level, 2);
+        assert!(!conn.is_local_default());
+        assert!(workspace_info(&conn).contains("Metadata meta.example.com:8561 / SASApp"));
+        assert!(workspace_info(&conn).contains("IWA/AES"));
     }
 }

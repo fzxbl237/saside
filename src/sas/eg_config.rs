@@ -10,6 +10,12 @@ pub struct EgIomProfile {
     pub host: String,
     pub port: i32,
     pub user: String,
+    pub use_iwa: bool,
+    pub use_ssl: bool,
+    pub security_package: String,
+    pub security_package_list: String,
+    pub encryption_algorithm: String,
+    pub encryption_level: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +23,29 @@ pub struct EgMetadataProfile {
     pub name: String,
     pub hosts: Vec<String>,
     pub user: String,
+    pub use_iwa: bool,
+    pub use_ssl: bool,
+    pub security_package: String,
+    pub security_package_list: String,
+    pub encryption_algorithm: String,
+    pub encryption_level: u8,
+}
+
+impl EgMetadataProfile {
+    pub fn primary_host_port(&self) -> Option<(String, i32)> {
+        let raw = self.hosts.first()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some((host, port_s)) = raw.rsplit_once(':')
+            && let Ok(port) = port_s.trim().parse::<i32>()
+            && (1..=65535).contains(&port)
+        {
+            let h = host.trim();
+            return (!h.is_empty()).then(|| (h.to_string(), port));
+        }
+        Some((raw.to_string(), 8561))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -301,6 +330,84 @@ fn decode_xml_entities(input: &str) -> String {
     out
 }
 
+struct SecurityFields {
+    use_iwa: bool,
+    use_ssl: bool,
+    security_package: String,
+    security_package_list: String,
+    encryption_algorithm: String,
+    encryption_level: u8,
+}
+
+fn first_element_text_any(block: &str, tags: &[&str]) -> Option<String> {
+    for tag in tags {
+        if let Some(val) = element_text(block, tag) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_bool_text(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    )
+}
+
+fn parse_security_fields(block: &str, protocol_hint: &str) -> SecurityFields {
+    let use_iwa = first_element_text_any(block, &["UseIWA", "IntegratedWindowsAuth"])
+        .is_some_and(|v| parse_bool_text(&v));
+    let use_ssl = first_element_text_any(block, &["UseSSL", "SSL"])
+        .is_some_and(|v| parse_bool_text(&v))
+        || protocol_hint.to_ascii_lowercase().contains("ssl")
+        || protocol_hint.to_ascii_lowercase().contains("tls");
+    let mut security_package =
+        first_element_text_any(block, &["SecurityPackage", "BridgeSecurityPackage"])
+            .unwrap_or_default();
+    let mut security_package_list =
+        first_element_text_any(block, &["SecurityPackageList", "BridgeSecurityPackageList"])
+            .unwrap_or_default();
+    if use_iwa {
+        if security_package.is_empty() {
+            security_package = "Negotiate".to_string();
+        }
+        if security_package_list.is_empty() {
+            security_package_list = "Kerberos,NTLM".to_string();
+        }
+    }
+    let encryption_algorithm =
+        first_element_text_any(block, &["EncryptionAlgorithm", "BridgeEncryptionAlgorithm"])
+            .unwrap_or_default();
+    let encryption_level = first_element_text_any(
+        block,
+        &["EncryptionLevel", "EncryptionContent", "BridgeEncryptionLevel"],
+    )
+    .map(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "all" | "everything" | "encryptall" | "2") {
+            2
+        } else if matches!(
+            lower.as_str(),
+            "credentials" | "userandpassword" | "encryptuserandpassword" | "1"
+        ) {
+            1
+        } else {
+            0
+        }
+    })
+    .unwrap_or_else(|| if encryption_algorithm.is_empty() { 0 } else { 2 });
+
+    SecurityFields {
+        use_iwa,
+        use_ssl,
+        security_package,
+        security_package_list,
+        encryption_algorithm,
+        encryption_level,
+    }
+}
+
 pub fn parse_servers_file(xml: &str) -> Vec<EgIomProfile> {
     let mut logins: HashMap<String, String> = HashMap::new();
     for block in find_tag_contents(xml, "Login") {
@@ -314,7 +421,7 @@ pub fn parse_servers_file(xml: &str) -> Vec<EgIomProfile> {
     let mut servers = Vec::new();
     for block in find_tag_contents(xml, "Server") {
         let protocol = element_text(block, "Protocol").unwrap_or_default();
-        if !protocol.eq_ignore_ascii_case("IOM") {
+        if !protocol.eq_ignore_ascii_case("IOM") && !protocol.eq_ignore_ascii_case("IOM-SSL") {
             continue;
         }
         let Some(host) = element_text(block, "HostName")
@@ -346,11 +453,18 @@ pub fn parse_servers_file(xml: &str) -> Vec<EgIomProfile> {
         };
         let login_key = format!("ServerState:{key_name}:{host}:{port}").to_lowercase();
         let user = logins.get(&login_key).cloned().unwrap_or_default();
+        let sec = parse_security_fields(block, &protocol);
         servers.push(EgIomProfile {
             name: display_name,
             host,
             port,
             user,
+            use_iwa: sec.use_iwa,
+            use_ssl: sec.use_ssl,
+            security_package: sec.security_package,
+            security_package_list: sec.security_package_list,
+            encryption_algorithm: sec.encryption_algorithm,
+            encryption_level: sec.encryption_level,
         });
     }
     servers
@@ -383,7 +497,18 @@ fn parse_metadata_xml(xml: &str) -> ParsedMetadata {
                 }
             })
             .collect();
-        profiles.push(EgMetadataProfile { name, hosts, user });
+        let sec = parse_security_fields(block, "");
+        profiles.push(EgMetadataProfile {
+            name,
+            hosts,
+            user,
+            use_iwa: sec.use_iwa,
+            use_ssl: sec.use_ssl,
+            security_package: sec.security_package,
+            security_package_list: sec.security_package_list,
+            encryption_algorithm: sec.encryption_algorithm,
+            encryption_level: sec.encryption_level,
+        });
     }
     let active_profile = element_text(xml, "ActiveProfile");
     ParsedMetadata {
@@ -527,5 +652,30 @@ mod tests {
         assert!(notice.contains("My Server"));
         assert!(notice.contains("dubssasmetad02p.example.net:8561"));
         assert!(notice.contains("不是 IOM 工作区端口"));
+    }
+
+    #[test]
+    fn parses_metadata_iwa_and_aes_security_fields() {
+        let xml = r#"<Configuration>
+          <Profiles>
+            <Profile>
+              <Name>Corp IWA</Name>
+              <Hosts><Host machine="meta.corp.net" port="8561" /></Hosts>
+              <UseIWA>True</UseIWA>
+              <SecurityPackage>Negotiate</SecurityPackage>
+              <SecurityPackageList>Kerberos,NTLM</SecurityPackageList>
+              <EncryptionAlgorithm>AES</EncryptionAlgorithm>
+            </Profile>
+          </Profiles>
+        </Configuration>"#;
+        let parsed = parse_metadata_xml(xml);
+        assert_eq!(parsed.profiles.len(), 1);
+        let p = &parsed.profiles[0];
+        assert_eq!(p.primary_host_port(), Some(("meta.corp.net".into(), 8561)));
+        assert!(p.use_iwa);
+        assert_eq!(p.security_package, "Negotiate");
+        assert_eq!(p.security_package_list, "Kerberos,NTLM");
+        assert_eq!(p.encryption_algorithm, "AES");
+        assert_eq!(p.encryption_level, 2);
     }
 }

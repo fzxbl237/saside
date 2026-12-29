@@ -10,6 +10,7 @@ mod iom_config;
 mod projects;
 mod rtf;
 mod sas;
+mod snippets;
 mod syntax;
 mod ui;
 mod updater;

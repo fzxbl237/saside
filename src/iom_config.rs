@@ -9,7 +9,19 @@ fn config_file() -> PathBuf {
     data_dir().join("iom.json")
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_slow_disk_accel() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IomConnectionMode {
+    #[default]
+    Direct,
+    Metadata,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IomConfig {
     pub host: String,
@@ -17,6 +29,47 @@ pub struct IomConfig {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protected_password: Option<String>,
+    #[serde(default)]
+    pub mode: IomConnectionMode,
+    #[serde(default)]
+    pub logical_name: String,
+    #[serde(default)]
+    pub use_iwa: bool,
+    #[serde(default)]
+    pub use_ssl: bool,
+    #[serde(default)]
+    pub security_package: String,
+    #[serde(default)]
+    pub security_package_list: String,
+    #[serde(default)]
+    pub encryption_algorithm: String,
+    #[serde(default)]
+    pub encryption_level: u8,
+    #[serde(default = "default_slow_disk_accel")]
+    pub slow_disk_accel: bool,
+    #[serde(default)]
+    pub fast_ods_staging: bool,
+}
+
+impl Default for IomConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            protected_password: None,
+            mode: IomConnectionMode::Direct,
+            logical_name: String::new(),
+            use_iwa: false,
+            use_ssl: false,
+            security_package: String::new(),
+            security_package_list: String::new(),
+            encryption_algorithm: String::new(),
+            encryption_level: 0,
+            slow_disk_accel: true,
+            fast_ods_staging: false,
+        }
+    }
 }
 
 impl IomConfig {
@@ -32,7 +85,37 @@ impl IomConfig {
             port,
             user: user.trim().to_string(),
             protected_password,
+            ..Self::default()
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_security_options(
+        mut self,
+        mode: IomConnectionMode,
+        logical_name: &str,
+        use_iwa: bool,
+        use_ssl: bool,
+        security_package: &str,
+        security_package_list: &str,
+        encryption_algorithm: &str,
+        encryption_level: u8,
+    ) -> Self {
+        self.mode = mode;
+        self.logical_name = logical_name.trim().to_string();
+        self.use_iwa = use_iwa;
+        self.use_ssl = use_ssl;
+        self.security_package = security_package.trim().to_string();
+        self.security_package_list = security_package_list.trim().to_string();
+        self.encryption_algorithm = encryption_algorithm.trim().to_string();
+        self.encryption_level = encryption_level.min(2);
+        self
+    }
+
+    pub fn with_io_options(mut self, slow_disk_accel: bool, fast_ods_staging: bool) -> Self {
+        self.slow_disk_accel = slow_disk_accel;
+        self.fast_ods_staging = fast_ods_staging;
+        self
     }
 
     pub fn password(&self) -> String {
@@ -59,6 +142,11 @@ pub fn load() -> Result<IomConfig, String> {
         serde_json::from_str(&text).map_err(|e| format!("iom.json 格式错误: {e}"))?;
     config.host = config.host.trim().to_string();
     config.user = config.user.trim().to_string();
+    config.logical_name = config.logical_name.trim().to_string();
+    config.security_package = config.security_package.trim().to_string();
+    config.security_package_list = config.security_package_list.trim().to_string();
+    config.encryption_algorithm = config.encryption_algorithm.trim().to_string();
+    config.encryption_level = config.encryption_level.min(2);
     Ok(config)
 }
 
@@ -210,7 +298,51 @@ mod tests {
             port: 8591,
             user: "user".to_string(),
             protected_password: Some("not-valid-hex".to_string()),
+            ..IomConfig::default()
         };
         assert_eq!(cfg.password(), "");
+    }
+
+    #[test]
+    fn old_json_defaults_io_options_and_roundtrips_new_fields() {
+        let old_json = r#"{"host":"srv","port":8591,"user":"alice"}"#;
+        let old: IomConfig = serde_json::from_str(old_json).unwrap();
+        assert!(old.slow_disk_accel);
+        assert!(!old.fast_ods_staging);
+        assert_eq!(old.mode, IomConnectionMode::Direct);
+        assert!(!old.use_iwa);
+        assert_eq!(old.encryption_level, 0);
+
+        let updated = old.with_io_options(false, true);
+        let text = serde_json::to_string(&updated).unwrap();
+        let reparsed: IomConfig = serde_json::from_str(&text).unwrap();
+        assert!(!reparsed.slow_disk_accel);
+        assert!(reparsed.fast_ods_staging);
+    }
+
+    #[test]
+    fn metadata_iwa_aes_options_roundtrip() {
+        let cfg = IomConfig::new("meta.example.com", 8561, "", "")
+            .unwrap()
+            .with_security_options(
+                IomConnectionMode::Metadata,
+                " SASApp ",
+                true,
+                false,
+                " Negotiate ",
+                " Kerberos,NTLM ",
+                " AES ",
+                9,
+            );
+        let text = serde_json::to_string(&cfg).unwrap();
+        let reparsed: IomConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(reparsed.mode, IomConnectionMode::Metadata);
+        assert_eq!(reparsed.logical_name, "SASApp");
+        assert!(reparsed.use_iwa);
+        assert!(!reparsed.use_ssl);
+        assert_eq!(reparsed.security_package, "Negotiate");
+        assert_eq!(reparsed.security_package_list, "Kerberos,NTLM");
+        assert_eq!(reparsed.encryption_algorithm, "AES");
+        assert_eq!(reparsed.encryption_level, 2);
     }
 }

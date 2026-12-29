@@ -30,7 +30,7 @@ use crate::projects::{
     save_auto_check_updates, save_color_theme, save_settings, scan_projects, search, settings_file,
 };
 use crate::diff::{CompareRequest, DiffView};
-use crate::sas::eg_config::{self, EgIomProfile};
+use crate::sas::eg_config::{self, EgIomProfile, EgMetadataProfile};
 use crate::sas::engine::{
     ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
     OutputFileInfo, RtfPageCheck,
@@ -55,7 +55,9 @@ gpui_kit::actions!(
         GoToLine,
         SelectColorTheme,
         CommentLines,
-        UncommentLines
+        UncommentLines,
+        AddSelectionToSnippet,
+        OpenSnippetManager
     ]
 );
 
@@ -340,7 +342,9 @@ fn apply_color_theme(choice: &ColorTheme, appearance: WindowAppearance, cx: &mut
         c.table_head = hsla(SURFACE);
         c.table_head_foreground = hsla(FG);
         c.table_hover = hsla(HOVER_BG);
-        c.table_active = hsla(SELECTED_BG);
+        // gpui-component's DataTable paints `table_active` as an overlay above cell text;
+        // keep it translucent so focused/selected cells remain readable.
+        c.table_active = hsla(ACCENT).opacity(0.18);
         c.table_active_border = hsla(ACCENT);
         c.table_even = hsla(ROW_ALT);
         c.table_row_border = hsla(BORDER);
@@ -1791,16 +1795,29 @@ pub struct IdeApp {
     iom_error: Option<String>,
     iom_error_from_engine: bool,
     iom_eg_profiles: Vec<EgIomProfile>,
+    iom_eg_metadata_profiles: Vec<EgMetadataProfile>,
     iom_eg_notice: Option<String>,
     iom_scan_seq: u64,
+    iom_mode: crate::iom_config::IomConnectionMode,
+    iom_use_iwa: bool,
+    iom_use_ssl: bool,
+    iom_encryption_level: u8,
     iom_host_input: Entity<InputState>,
     iom_port_input: Entity<InputState>,
+    iom_logical_name_input: Entity<InputState>,
     iom_user_input: Entity<InputState>,
     iom_password_input: Entity<InputState>,
+    iom_security_package_input: Entity<InputState>,
+    iom_security_package_list_input: Entity<InputState>,
+    iom_encryption_algorithm_input: Entity<InputState>,
     _iom_host_sub: Subscription,
     _iom_port_sub: Subscription,
+    _iom_logical_sub: Subscription,
     _iom_user_sub: Subscription,
     _iom_password_sub: Subscription,
+    _iom_sec_pkg_sub: Subscription,
+    _iom_sec_list_sub: Subscription,
+    _iom_enc_alg_sub: Subscription,
     update_status: UpdateStatus,
     update_modal_open: bool,
     update_check_seq: u64,
@@ -1810,6 +1827,26 @@ pub struct IdeApp {
     dataset_catalog: Arc<std::sync::RwLock<crate::annotations::DatasetCatalog>>,
     catalog_engine_tx: Arc<std::sync::RwLock<crate::sas::engine::CommandSender>>,
     auto_preload_catalog: bool,
+    iom_slow_disk_accel: bool,
+    fast_ods_staging: bool,
+    cached_libs: HashMap<String, crate::sas::engine::CachedLibState>,
+    sasfile_pins: HashSet<(String, String)>,
+    fast_cache_busy: bool,
+    snippets: Arc<std::sync::RwLock<Vec<crate::snippets::CodeSnippet>>>,
+    snippets_path: PathBuf,
+    snippet_modal: Option<SnippetModalState>,
+}
+
+struct SnippetModalState {
+    editing_index: Option<usize>,
+    filter_input: Entity<InputState>,
+    trigger_input: Entity<InputState>,
+    desc_input: Entity<InputState>,
+    body_editor: Entity<EditorState>,
+    error: Option<String>,
+    notice: Option<String>,
+    previous_focus: Option<FocusHandle>,
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Debug)]
@@ -1989,10 +2026,10 @@ impl FileTree {
                 incomplete = true;
                 continue;
             };
-            let kind = match entry.metadata() {
-                Ok(meta) if is_link(&meta) => FileKind::Special,
-                Ok(meta) if meta.is_dir() => FileKind::Folder { expanded: false },
-                Ok(meta) if meta.is_file() => FileKind::File,
+            let kind = match entry.file_type() {
+                Ok(ft) if ft.is_symlink() => FileKind::Special,
+                Ok(ft) if ft.is_dir() => FileKind::Folder { expanded: false },
+                Ok(ft) if ft.is_file() => FileKind::File,
                 _ => FileKind::Special,
             };
             rows.push(FileRow { path: entry.path(), depth, kind });
@@ -2323,40 +2360,88 @@ impl IdeApp {
                 Err(e) => (None, Some(e)),
             }
         };
-        let (initial_host, initial_port, initial_user, initial_password) =
-            if !cfg!(test) && !env_conn.is_local_default() {
-                (
-                    env_conn.host.clone(),
-                    if env_conn.port > 0 {
-                        env_conn.port.to_string()
-                    } else {
-                        String::new()
-                    },
-                    env_conn.user.clone(),
-                    env_conn.password.clone(),
-                )
-            } else if let Some(cfg) = persisted_iom
-                .as_ref()
-                .filter(|cfg| !cfg.host.trim().is_empty())
-            {
-                (
-                    cfg.host.clone(),
-                    if cfg.port > 0 {
-                        cfg.port.to_string()
-                    } else {
-                        String::new()
-                    },
-                    cfg.user.clone(),
-                    cfg.password(),
-                )
-            } else {
-                (String::new(), String::new(), String::new(), String::new())
-            };
+        let (
+            initial_host,
+            initial_port,
+            initial_user,
+            initial_password,
+            initial_mode,
+            initial_logical,
+            initial_use_iwa,
+            initial_use_ssl,
+            initial_sec_pkg,
+            initial_sec_list,
+            initial_enc_alg,
+            initial_enc_level,
+        ) = if !cfg!(test) && !env_conn.is_local_default() {
+            (
+                env_conn.host.clone(),
+                if env_conn.port > 0 {
+                    env_conn.port.to_string()
+                } else {
+                    String::new()
+                },
+                env_conn.user.clone(),
+                env_conn.password.clone(),
+                if env_conn.use_metadata {
+                    crate::iom_config::IomConnectionMode::Metadata
+                } else {
+                    crate::iom_config::IomConnectionMode::Direct
+                },
+                env_conn.logical_name.clone(),
+                env_conn.use_iwa,
+                env_conn.protocol == 3,
+                env_conn.security_package.clone(),
+                env_conn.security_package_list.clone(),
+                env_conn.encryption_algorithm.clone(),
+                env_conn.encryption_level.clamp(0, 2) as u8,
+            )
+        } else if let Some(cfg) = persisted_iom
+            .as_ref()
+            .filter(|cfg| !cfg.host.trim().is_empty())
+        {
+            (
+                cfg.host.clone(),
+                if cfg.port > 0 {
+                    cfg.port.to_string()
+                } else {
+                    String::new()
+                },
+                cfg.user.clone(),
+                cfg.password(),
+                cfg.mode,
+                cfg.logical_name.clone(),
+                cfg.use_iwa,
+                cfg.use_ssl,
+                cfg.security_package.clone(),
+                cfg.security_package_list.clone(),
+                cfg.encryption_algorithm.clone(),
+                cfg.encryption_level.min(2),
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                crate::iom_config::IomConnectionMode::Direct,
+                String::new(),
+                false,
+                false,
+                String::new(),
+                String::new(),
+                String::new(),
+                0,
+            )
+        };
         let iom_host_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 192.168.1.100 或 sas-server.example.com")
         });
         let iom_port_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如 8591"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 8591 或 8561"));
+        let iom_logical_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 SASApp（留空自动查找工作区）")
+        });
         let iom_user_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("SAS 用户名（可选）"));
         let iom_password_input = cx.new(|cx| {
@@ -2364,11 +2449,29 @@ impl IdeApp {
                 .placeholder("SAS 密码（可选）")
                 .masked(true)
         });
+        let iom_security_package_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 Negotiate"));
+        let iom_security_package_list_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 Kerberos,NTLM"));
+        let iom_encryption_algorithm_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 AES、SASProprietary"));
         iom_host_input.update(cx, |input, cx| input.set_value(initial_host, window, cx));
         iom_port_input.update(cx, |input, cx| input.set_value(initial_port, window, cx));
+        iom_logical_name_input.update(cx, |input, cx| {
+            input.set_value(initial_logical, window, cx)
+        });
         iom_user_input.update(cx, |input, cx| input.set_value(initial_user, window, cx));
         iom_password_input.update(cx, |input, cx| {
             input.set_value(initial_password, window, cx)
+        });
+        iom_security_package_input.update(cx, |input, cx| {
+            input.set_value(initial_sec_pkg, window, cx)
+        });
+        iom_security_package_list_input.update(cx, |input, cx| {
+            input.set_value(initial_sec_list, window, cx)
+        });
+        iom_encryption_algorithm_input.update(cx, |input, cx| {
+            input.set_value(initial_enc_alg, window, cx)
         });
         let iom_host_sub = cx.subscribe_in(
             &iom_host_input,
@@ -2385,6 +2488,19 @@ impl IdeApp {
         );
         let iom_port_sub = cx.subscribe_in(
             &iom_port_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+        let iom_logical_sub = cx.subscribe_in(
+            &iom_logical_name_input,
             window,
             |this: &mut IdeApp,
              _input: &Entity<InputState>,
@@ -2422,12 +2538,54 @@ impl IdeApp {
                 }
             },
         );
+        let iom_sec_pkg_sub = cx.subscribe_in(
+            &iom_security_package_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+        let iom_sec_list_sub = cx.subscribe_in(
+            &iom_security_package_list_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
+        let iom_enc_alg_sub = cx.subscribe_in(
+            &iom_encryption_algorithm_input,
+            window,
+            |this: &mut IdeApp,
+             _input: &Entity<InputState>,
+             event: &InputEvent,
+             window: &mut Window,
+             cx: &mut Context<IdeApp>| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.iom_open {
+                    this.apply_iom_connect(window, cx);
+                }
+            },
+        );
 
         #[cfg(not(test))]
         let engine = EngineHandle::spawn();
         #[cfg(test)]
         let engine = EngineHandle::disconnected();
         let catalog_engine_tx = Arc::new(std::sync::RwLock::new(engine.command_sender()));
+        let snippets_path = crate::snippets::snippets_file();
+        let initial_snippets = crate::snippets::load_from(&snippets_path)
+            .unwrap_or_else(|_| crate::snippets::default_snippets());
 
         let mut this = Self {
             engine,
@@ -2527,16 +2685,29 @@ impl IdeApp {
             iom_error: None,
             iom_error_from_engine: false,
             iom_eg_profiles: Vec::new(),
+            iom_eg_metadata_profiles: Vec::new(),
             iom_eg_notice: None,
             iom_scan_seq: 0,
+            iom_mode: initial_mode,
+            iom_use_iwa: initial_use_iwa,
+            iom_use_ssl: initial_use_ssl,
+            iom_encryption_level: initial_enc_level,
             iom_host_input,
             iom_port_input,
+            iom_logical_name_input,
             iom_user_input,
             iom_password_input,
+            iom_security_package_input,
+            iom_security_package_list_input,
+            iom_encryption_algorithm_input,
             _iom_host_sub: iom_host_sub,
             _iom_port_sub: iom_port_sub,
+            _iom_logical_sub: iom_logical_sub,
             _iom_user_sub: iom_user_sub,
             _iom_password_sub: iom_password_sub,
+            _iom_sec_pkg_sub: iom_sec_pkg_sub,
+            _iom_sec_list_sub: iom_sec_list_sub,
+            _iom_enc_alg_sub: iom_enc_alg_sub,
             update_status: UpdateStatus::Idle,
             update_modal_open: false,
             update_check_seq: 0,
@@ -2548,6 +2719,14 @@ impl IdeApp {
             )),
             catalog_engine_tx,
             auto_preload_catalog: true,
+            iom_slow_disk_accel: persisted_iom.as_ref().map_or(true, |c| c.slow_disk_accel),
+            fast_ods_staging: persisted_iom.as_ref().is_some_and(|c| c.fast_ods_staging),
+            cached_libs: HashMap::new(),
+            sasfile_pins: HashSet::new(),
+            fast_cache_busy: false,
+            snippets: Arc::new(std::sync::RwLock::new(initial_snippets)),
+            snippets_path,
+            snippet_modal: None,
         };
         if let Some(e) = iom_config_error {
             this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
@@ -2663,7 +2842,10 @@ impl IdeApp {
                 self.clear_workspace_data(cx);
                 self.apply_libraries(libraries, cx);
                 if self.auto_preload_catalog {
-                    self.engine.load_completion_catalog();
+                    if self.iom_slow_disk_accel {
+                        self.engine.apply_io_tuning(true);
+                    }
+                    self.engine.load_completion_catalog(None);
                 }
                 if self.iom_connecting {
                     self.iom_connecting = false;
@@ -2852,6 +3034,20 @@ impl IdeApp {
                 self.summary = summary;
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
+                let prev_libs: HashSet<String> = self
+                    .libraries
+                    .iter()
+                    .map(|l| l.name.to_ascii_uppercase())
+                    .collect();
+                let mut incremental_libs: Vec<String> = vec!["WORK".to_string()];
+                if let Ok(ref list) = libraries {
+                    for lib in list {
+                        let up = lib.name.to_ascii_uppercase();
+                        if !prev_libs.contains(&up) && !incremental_libs.contains(&up) {
+                            incremental_libs.push(up);
+                        }
+                    }
+                }
                 self.apply_libraries(libraries, cx);
                 self.dataset_selection = DatasetSelection::default();
                 match datasets {
@@ -2859,6 +3055,10 @@ impl IdeApp {
                         if let Ok(mut cat) = self.dataset_catalog.write() {
                             for d in &datasets {
                                 cat.invalidate_dataset_columns(&d.lib, &d.name);
+                                let up = d.lib.to_ascii_uppercase();
+                                if !incremental_libs.contains(&up) {
+                                    incremental_libs.push(up);
+                                }
                             }
                         }
                         self.datasets = datasets;
@@ -2872,7 +3072,7 @@ impl IdeApp {
                     }
                 }
                 if self.auto_preload_catalog {
-                    self.engine.load_completion_catalog();
+                    self.engine.load_completion_catalog(Some(incremental_libs));
                 }
                 if !listing.trim().is_empty() {
                     self.listing_lines = listing
@@ -2967,7 +3167,7 @@ impl IdeApp {
                     let ok = result.is_ok();
                     self.apply_libraries(result, cx);
                     if ok && self.auto_preload_catalog {
-                        self.engine.load_completion_catalog();
+                        self.engine.load_completion_catalog(None);
                     }
                 }
             }
@@ -3012,6 +3212,45 @@ impl IdeApp {
                 }
                 return;
             }
+            EngineEvent::IoTuningApplied { enabled, result } => {
+                match result {
+                    Ok(()) => {
+                        self.status_detail = if enabled {
+                            "已启用慢盘 I/O 加速（bufsize=64k bufno=20 ibufsize=max ibufno=16）".into()
+                        } else {
+                            "已关闭慢盘 I/O 加速，恢复默认缓冲".into()
+                        };
+                    }
+                    Err(e) => {
+                        self.push_log_lines(
+                            LogKind::IdeWarning,
+                            &format!("[SASIDE] 慢盘 I/O 加速设置失败：{e}"),
+                        );
+                    }
+                }
+            }
+            EngineEvent::FastCacheStatus {
+                cached_libs,
+                sasfile_pins,
+                notice,
+            } => {
+                self.cached_libs = cached_libs
+                    .into_iter()
+                    .map(|s| (s.lib.to_ascii_uppercase(), s))
+                    .collect();
+                self.sasfile_pins = sasfile_pins.into_iter().collect();
+                self.fast_cache_busy = false;
+                match notice {
+                    Ok(msg) => {
+                        self.status_detail = msg.clone();
+                        self.push_log_lines(LogKind::Note, &format!("NOTE: [SASIDE] {msg}"));
+                    }
+                    Err(e) => {
+                        self.status_detail = e.clone();
+                        self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {e}"));
+                    }
+                }
+            }
             EngineEvent::DiffLoaded { seq, req, result } => {
                 let target = self.groups.iter().flat_map(|g| g.tabs.iter()).find_map(|t| {
                     match &t.content {
@@ -3048,6 +3287,9 @@ impl IdeApp {
         self.pending_rtf_checks.clear();
         self.fetching_output_file = None;
         self.converting_rtf_pdf = None;
+        self.cached_libs.clear();
+        self.sasfile_pins.clear();
+        self.fast_cache_busy = false;
         // 同名库（特别是 WORK）在新会话中可能完全不同。只移除数据集，保留编辑器及未保存内容。
         let mut empty_groups = Vec::new();
         for group in &mut self.groups {
@@ -3467,9 +3709,16 @@ impl IdeApp {
 
     fn new_editor(&self, text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
         let catalog = self.dataset_catalog.clone();
+        let snippets = self.snippets.clone();
         let tx_cell = self.catalog_engine_tx.clone();
         cx.new(|cx| {
-            let mut state = EditorState::new(window, cx).searchable(false).default_value(text.to_string());
+            let mut state = EditorState::new(window, cx)
+                .searchable(false)
+                .tab_size(input::TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .default_value(text.to_string());
             if sas {
                 let fetcher: crate::completion::CatalogFetcher = Arc::new(move |req| {
                     if let Ok(tx) = tx_cell.read() {
@@ -3485,7 +3734,7 @@ impl IdeApp {
                 state.set_highlighter_factory(sas_highlighter_factory(), cx);
                 let lsp = state.lsp_mut();
                 lsp.completion_provider = Some(std::rc::Rc::new(
-                    crate::completion::SasCompletionProvider::new(catalog, Some(fetcher)),
+                    crate::completion::SasCompletionProvider::new(catalog, snippets, Some(fetcher)),
                 ));
                 lsp.set_completion_highlighter(std::rc::Rc::new(
                     crate::completion::sas_completion_highlighter,
@@ -3599,7 +3848,7 @@ impl IdeApp {
 
     fn accepts_file_drop(&self) -> bool {
         self.theme_picker.is_none() && !self.search.replacing && !self.iom_open
-            && !self.picker_open && !self.save_project_open
+            && !self.picker_open && !self.save_project_open && self.snippet_modal.is_none()
     }
 
     // GPUI 0.3 的 FileDrop 不会切换键盘输入模式。此时窗口内松开也会被判为
@@ -3925,7 +4174,7 @@ impl IdeApp {
                 .spawn(async move {
                     let bytes = editor_save_bytes(&save_path, &saved_text, is_new_tab);
                     let write = std::fs::write(&save_path, bytes);
-                    let normalized = if write.is_ok() {
+                    let normalized = if write.is_ok() && is_new_tab {
                         workspace_file_path(&workspace_dir, save_path.clone())
                     } else {
                         save_path.clone()
@@ -3951,7 +4200,9 @@ impl IdeApp {
                             tab.path = Some(normalized);
                             tab.title = file_title(&path);
                         }
-                        this.refresh_files(cx);
+                        if is_new_tab {
+                            this.refresh_files(cx);
+                        }
                         this.status_detail = format!("已保存 {}", path.display());
                         this.maybe_reload_config_after_save(&path, cx);
                     }
@@ -4893,6 +5144,7 @@ impl IdeApp {
         self.iom_error = None;
         self.iom_error_from_engine = false;
         self.iom_eg_profiles.clear();
+        self.iom_eg_metadata_profiles.clear();
         self.iom_eg_notice = None;
         self.save_project_open = false;
         self.picker_open = false;
@@ -4914,6 +5166,7 @@ impl IdeApp {
         self.iom_scan_seq = self.iom_scan_seq.wrapping_add(1);
         let seq = self.iom_scan_seq;
         self.iom_eg_profiles.clear();
+        self.iom_eg_metadata_profiles.clear();
         self.iom_eg_notice = Some("正在扫描 SAS EG 配置...".to_string());
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -4924,26 +5177,45 @@ impl IdeApp {
                 }
                 let empty_notice = scan.empty_notice();
                 this.iom_eg_profiles = scan.iom_servers;
+                this.iom_eg_metadata_profiles = scan.metadata_profiles;
                 let host_empty = this.iom_host_input.read(cx).value().trim().is_empty();
-                if this.iom_eg_profiles.len() == 1 && (!only_if_host_empty || host_empty) {
+                let total = this.iom_eg_profiles.len() + this.iom_eg_metadata_profiles.len();
+                if this.iom_eg_profiles.len() == 1
+                    && this.iom_eg_metadata_profiles.is_empty()
+                    && (!only_if_host_empty || host_empty)
+                {
                     let profile = this.iom_eg_profiles[0].clone();
                     this.fill_iom_profile(&profile, window, cx);
-                    this.iom_eg_notice = Some(format!(
-                        "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
-                        profile.name, profile.host, profile.port
-                    ));
-                    this.iom_password_input
-                        .update(cx, |input, cx| input.focus(window, cx));
-                } else if this.iom_eg_profiles.is_empty() {
+                    this.iom_eg_notice = Some(if profile.use_iwa {
+                        format!(
+                            "已从 SAS EG 配置填入：{}（{}:{}，IWA）。",
+                            profile.name, profile.host, profile.port
+                        )
+                    } else {
+                        format!(
+                            "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
+                            profile.name, profile.host, profile.port
+                        )
+                    });
+                    if !profile.use_iwa {
+                        this.iom_password_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
+                } else if total == 0 {
                     this.iom_eg_notice = Some(empty_notice);
-                } else if this.iom_eg_profiles.len() == 1 {
-                    this.iom_eg_notice = Some(
-                        "发现 1 个 SAS EG 工作区服务器配置，点击下方条目填入。".to_string(),
-                    );
+                } else if this.iom_eg_profiles.is_empty()
+                    && !this.iom_eg_metadata_profiles.is_empty()
+                {
+                    this.iom_eg_notice = Some(format!(
+                        "发现 {} 个 SAS EG Metadata 服务器配置，点击下方条目填入（可自动带出 IWA / 加密配置）。",
+                        this.iom_eg_metadata_profiles.len()
+                    ));
                 } else {
                     this.iom_eg_notice = Some(format!(
-                        "发现 {} 个 SAS EG 工作区服务器配置，点击下方条目填入。",
-                        this.iom_eg_profiles.len()
+                        "发现 {} 个 SAS EG 服务器配置（直连 {} / Metadata {}），点击下方条目填入。",
+                        total,
+                        this.iom_eg_profiles.len(),
+                        this.iom_eg_metadata_profiles.len()
                     ));
                 }
                 cx.notify();
@@ -4961,8 +5233,77 @@ impl IdeApp {
         self.iom_error = None;
         self.iom_error_from_engine = false;
         self.iom_eg_profiles.clear();
+        self.iom_eg_metadata_profiles.clear();
         self.iom_eg_notice = None;
         self.focus_active_editor(window, cx);
+        cx.notify();
+    }
+
+    fn set_iom_mode(
+        &mut self,
+        mode: crate::iom_config::IomConnectionMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.iom_mode = mode;
+        let port = self.iom_port_input.read(cx).value().trim().to_string();
+        match mode {
+            crate::iom_config::IomConnectionMode::Direct => {
+                if port.is_empty() || port == "8561" {
+                    self.iom_port_input
+                        .update(cx, |i, cx| i.set_value("8591", window, cx));
+                }
+            }
+            crate::iom_config::IomConnectionMode::Metadata => {
+                if port.is_empty() || port == "8591" {
+                    self.iom_port_input
+                        .update(cx, |i, cx| i.set_value("8561", window, cx));
+                }
+                if self.iom_logical_name_input.read(cx).value().trim().is_empty() {
+                    self.iom_logical_name_input
+                        .update(cx, |i, cx| i.set_value("SASApp", window, cx));
+                }
+            }
+        }
+        self.iom_error = None;
+        cx.notify();
+    }
+
+    fn toggle_iom_iwa(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.iom_use_iwa = !self.iom_use_iwa;
+        if self.iom_use_iwa {
+            if self.iom_security_package_input.read(cx).value().trim().is_empty() {
+                self.iom_security_package_input
+                    .update(cx, |i, cx| i.set_value("Negotiate", window, cx));
+            }
+            if self
+                .iom_security_package_list_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty()
+            {
+                self.iom_security_package_list_input
+                    .update(cx, |i, cx| i.set_value("Kerberos,NTLM", window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_iom_encryption_level(&mut self, level: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let level = level.min(2);
+        self.iom_encryption_level = level;
+        if level > 0
+            && self
+                .iom_encryption_algorithm_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty()
+        {
+            self.iom_encryption_algorithm_input
+                .update(cx, |i, cx| i.set_value("AES", window, cx));
+        }
         cx.notify();
     }
 
@@ -4972,6 +5313,7 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.iom_mode = crate::iom_config::IomConnectionMode::Direct;
         self.iom_host_input.update(cx, |input, cx| {
             input.set_value(profile.host.clone(), window, cx)
         });
@@ -4981,8 +5323,76 @@ impl IdeApp {
         self.iom_user_input.update(cx, |input, cx| {
             input.set_value(profile.user.clone(), window, cx)
         });
+        self.iom_use_iwa = profile.use_iwa;
+        self.iom_use_ssl = profile.use_ssl;
+        self.iom_security_package_input.update(cx, |input, cx| {
+            input.set_value(profile.security_package.clone(), window, cx)
+        });
+        self.iom_security_package_list_input.update(cx, |input, cx| {
+            input.set_value(profile.security_package_list.clone(), window, cx)
+        });
+        self.iom_encryption_algorithm_input.update(cx, |input, cx| {
+            input.set_value(profile.encryption_algorithm.clone(), window, cx)
+        });
+        self.iom_encryption_level = profile.encryption_level.min(2);
         self.iom_error = None;
         self.iom_error_from_engine = false;
+    }
+
+    fn pick_eg_metadata_profile(
+        &mut self,
+        profile: &EgMetadataProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.iom_open || self.iom_connecting {
+            return;
+        }
+        self.iom_mode = crate::iom_config::IomConnectionMode::Metadata;
+        if let Some((host, port)) = profile.primary_host_port() {
+            self.iom_host_input
+                .update(cx, |input, cx| input.set_value(host, window, cx));
+            self.iom_port_input
+                .update(cx, |input, cx| input.set_value(port.to_string(), window, cx));
+        }
+        if self.iom_logical_name_input.read(cx).value().trim().is_empty() {
+            self.iom_logical_name_input
+                .update(cx, |input, cx| input.set_value("SASApp", window, cx));
+        }
+        self.iom_user_input
+            .update(cx, |input, cx| input.set_value(profile.user.clone(), window, cx));
+        self.iom_use_iwa = profile.use_iwa;
+        self.iom_use_ssl = profile.use_ssl;
+        self.iom_security_package_input.update(cx, |input, cx| {
+            input.set_value(profile.security_package.clone(), window, cx)
+        });
+        self.iom_security_package_list_input
+            .update(cx, |input, cx| {
+                input.set_value(profile.security_package_list.clone(), window, cx)
+            });
+        self.iom_encryption_algorithm_input
+            .update(cx, |input, cx| {
+                input.set_value(profile.encryption_algorithm.clone(), window, cx)
+            });
+        self.iom_encryption_level = profile.encryption_level.min(2);
+        self.iom_error = None;
+        self.iom_error_from_engine = false;
+        self.iom_eg_notice = Some(if profile.use_iwa {
+            format!(
+                "已填入 Metadata 配置：{}（IWA）。请确认逻辑服务器名与加密设置后点击连接。",
+                profile.name
+            )
+        } else {
+            format!(
+                "已填入 Metadata 配置：{}。请确认逻辑服务器名、加密设置并输入密码。",
+                profile.name
+            )
+        });
+        if !profile.use_iwa {
+            self.iom_password_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
     }
 
     fn reload_eg_iom_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5005,12 +5415,21 @@ impl IdeApp {
             return;
         }
         self.fill_iom_profile(profile, window, cx);
-        self.iom_eg_notice = Some(format!(
-            "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
-            profile.name, profile.host, profile.port
-        ));
-        self.iom_password_input
-            .update(cx, |input, cx| input.focus(window, cx));
+        self.iom_eg_notice = Some(if profile.use_iwa {
+            format!(
+                "已从 SAS EG 配置填入：{}（{}:{}，IWA）。",
+                profile.name, profile.host, profile.port
+            )
+        } else {
+            format!(
+                "已从 SAS EG 配置填入：{}（{}:{}）。密码未自动读取，请手动输入。",
+                profile.name, profile.host, profile.port
+            )
+        });
+        if !profile.use_iwa {
+            self.iom_password_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -5021,8 +5440,33 @@ impl IdeApp {
         self.iom_scan_seq = self.iom_scan_seq.wrapping_add(1);
         let host = self.iom_host_input.read(cx).value().trim().to_string();
         let port_raw = self.iom_port_input.read(cx).value().trim().to_string();
+        let logical_name = self.iom_logical_name_input.read(cx).value().trim().to_string();
         let user = self.iom_user_input.read(cx).value().trim().to_string();
         let password = self.iom_password_input.read(cx).value().to_string();
+        let sec_pkg = self
+            .iom_security_package_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let sec_list = self
+            .iom_security_package_list_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let mut enc_alg = self
+            .iom_encryption_algorithm_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if self.iom_encryption_level > 0 && enc_alg.is_empty() {
+            enc_alg = "AES".to_string();
+        }
+        if self.iom_encryption_level == 0 {
+            enc_alg.clear();
+        }
         if host.is_empty() {
             self.iom_error = Some("请输入服务器地址（主机名或 IP）".to_string());
             self.iom_error_from_engine = false;
@@ -5050,22 +5494,67 @@ impl IdeApp {
                 return;
             }
         };
-        let save_result = crate::iom_config::IomConfig::new(&host, port as u16, &user, &password)
-            .and_then(|cfg| crate::iom_config::save(&cfg));
-        if let Err(e) = save_result {
-            self.push_log_lines(
-                LogKind::IdeError,
-                &format!("[SASIDE] 保存 IOM 连接配置失败: {e}"),
-            );
-        }
+        let cfg_res = crate::iom_config::IomConfig::new(&host, port as u16, &user, &password)
+            .map(|cfg| {
+                cfg.with_io_options(self.iom_slow_disk_accel, self.fast_ods_staging)
+                    .with_security_options(
+                        self.iom_mode,
+                        &logical_name,
+                        self.iom_use_iwa,
+                        self.iom_use_ssl,
+                        &sec_pkg,
+                        &sec_list,
+                        &enc_alg,
+                        self.iom_encryption_level,
+                    )
+            });
+        let conn = match cfg_res {
+            Ok(cfg) => {
+                if !cfg!(test)
+                    && let Err(e) = crate::iom_config::save(&cfg)
+                {
+                    self.push_log_lines(
+                        LogKind::IdeError,
+                        &format!("[SASIDE] 保存 IOM 连接配置失败: {e}"),
+                    );
+                }
+                ConnectionConfig::from_iom_config(&cfg)
+            }
+            Err(e) => {
+                self.push_log_lines(
+                    LogKind::IdeError,
+                    &format!("[SASIDE] 生成 IOM 连接配置失败: {e}"),
+                );
+                let mut fallback = ConnectionConfig::iom(host.clone(), port, user, password);
+                fallback.use_metadata = self.iom_mode == crate::iom_config::IomConnectionMode::Metadata;
+                fallback.logical_name = logical_name.clone();
+                fallback.protocol = if self.iom_use_ssl { 3 } else { 2 };
+                fallback.use_iwa = self.iom_use_iwa;
+                fallback.security_package = sec_pkg;
+                fallback.security_package_list = sec_list;
+                fallback.encryption_algorithm = enc_alg;
+                fallback.encryption_level = i32::from(self.iom_encryption_level.min(2));
+                fallback
+            }
+        };
         self.iom_error = None;
         self.iom_error_from_engine = false;
         self.iom_eg_notice = None;
         self.iom_connecting = true;
         self.status = EngineStatus::Connecting;
-        self.status_detail = format!("正在连接 SAS IOM 工作区 {host}:{port}...");
-        self.engine
-            .connect(ConnectionConfig::iom(host, port, user, password));
+        self.status_detail = if conn.use_metadata {
+            format!(
+                "正在经由 Metadata Server {host}:{port} 连接 {}...",
+                if logical_name.is_empty() {
+                    "默认工作区"
+                } else {
+                    logical_name.as_str()
+                }
+            )
+        } else {
+            format!("正在连接 SAS IOM 工作区 {host}:{port}...")
+        };
+        self.engine.connect(conn);
         cx.notify();
     }
 
@@ -5553,7 +6042,9 @@ impl IdeApp {
     }
 
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.theme_picker.is_some() {
+        if self.snippet_modal.is_some() {
+            self.close_snippet_manager(window, cx);
+        } else if self.theme_picker.is_some() {
             self.close_theme_picker(window, cx);
         } else if self.iom_open {
             self.close_iom_connect_modal(window, cx);
@@ -5720,6 +6211,7 @@ impl IdeApp {
             || self.picker_open
             || self.save_project_open
             || self.search.replacing
+            || self.snippet_modal.is_some()
         {
             return;
         }
@@ -5760,6 +6252,768 @@ impl IdeApp {
         };
         editor.update(cx, |state, cx| state.focus(window, cx));
         window.dispatch_action(action, cx);
+    }
+
+    fn active_editor_selected_text(&self, cx: &App) -> Option<String> {
+        let editor = self.active_tab().and_then(Tab::editor)?;
+        let state = editor.read(cx);
+        let range = state.selected_range();
+        if range.is_empty() {
+            return None;
+        }
+        let text = state.value().to_string();
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            return None;
+        }
+        let selected = &text[start..end];
+        if selected.trim().is_empty() {
+            None
+        } else {
+            Some(selected.to_string())
+        }
+    }
+
+    fn try_expand_snippet_in_editor(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.snippet_modal.is_some()
+            || self.theme_picker.is_some()
+            || self.iom_open
+            || self.picker_open
+            || self.save_project_open
+            || self.update_modal_open
+        {
+            return false;
+        }
+        let (text, cursor) = {
+            let state = editor.read(cx);
+            if !state.focus_handle(cx).is_focused(window)
+                || !state.is_editable()
+                || state.is_composing()
+                || state.selections().len() > 1
+                || !state.selected_range().is_empty()
+            {
+                return false;
+            }
+            (state.value().to_string(), state.selected_range().end)
+        };
+        let expansion = self
+            .snippets
+            .read()
+            .ok()
+            .and_then(|list| crate::snippets::match_snippet_at_cursor(&text, cursor, &list));
+        let Some(exp) = expansion else {
+            return false;
+        };
+        editor.update(cx, |state, cx| {
+            state.dismiss_completion_overlay(cx);
+            state.set_selected_range(exp.replace_range, cx);
+            state.replace(exp.replacement, window, cx);
+            state.set_selected_range(exp.caret_offset..exp.caret_offset, cx);
+            state.dismiss_completion_overlay(cx);
+        });
+        true
+    }
+
+    fn open_add_snippet_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.active_editor_selected_text(cx) {
+            let normalized = crate::snippets::normalize_selected_code(&selected);
+            self.open_snippet_manager(Some(normalized), window, cx);
+        } else {
+            self.status_detail = "请先在编辑器中选中代码，再添加到代码片段".to_string();
+            self.open_snippet_manager(None, window, cx);
+        }
+    }
+
+    fn open_snippet_manager(
+        &mut self,
+        prefill_body: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_focus = window.focused(cx);
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索指令或说明…"));
+        let trigger_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 sql、my_rpt"));
+        let desc_input = cx.new(|cx| InputState::new(window, cx).placeholder("可选说明，例如：PROC SQL 查询模板"));
+        let body_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .searchable(false)
+                .tab_size(input::TabSize {
+                    tab_size: 4,
+                    hard_tabs: false,
+                })
+                .language("sas");
+            state.set_highlighter_factory(sas_highlighter_factory(), cx);
+            state
+        });
+
+        let filter_sub = cx.subscribe(&filter_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.snippet_modal.is_some() {
+                cx.notify();
+            }
+        });
+        let trigger_sub = cx.subscribe_in(&trigger_input, window, |this, _, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    if let Some(modal) = this.snippet_modal.as_mut() {
+                        modal.error = None;
+                        modal.notice = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let body_empty = this
+                        .snippet_modal
+                        .as_ref()
+                        .is_none_or(|m| m.body_editor.read(cx).value().trim().is_empty());
+                    if body_empty {
+                        if let Some(modal) = this.snippet_modal.as_ref() {
+                            modal.body_editor.update(cx, |e, cx| e.focus(window, cx));
+                        }
+                    } else {
+                        this.save_snippet_in_modal(window, cx);
+                    }
+                }
+                _ => {}
+            }
+        });
+        let desc_sub = cx.subscribe(&desc_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(modal) = this.snippet_modal.as_mut()
+            {
+                modal.notice = None;
+                cx.notify();
+            }
+        });
+        let body_sub = cx.subscribe(&body_editor, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(modal) = this.snippet_modal.as_mut()
+            {
+                modal.error = None;
+                modal.notice = None;
+                cx.notify();
+            }
+        });
+
+        let (editing_index, init_trigger, init_desc, init_body) = if let Some(body) = prefill_body {
+            (None, String::new(), String::new(), body)
+        } else if let Ok(list) = self.snippets.read()
+            && let Some(first) = list.first()
+        {
+            (
+                Some(0),
+                first.trigger.clone(),
+                first.description.clone(),
+                first.body.clone(),
+            )
+        } else {
+            (None, String::new(), String::new(), String::new())
+        };
+
+        trigger_input.update(cx, |input, cx| input.set_value(init_trigger, window, cx));
+        desc_input.update(cx, |input, cx| input.set_value(init_desc, window, cx));
+        body_editor.update(cx, |editor, cx| editor.set_value(init_body, window, cx));
+        trigger_input.update(cx, |input, cx| input.focus(window, cx));
+
+        self.snippet_modal = Some(SnippetModalState {
+            editing_index,
+            filter_input,
+            trigger_input,
+            desc_input,
+            body_editor,
+            error: None,
+            notice: None,
+            previous_focus,
+            _subscriptions: vec![filter_sub, trigger_sub, desc_sub, body_sub],
+        });
+        cx.notify();
+    }
+
+    fn select_snippet_in_modal(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.snippets.read().ok().and_then(|l| l.get(index).cloned()) else {
+            return;
+        };
+        if let Some(modal) = self.snippet_modal.as_mut() {
+            modal.editing_index = Some(index);
+            modal.error = None;
+            modal.notice = None;
+            modal
+                .trigger_input
+                .update(cx, |i, cx| i.set_value(item.trigger, window, cx));
+            modal
+                .desc_input
+                .update(cx, |i, cx| i.set_value(item.description, window, cx));
+            modal
+                .body_editor
+                .update(cx, |e, cx| e.set_value(item.body, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn start_new_snippet_in_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.snippet_modal.as_mut() {
+            modal.editing_index = None;
+            modal.error = None;
+            modal.notice = None;
+            modal
+                .trigger_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            modal
+                .desc_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            modal
+                .body_editor
+                .update(cx, |e, cx| e.set_value("", window, cx));
+            modal.trigger_input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn save_snippet_in_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (editing_index, trigger_raw, desc_raw, body_raw) = {
+            let Some(modal) = self.snippet_modal.as_ref() else {
+                return;
+            };
+            (
+                modal.editing_index,
+                modal.trigger_input.read(cx).value().to_string(),
+                modal.desc_input.read(cx).value().to_string(),
+                modal
+                    .body_editor
+                    .read(cx)
+                    .value()
+                    .to_string()
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            )
+        };
+
+        let mut next = match self.snippets.read() {
+            Ok(list) => list.clone(),
+            Err(_) => {
+                if let Some(modal) = self.snippet_modal.as_mut() {
+                    modal.error = Some("代码片段列表状态异常".into());
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let normalized_trigger =
+            match crate::snippets::validate_snippet(&next, editing_index, &trigger_raw, &body_raw) {
+                Ok(t) => t,
+                Err(err) => {
+                    if let Some(modal) = self.snippet_modal.as_mut() {
+                        modal.error = Some(err);
+                        modal.notice = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+            };
+
+        let entry = crate::snippets::CodeSnippet {
+            trigger: normalized_trigger.clone(),
+            description: desc_raw.trim().to_string(),
+            body: body_raw,
+        };
+        let saved_index = match editing_index {
+            Some(idx) if idx < next.len() => {
+                next[idx] = entry;
+                idx
+            }
+            _ => {
+                next.push(entry);
+                next.len() - 1
+            }
+        };
+
+        if let Err(err) = crate::snippets::save_to(&self.snippets_path, &next) {
+            if let Some(modal) = self.snippet_modal.as_mut() {
+                modal.error = Some(err);
+                modal.notice = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Ok(mut list) = self.snippets.write() {
+            *list = next;
+        }
+        if let Some(modal) = self.snippet_modal.as_mut() {
+            modal.editing_index = Some(saved_index);
+            modal.error = None;
+            modal.notice = Some(format!("已保存代码片段 \"{normalized_trigger}\""));
+            modal
+                .trigger_input
+                .update(cx, |i, cx| i.set_value(normalized_trigger.clone(), window, cx));
+        }
+        self.status_detail = format!("已保存代码片段 \"{normalized_trigger}\"");
+        cx.notify();
+    }
+
+    fn delete_snippet_in_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.snippet_modal.as_ref().and_then(|m| m.editing_index) else {
+            return;
+        };
+        let mut next = match self.snippets.read() {
+            Ok(list) => list.clone(),
+            Err(_) => return,
+        };
+        if idx >= next.len() {
+            return;
+        }
+        let removed = next.remove(idx);
+        if let Err(err) = crate::snippets::save_to(&self.snippets_path, &next) {
+            if let Some(modal) = self.snippet_modal.as_mut() {
+                modal.error = Some(err);
+                modal.notice = None;
+            }
+            cx.notify();
+            return;
+        }
+        let next_sel = if next.is_empty() {
+            None
+        } else {
+            Some(idx.min(next.len() - 1))
+        };
+        let next_item = next_sel.and_then(|i| next.get(i).cloned());
+        if let Ok(mut list) = self.snippets.write() {
+            *list = next;
+        }
+        if let Some(modal) = self.snippet_modal.as_mut() {
+            modal.editing_index = next_sel;
+            modal.error = None;
+            modal.notice = Some(format!("已删除代码片段 \"{}\"", removed.trigger));
+            if let Some(item) = next_item {
+                modal
+                    .trigger_input
+                    .update(cx, |i, cx| i.set_value(item.trigger, window, cx));
+                modal
+                    .desc_input
+                    .update(cx, |i, cx| i.set_value(item.description, window, cx));
+                modal
+                    .body_editor
+                    .update(cx, |e, cx| e.set_value(item.body, window, cx));
+            } else {
+                modal
+                    .trigger_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                modal
+                    .desc_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                modal
+                    .body_editor
+                    .update(cx, |e, cx| e.set_value("", window, cx));
+            }
+        }
+        self.status_detail = format!("已删除代码片段 \"{}\"", removed.trigger);
+        cx.notify();
+    }
+
+    fn close_snippet_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.snippet_modal.take() else {
+            return;
+        };
+        if let Some(focus) = modal.previous_focus {
+            focus.focus(window, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_snippet_modal(
+        &self,
+        entity: &Entity<IdeApp>,
+        cx: &Context<IdeApp>,
+    ) -> AnyElement {
+        let Some(modal) = self.snippet_modal.as_ref() else {
+            return div().into_any_element();
+        };
+        let all_snippets = self
+            .snippets
+            .read()
+            .map(|l| l.clone())
+            .unwrap_or_default();
+        let filter_lower = modal.filter_input.read(cx).value().trim().to_ascii_lowercase();
+        let filtered: Vec<(usize, crate::snippets::CodeSnippet)> = all_snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                filter_lower.is_empty()
+                    || s.trigger.to_ascii_lowercase().contains(&filter_lower)
+                    || s.description.to_ascii_lowercase().contains(&filter_lower)
+            })
+            .map(|(i, s)| (i, s.clone()))
+            .collect();
+
+        let live_trigger = modal.trigger_input.read(cx).value().trim().to_string();
+        let live_conflict = !live_trigger.is_empty()
+            && all_snippets.iter().enumerate().any(|(idx, s)| {
+                Some(idx) != modal.editing_index && s.trigger.eq_ignore_ascii_case(&live_trigger)
+            });
+
+        let editing_existing = modal.editing_index.is_some();
+        let total_count = all_snippets.len();
+        let close_bg = entity.clone();
+        let close_x = entity.clone();
+        let close_btn = entity.clone();
+        let new_btn = entity.clone();
+        let save_btn = entity.clone();
+        let delete_btn = entity.clone();
+        let mono = cx.theme().mono_font_family.clone();
+
+        let list_rows: Vec<AnyElement> = if filtered.is_empty() {
+            vec![
+                div()
+                    .px_2()
+                    .py_3()
+                    .text_size(px(12.))
+                    .text_color(hsla(MUTED_DIM))
+                    .child(if all_snippets.is_empty() {
+                        "暂无代码片段，点击下方新建"
+                    } else {
+                        "没有匹配的代码片段"
+                    })
+                    .into_any_element(),
+            ]
+        } else {
+            filtered
+                .into_iter()
+                .map(|(idx, item)| {
+                    let selected = modal.editing_index == Some(idx);
+                    let app = entity.clone();
+                    let preview = if !item.description.is_empty() {
+                        item.description.clone()
+                    } else {
+                        item.body.lines().next().unwrap_or("").trim().to_string()
+                    };
+                    v_flex()
+                        .id(("snippet-row", idx))
+                        .test_support()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_0p5()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .bg(hsla(if selected { SELECTED_BG } else { CHROME_BG }))
+                        .hover(|s| s.bg(hsla(if selected { SELECTED_BG } else { HOVER_BG })))
+                        .on_click(move |_, window, cx| {
+                            app.update(cx, |this, cx| {
+                                this.select_snippet_in_modal(idx, window, cx)
+                            });
+                        })
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(if selected { FG_BRIGHT } else { INFO_FG }))
+                                .truncate()
+                                .child(item.trigger),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(hsla(MUTED))
+                                .truncate()
+                                .child(preview),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        let error_box: Option<AnyElement> = modal.error.as_ref().map(|msg| {
+            div()
+                .id("snippet-modal-error")
+                .test_support()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(4.))
+                .bg(hsla(ERROR_BG))
+                .border_1()
+                .border_color(hsla(ERROR_FG))
+                .text_size(px(11.5))
+                .text_color(hsla(ERROR_FG))
+                .child(msg.clone())
+                .into_any_element()
+        });
+        let notice_box: Option<AnyElement> = modal.notice.as_ref().map(|msg| {
+            div()
+                .id("snippet-modal-notice")
+                .test_support()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(4.))
+                .bg(hsla(INFO_BG))
+                .border_1()
+                .border_color(hsla(INFO_FG))
+                .text_size(px(11.5))
+                .text_color(hsla(LINK))
+                .child(msg.clone())
+                .into_any_element()
+        });
+
+        div()
+            .id("snippet-modal-backdrop")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, window, cx| {
+                close_bg.update(cx, |this, cx| this.close_snippet_manager(window, cx));
+            })
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                this.close_snippet_manager(window, cx);
+            }))
+            .on_action(|_: &RunSelection, _, _| {})
+            .on_action(|_: &SaveFile, _, _| {})
+            .on_action(|_: &CommentLines, _, _| {})
+            .on_action(|_: &UncommentLines, _, _| {})
+            .on_action(|_: &NewFile, _, _| {})
+            .on_action(|_: &OpenFile, _, _| {})
+            .on_action(|_: &GoToLine, _, _| {})
+            .on_action(|_: &EditorFind, _, _| {})
+            .on_action(|_: &EditorReplace, _, _| {})
+            .on_action(|_: &WorkspaceFind, _, _| {})
+            .on_action(|_: &WorkspaceReplace, _, _| {})
+            .on_action(|_: &SelectColorTheme, _, _| {})
+            .on_action(|_: &AddSelectionToSnippet, _, _| {})
+            .on_action(|_: &OpenSnippetManager, _, _| {})
+            .child(
+                v_flex()
+                    .id("snippet-modal")
+                    .test_support()
+                    .w(px(760.))
+                    .h(px(500.))
+                    .p(px(16.))
+                    .gap_3()
+                    .rounded(px(8.))
+                    .bg(hsla(SURFACE))
+                    .border_1()
+                    .border_color(hsla(STRONG_BORDER))
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(FG_BRIGHT))
+                                    .child(if editing_existing {
+                                        "代码片段管理"
+                                    } else {
+                                        "添加 / 管理代码片段"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(hsla(BORDER))
+                                    .text_size(px(11.))
+                                    .text_color(hsla(MUTED))
+                                    .child(format!("{total_count} 条")),
+                            )
+                            .child(div().flex_1())
+                            .child(icon_action(
+                                "snippet-modal-close",
+                                svg_icon(ICON_CLOSE, 14., hsla(MUTED)),
+                                24.,
+                                14.,
+                                hsla(MUTED),
+                                hsla(HOVER_BG),
+                                move |_, window, cx| {
+                                    close_x.update(cx, |this, cx| {
+                                        this.close_snippet_manager(window, cx)
+                                    });
+                                },
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .w(px(230.))
+                                    .h_full()
+                                    .flex_none()
+                                    .gap_2()
+                                    .p(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(hsla(CHROME_BG))
+                                    .border_1()
+                                    .border_color(hsla(BORDER))
+                                    .child(Input::new(&modal.filter_input).small().w_full())
+                                    .child(
+                                        v_flex()
+                                            .id("snippet-list")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .gap_1()
+                                            .overflow_y_scroll()
+                                            .children(list_rows),
+                                    )
+                                    .child(
+                                        Button::new("snippet-new-btn")
+                                            .small()
+                                            .w_full()
+                                            .label("+ 新建片段")
+                                            .on_click(move |_, window, cx| {
+                                                new_btn.update(cx, |this, cx| {
+                                                    this.start_new_snippet_in_modal(window, cx)
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .gap_2()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(hsla(MUTED))
+                                                            .child("快捷指令（唯一，输入后按 Tab 注入）"),
+                                                    )
+                                                    .when(live_conflict, |this| {
+                                                        this.child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(hsla(ERROR_FG))
+                                                                .child("指令已存在"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .rounded(px(4.))
+                                                    .when(live_conflict, |this| {
+                                                        this.border_1().border_color(hsla(ERROR_FG))
+                                                    })
+                                                    .child(
+                                                        Input::new(&modal.trigger_input)
+                                                            .small()
+                                                            .w_full(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(hsla(MUTED))
+                                                    .child("说明（可选）"),
+                                            )
+                                            .child(Input::new(&modal.desc_input).small().w_full()),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(hsla(MUTED))
+                                                    .child("代码内容（可用 $0 标记展开后的光标位置，多行自动对齐当前缩进）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(hsla(BORDER))
+                                                    .bg(hsla(EDITOR_BG))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        Editor::new(&modal.body_editor)
+                                                            .bordered(false)
+                                                            .appearance(true)
+                                                            .h(relative(1.0)),
+                                                    ),
+                                            ),
+                                    )
+                                    .children(error_box)
+                                    .children(notice_box)
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .pt_1()
+                                            .when(editing_existing, |this| {
+                                                this.child(
+                                                    Button::new("snippet-delete-btn")
+                                                        .small()
+                                                        .danger()
+                                                        .label("删除")
+                                                        .on_click(move |_, window, cx| {
+                                                            delete_btn.update(cx, |this, cx| {
+                                                                this.delete_snippet_in_modal(
+                                                                    window, cx,
+                                                                )
+                                                            });
+                                                        }),
+                                                )
+                                            })
+                                            .child(div().flex_1())
+                                            .child(
+                                                Button::new("snippet-close-btn")
+                                                    .small()
+                                                    .ghost()
+                                                    .label("关闭")
+                                                    .on_click(move |_, window, cx| {
+                                                        close_btn.update(cx, |this, cx| {
+                                                            this.close_snippet_manager(window, cx)
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("snippet-save-btn")
+                                                    .small()
+                                                    .primary()
+                                                    .label("保存")
+                                                    .on_click(move |_, window, cx| {
+                                                        save_btn.update(cx, |this, cx| {
+                                                            this.save_snippet_in_modal(window, cx)
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn focused_target(&self, window: &Window, cx: &App) -> Option<FindTarget> {
@@ -6637,10 +7891,76 @@ impl IdeApp {
                 &format!("[SASIDE 注解] 第 {} 行: {}", d.line, d.message),
             );
         }
-        if debug {
-            self.engine.submit_debug(&expanded.code);
+        let code_to_submit = if self.fast_ods_staging {
+            crate::sas::fast_io::stage_ods_outputs(&expanded.code).code
         } else {
-            self.engine.submit(expanded.code);
+            expanded.code
+        };
+        if debug {
+            self.engine.submit_debug(&code_to_submit);
+        } else {
+            self.engine.submit(code_to_submit);
+        }
+        cx.notify();
+    }
+
+    fn persist_iom_io_options(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        if let Ok(mut cfg) = crate::iom_config::load() {
+            cfg.slow_disk_accel = self.iom_slow_disk_accel;
+            cfg.fast_ods_staging = self.fast_ods_staging;
+            if let Err(e) = crate::iom_config::save(&cfg) {
+                self.push_log_lines(
+                    LogKind::IdeWarning,
+                    &format!("[SASIDE] 保存 IOM 加速选项失败: {e}"),
+                );
+            }
+        }
+    }
+
+    fn toggle_slow_disk_accel(&mut self, cx: &mut Context<Self>) {
+        self.iom_slow_disk_accel = !self.iom_slow_disk_accel;
+        self.persist_iom_io_options();
+        self.engine.apply_io_tuning(self.iom_slow_disk_accel);
+        cx.notify();
+    }
+
+    fn toggle_fast_ods_staging(&mut self, cx: &mut Context<Self>) {
+        self.fast_ods_staging = !self.fast_ods_staging;
+        self.persist_iom_io_options();
+        self.status_detail = if self.fast_ods_staging {
+            "已开启 ODS 高速暂存（输出先写服务器 WORK 目录再 fcopy 回传）".into()
+        } else {
+            "已关闭 ODS 高速暂存".into()
+        };
+        cx.notify();
+    }
+
+    fn warm_current_program_inputs(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_tab().filter(|t| t.is_sas()).and_then(Tab::editor) else {
+            self.status_detail = "请先打开一个 SAS 程序标签页".into();
+            cx.notify();
+            return;
+        };
+        let code = editor.read(cx).value().to_string();
+        let inputs = crate::sas::fast_io::extract_readonly_input_tables(&code);
+        if inputs.is_empty() {
+            self.status_detail = "当前程序未检测到可缓存的只读外部输入表".into();
+            self.push_log_lines(
+                LogKind::Note,
+                "NOTE: [SASIDE] 当前程序未检测到可缓存的只读外部输入表（仅缓存非 WORK/SASHELP 且不被写入的库）。",
+            );
+            cx.notify();
+            return;
+        }
+        let lib_count = inputs.len();
+        let tbl_count: usize = inputs.iter().map(|(_, t)| t.len()).sum();
+        self.fast_cache_busy = true;
+        self.status_detail = format!("正在预热 {lib_count} 个库共 {tbl_count} 张输入表到服务器高速盘...");
+        for (lib, tables) in inputs {
+            self.engine.cache_library(&lib, Some(tables), false);
         }
         cx.notify();
     }
@@ -7138,6 +8458,7 @@ impl IdeApp {
         let edit_menu = move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
             let from_log = e.update(cx, |app, _| std::mem::take(&mut app.edit_menu_log));
             let log = panel_on_log && (!has_editor || from_log);
+            let has_selection = e.read(cx).active_editor_selected_text(cx).is_some();
             menu.item(
                 menu_item(&e, "撤销", |this, w, cx| {
                     this.editor_command(Box::new(input::Undo), w, cx)
@@ -7233,9 +8554,26 @@ impl IdeApp {
                 .action(Box::new(GoToLine))
                 .disabled(!has_editor && !log),
             )
+            .separator()
+            .item(
+                menu_item(&e, "添加到代码片段…", |this, w, cx| {
+                    this.open_add_snippet_from_selection(w, cx)
+                })
+                .action(Box::new(AddSelectionToSnippet))
+                .disabled(!has_selection),
+            )
+            .item(
+                menu_item(&e, "管理代码片段…", |this, w, cx| {
+                    this.open_snippet_manager(None, w, cx)
+                })
+                .action(Box::new(OpenSnippetManager)),
+            )
         };
 
         let e = entity.clone();
+        let slow_disk_accel = self.iom_slow_disk_accel;
+        let fast_ods_staging = self.fast_ods_staging;
+        let has_fast_cache = !self.cached_libs.is_empty() || !self.sasfile_pins.is_empty();
         let run_menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             menu.item(
                 menu_item(&e, "运行全部 SAS 程序", |this, w, cx| {
@@ -7257,6 +8595,39 @@ impl IdeApp {
             .item(menu_item(&e, "SAS IOM 连接配置…", |this, w, cx| {
                 this.open_iom_connect_modal(w, cx)
             }))
+            .separator()
+            .item(menu_item(
+                &e,
+                if slow_disk_accel {
+                    "✓ 慢盘 I/O 加速（大缓冲）"
+                } else {
+                    "慢盘 I/O 加速（大缓冲）"
+                },
+                |this, _, cx| this.toggle_slow_disk_accel(cx),
+            ))
+            .item(menu_item(
+                &e,
+                if fast_ods_staging {
+                    "✓ ODS 输出高速暂存回传"
+                } else {
+                    "ODS 输出高速暂存回传"
+                },
+                |this, _, cx| this.toggle_fast_ods_staging(cx),
+            ))
+            .item(
+                menu_item(&e, "预热当前程序输入表到服务器高速盘", |this, _, cx| {
+                    this.warm_current_program_inputs(cx)
+                })
+                .disabled(!can_run),
+            )
+            .item(
+                menu_item(&e, "清除全部服务器高速缓存", |this, _, cx| {
+                    this.fast_cache_busy = true;
+                    this.engine.clear_all_fast_cache();
+                    cx.notify();
+                })
+                .disabled(!has_fast_cache),
+            )
             .separator()
             .item(
                 menu_item(&e, "停止运行", |this, w, cx| this.cancel_run(w, cx))
@@ -7496,6 +8867,9 @@ impl IdeApp {
             theme_menu_button(button, entity).dropdown_menu(move |menu, _, _| {
                 menu.item(theme_menu_item(&app))
                     .item(menu_item(&app, "快捷键说明", |this, _, cx| this.show_shortcuts(cx)))
+                    .item(menu_item(&app, "代码片段管理…", |this, w, cx| {
+                        this.open_snippet_manager(None, w, cx)
+                    }))
             })
         };
 
@@ -7545,7 +8919,7 @@ impl IdeApp {
         uniform_list(
             "library-tree",
             count,
-            cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let mut items: Vec<AnyElement> = Vec::with_capacity(range.len());
                 for ix in range {
                     let Some(row) = rows.get(ix) else { continue };
@@ -7553,46 +8927,119 @@ impl IdeApp {
                         LibraryRow::Library { name, expanded } => {
                             let app = tree_app.clone();
                             let lib_name = name.clone();
-                            items.push(
-                                h_flex()
-                                    .id(("library-row", ix))
-                                    .test_support()
-                                    .h(px(24.))
-                                    .pl(px(6.))
-                                    .pr(px(8.))
-                                    .gap_1()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(hsla(HOVER_BG)))
-                                    .on_click(move |_, _, cx| {
-                                        let lib_name = lib_name.clone();
-                                        app.update(cx, |this, cx| {
-                                            this.toggle_library(&lib_name, cx)
-                                        });
-                                    })
-                                    .child(svg_icon(
-                                        if *expanded {
-                                            ICON_CHEVRON_DOWN
+                            let lib_up = name.to_ascii_uppercase();
+                            let is_sys = matches!(lib_up.as_str(), "WORK" | "SASHELP" | "SASUSER")
+                                || lib_up.starts_with("MAPS");
+                            let cache_state = this.cached_libs.get(&lib_up).cloned();
+                            let menu_app = tree_app.clone();
+                            let menu_lib = lib_up.clone();
+                            let mut el = h_flex()
+                                .id(("library-row", ix))
+                                .test_support()
+                                .h(px(24.))
+                                .pl(px(6.))
+                                .pr(px(8.))
+                                .gap_1()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(HOVER_BG)))
+                                .on_click(move |_, _, cx| {
+                                    let lib_name = lib_name.clone();
+                                    app.update(cx, |this, cx| {
+                                        this.toggle_library(&lib_name, cx)
+                                    });
+                                })
+                                .child(svg_icon(
+                                    if *expanded {
+                                        ICON_CHEVRON_DOWN
+                                    } else {
+                                        ICON_CHEVRON_RIGHT
+                                    },
+                                    16.,
+                                    hsla(MUTED),
+                                ))
+                                .child(library_icon(name, 16.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .text_color(hsla(FG))
+                                        .child(name.clone()),
+                                );
+                            if let Some(st) = cache_state.as_ref() {
+                                el = el.child(
+                                    div()
+                                        .flex_none()
+                                        .rounded(px(3.))
+                                        .px(px(4.))
+                                        .text_size(px(10.))
+                                        .text_color(hsla(INFO_FG))
+                                        .bg(hsla(INFO_BG))
+                                        .child(if st.full_cached {
+                                            format!("缓存 {}", st.cached_tables)
                                         } else {
-                                            ICON_CHEVRON_RIGHT
-                                        },
-                                        16.,
-                                        hsla(MUTED),
-                                    ))
-                                    .child(library_icon(name, 16.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(hsla(FG))
-                                            .child(name.clone()),
-                                    )
-                                    .into_any_element(),
-                            );
+                                            format!("部分缓存 {}", st.cached_tables)
+                                        }),
+                                );
+                            }
+                            if !is_sys {
+                                let has_cache = cache_state.is_some();
+                                let el = el.context_menu(move |menu, _, _| {
+                                    let lib_c = menu_lib.clone();
+                                    let lib_r = menu_lib.clone();
+                                    let lib_x = menu_lib.clone();
+                                    let menu = menu
+                                        .item(menu_item(
+                                            &menu_app,
+                                            if has_cache {
+                                                "刷新全库高速盘缓存"
+                                            } else {
+                                                "缓存整个库到服务器高速盘"
+                                            },
+                                            move |this, _, cx| {
+                                                this.fast_cache_busy = true;
+                                                this.engine.cache_library(&lib_c, None, has_cache);
+                                                cx.notify();
+                                            },
+                                        ));
+                                    if has_cache {
+                                        menu.item(menu_item(
+                                            &menu_app,
+                                            "恢复原始路径（清除缓存）",
+                                            move |this, _, cx| {
+                                                this.fast_cache_busy = true;
+                                                this.engine.restore_library(&lib_x);
+                                                cx.notify();
+                                            },
+                                        ))
+                                    } else {
+                                        menu.item(menu_item(
+                                            &menu_app,
+                                            "刷新逻辑库成员",
+                                            move |this, _, cx| {
+                                                let members = LibMembers::request(&this.engine, &lib_r);
+                                                this.library_members.insert(lib_r.clone(), members);
+                                                cx.notify();
+                                            },
+                                        ))
+                                    }
+                                });
+                                items.push(el.into_any_element());
+                            } else {
+                                items.push(el.into_any_element());
+                            }
                         }
                         LibraryRow::Dataset { info } => {
                             let app = tree_app.clone();
                             let ds = info.clone();
                             let ds_click = info.clone();
+                            let pin_key = (info.lib.to_ascii_uppercase(), info.name.to_ascii_uppercase());
+                            let pinned = this.sasfile_pins.contains(&pin_key);
+                            let menu_app = tree_app.clone();
+                            let pin_lib = pin_key.0.clone();
+                            let pin_name = pin_key.1.clone();
                             items.push(
                                 h_flex()
                                     .id(("library-dataset-row", ix))
@@ -7610,6 +9057,23 @@ impl IdeApp {
                                             this.open_dataset(ds, window, cx)
                                         });
                                     })
+                                    .context_menu(move |menu, _, _| {
+                                        let lib = pin_lib.clone();
+                                        let name = pin_name.clone();
+                                        menu.item(menu_item(
+                                            &menu_app,
+                                            if pinned {
+                                                "释放服务器内存 (SASFILE CLOSE)"
+                                            } else {
+                                                "常驻服务器内存 (SASFILE LOAD)"
+                                            },
+                                            move |this, _, cx| {
+                                                this.fast_cache_busy = true;
+                                                this.engine.sasfile_pin(&lib, &name, !pinned);
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
                                     .child(dataset_icon(14.))
                                     .child(
                                         div()
@@ -7621,6 +9085,18 @@ impl IdeApp {
                                             .text_color(hsla(FG))
                                             .child(ds.name.clone()),
                                     )
+                                    .when(pinned, |s| {
+                                        s.child(
+                                            div()
+                                                .flex_none()
+                                                .rounded(px(3.))
+                                                .px(px(4.))
+                                                .text_size(px(10.))
+                                                .text_color(hsla(SUCCESS_FG))
+                                                .bg(hsla(INFO_BG))
+                                                .child("内存"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_none()
@@ -7952,6 +9428,8 @@ impl IdeApp {
                     .on_action(|_: &SaveFile, _, _| {})
                     .on_action(|_: &CommentLines, _, _| {})
                     .on_action(|_: &UncommentLines, _, _| {})
+                    .on_action(|_: &AddSelectionToSnippet, _, _| {})
+                    .on_action(|_: &OpenSnippetManager, _, _| {})
                     .child(if edit.folder { svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)) } else { file_icon(15.) })
                     .child(div().flex_1().min_w_0().h(px(22.)).bg(hsla(INPUT_BG)).border_1()
                         .border_color(hsla(if edit.error.is_some() { ERROR_FG } else { ACCENT }))
@@ -8500,10 +9978,10 @@ impl IdeApp {
                 let app = entity.clone();
                 icon_action(
                     format!("tab-bar-debug-{gid}"),
-                    svg_icon(ICON_DEBUG, 16., hsla(INFO_FG)),
+                    svg_icon(ICON_DEBUG, 16., hsla(SUCCESS_FG)),
                     26.,
                     16.,
-                    hsla(INFO_FG),
+                    hsla(SUCCESS_FG),
                     hsla(HOVER_BG),
                     move |_, _, cx| app.update(cx, |this, cx| this.submit_selection(true, cx)),
                 ).test_support().tooltip(|w, cx| {
@@ -9212,64 +10690,128 @@ impl IdeApp {
                 )
                 .into_any_element()
         });
-        let profiles_list: Option<AnyElement> = if self.iom_eg_profiles.is_empty() {
-            None
-        } else {
-            let rows = self
-                .iom_eg_profiles
-                .iter()
-                .enumerate()
-                .map(|(idx, profile)| {
+        let profiles_list: Option<AnyElement> =
+            if self.iom_eg_profiles.is_empty() && self.iom_eg_metadata_profiles.is_empty() {
+                None
+            } else {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for (idx, profile) in self.iom_eg_profiles.iter().enumerate() {
                     let profile_for_click = profile.clone();
                     let pick_app = entity.clone();
-                    let user_part = if profile.user.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  ·  {}", profile.user)
-                    };
-                    h_flex()
-                        .id(("iom-eg-profile", idx))
+                    let mut meta_parts = vec![format!("{}:{}", profile.host, profile.port)];
+                    if profile.use_iwa {
+                        meta_parts.push("IWA".to_string());
+                    } else if !profile.user.is_empty() {
+                        meta_parts.push(profile.user.clone());
+                    }
+                    if profile.encryption_level > 0 && !profile.encryption_algorithm.is_empty() {
+                        meta_parts.push(profile.encryption_algorithm.clone());
+                    }
+                    rows.push(
+                        h_flex()
+                            .id(("iom-eg-profile", idx))
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(HOVER_BG)))
+                            .on_click(move |_, window, cx| {
+                                pick_app.update(cx, |this, cx| {
+                                    this.pick_eg_iom_profile(&profile_for_click, window, cx)
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(FG))
+                                    .child(profile.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(MUTED))
+                                    .child(meta_parts.join("  ·  ")),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                for (idx, profile) in self.iom_eg_metadata_profiles.iter().enumerate() {
+                    let profile_for_click = profile.clone();
+                    let pick_app = entity.clone();
+                    let mut meta_parts = Vec::new();
+                    if let Some((h, p)) = profile.primary_host_port() {
+                        meta_parts.push(format!("{h}:{p}"));
+                    }
+                    if profile.use_iwa {
+                        meta_parts.push("IWA".to_string());
+                    }
+                    if profile.encryption_level > 0 && !profile.encryption_algorithm.is_empty() {
+                        meta_parts.push(profile.encryption_algorithm.clone());
+                    }
+                    rows.push(
+                        h_flex()
+                            .id(("iom-eg-meta-profile", idx))
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(HOVER_BG)))
+                            .on_click(move |_, window, cx| {
+                                pick_app.update(cx, |this, cx| {
+                                    this.pick_eg_metadata_profile(&profile_for_click, window, cx)
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(hsla(INFO_BG))
+                                    .text_size(px(10.))
+                                    .text_color(hsla(INFO_FG))
+                                    .child("Metadata"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(FG))
+                                    .child(profile.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(MUTED))
+                                    .child(meta_parts.join("  ·  ")),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                Some(
+                    v_flex()
+                        .id("iom-eg-profiles")
                         .w_full()
-                        .gap_2()
-                        .items_center()
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(hsla(HOVER_BG)))
-                        .on_click(move |_, window, cx| {
-                            pick_app.update(cx, |this, cx| {
-                                this.pick_eg_iom_profile(&profile_for_click, window, cx)
-                            });
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(hsla(FG))
-                                .child(profile.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .text_color(hsla(MUTED))
-                                .child(format!("{}:{}{}", profile.host, profile.port, user_part)),
-                        )
-                });
-            Some(
-                v_flex()
-                    .id("iom-eg-profiles")
-                    .w_full()
-                    .max_h(px(104.))
-                    .gap_0p5()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .into_any_element(),
-            )
-        };
+                        .max_h(px(104.))
+                        .gap_0p5()
+                        .overflow_y_scroll()
+                        .children(rows)
+                        .into_any_element(),
+                )
+            };
         let error_box: Option<AnyElement> = self.iom_error.as_ref().map(|e| {
             let first = e
                 .lines()
@@ -9306,6 +10848,102 @@ impl IdeApp {
                 })
                 .into_any_element()
         });
+        let is_metadata = self.iom_mode == crate::iom_config::IomConnectionMode::Metadata;
+        let mode_btn = |id: &'static str, text: &'static str, active: bool, target: crate::iom_config::IomConnectionMode| -> AnyElement {
+            let app = entity.clone();
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(26.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .border_1()
+                .border_color(hsla(if active { INFO_FG } else { BORDER }))
+                .bg(hsla(if active { INFO_BG } else { INPUT_BG }))
+                .text_color(hsla(if active { INFO_FG } else { MUTED }))
+                .hover(|s| s.bg(hsla(if active { INFO_BG } else { HOVER_BG })))
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| this.set_iom_mode(target, window, cx));
+                })
+                .child(text)
+                .into_any_element()
+        };
+        let enc_btn = |id: &'static str, text: &'static str, level: u8| -> AnyElement {
+            let active = self.iom_encryption_level == level;
+            let app = entity.clone();
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(10.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .border_1()
+                .border_color(hsla(if active { INFO_FG } else { BORDER }))
+                .bg(hsla(if active { INFO_BG } else { INPUT_BG }))
+                .text_color(hsla(if active { INFO_FG } else { MUTED }))
+                .hover(|s| s.bg(hsla(if active { INFO_BG } else { HOVER_BG })))
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.set_iom_encryption_level(level, window, cx)
+                    });
+                })
+                .child(text)
+                .into_any_element()
+        };
+        let alg_chip = |alg: &'static str| -> AnyElement {
+            let app = entity.clone();
+            let active = self
+                .iom_encryption_algorithm_input
+                .read(cx)
+                .value()
+                .trim()
+                .eq_ignore_ascii_case(alg);
+            div()
+                .id(format!("iom-alg-{alg}"))
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(hsla(if active { INFO_FG } else { BORDER }))
+                .bg(hsla(if active { INFO_BG } else { CHROME_BG }))
+                .text_size(px(10.5))
+                .text_color(hsla(if active { INFO_FG } else { MUTED }))
+                .hover(|s| s.bg(hsla(HOVER_BG)))
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.iom_encryption_algorithm_input
+                            .update(cx, |i, cx| i.set_value(alg, window, cx));
+                        cx.notify();
+                    });
+                })
+                .child(alg)
+                .into_any_element()
+        };
+        let checkbox_box = |checked: bool| -> AnyElement {
+            div()
+                .size(px(14.))
+                .flex_none()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(hsla(if checked { INFO_FG } else { STRONG_BORDER }))
+                .bg(hsla(if checked { INFO_BG } else { INPUT_BG }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.))
+                .text_color(hsla(INFO_FG))
+                .child(if checked { "✓" } else { "" })
+                .into_any_element()
+        };
         div()
             .id("iom-connect-backdrop")
             .absolute()
@@ -9318,10 +10956,11 @@ impl IdeApp {
                 v_flex()
                     .id("iom-connect-dialog")
                     .absolute()
-                    .top(px(96.))
+                    .top(px(56.))
                     .left(relative(0.5))
-                    .ml(px(-250.))
-                    .w(px(500.))
+                    .ml(px(-270.))
+                    .w(px(540.))
+                    .max_h(px(640.))
                     .gap_2()
                     .p(px(16.))
                     .rounded(px(10.))
@@ -9371,64 +11010,268 @@ impl IdeApp {
                     )),
             )
             .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(hsla(MUTED))
-                    .child("输入远程工作区服务器的地址、端口和凭据，通过 IOM Bridge（协议 2）连接。"),
-            )
-            .children(notice_box)
-            .children(profiles_list)
-            .child(
-                h_flex()
+                v_flex()
+                    .id("iom-connect-body")
+                    .flex_1()
+                    .min_h_0()
+                    .max_h(px(510.))
                     .gap_2()
-                    .items_start()
+                    .overflow_y_scroll()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(label("服务器地址"))
-                            .child(Input::new(&self.iom_host_input).small().w_full()),
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(hsla(MUTED))
+                            .child("支持直连 IOM 工作区或经由 Metadata Server（8561）连接，支持 IWA 与 AES / TLS 加密。"),
                     )
                     .child(
+                        h_flex()
+                            .gap_2()
+                            .child(mode_btn(
+                                "iom-mode-direct",
+                                "直连工作区 (IOM)",
+                                !is_metadata,
+                                crate::iom_config::IomConnectionMode::Direct,
+                            ))
+                            .child(mode_btn(
+                                "iom-mode-metadata",
+                                "Metadata 服务器 (8561)",
+                                is_metadata,
+                                crate::iom_config::IomConnectionMode::Metadata,
+                            )),
+                    )
+                    .children(notice_box)
+                    .children(profiles_list)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(label(if is_metadata {
+                                        "Metadata 服务器地址"
+                                    } else {
+                                        "服务器地址"
+                                    }))
+                                    .child(Input::new(&self.iom_host_input).small().w_full()),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(112.))
+                                    .flex_none()
+                                    .gap_1()
+                                    .child(label("端口"))
+                                    .child(Input::new(&self.iom_port_input).small().w_full()),
+                            ),
+                    )
+                    .when(is_metadata, |this| {
+                        this.child(
+                            v_flex()
+                                .gap_1()
+                                .child(label("逻辑服务器名（如 SASApp，留空自动查找工作区）"))
+                                .child(Input::new(&self.iom_logical_name_input).small().w_full()),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .id("iom-iwa-toggle")
+                            .gap_2()
+                            .items_center()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(HOVER_BG)))
+                            .on_click({
+                                let app = entity.clone();
+                                move |_, window, cx| {
+                                    app.update(cx, |this, cx| this.toggle_iom_iwa(window, cx));
+                                }
+                            })
+                            .child(checkbox_box(self.iom_use_iwa))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(FG))
+                                    .child("使用集成 Windows 身份验证（IWA / 单点登录）"),
+                            ),
+                    )
+                    .when(!self.iom_use_iwa, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(label("用户名（可选）"))
+                                        .child(
+                                            Input::new(&self.iom_user_input)
+                                                .small()
+                                                .w_full()
+                                                .content_type(input::InputContentType::Username),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(label("密码（可选）"))
+                                        .child(
+                                            Input::new(&self.iom_password_input)
+                                                .small()
+                                                .w_full()
+                                                .mask_toggle()
+                                                .content_type(input::InputContentType::Password),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(self.iom_use_iwa, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(label("安全包（Security Package）"))
+                                        .child(
+                                            Input::new(&self.iom_security_package_input)
+                                                .small()
+                                                .w_full(),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(label("安全包列表（Package List）"))
+                                        .child(
+                                            Input::new(&self.iom_security_package_list_input)
+                                                .small()
+                                                .w_full(),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
                         v_flex()
-                            .w(px(112.))
-                            .flex_none()
-                            .gap_1()
-                            .child(label("端口"))
-                            .child(Input::new(&self.iom_port_input).small().w_full()),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(label("用户名（可选）"))
+                            .gap_1p5()
+                            .p(px(8.))
+                            .rounded(px(5.))
+                            .bg(hsla(CHROME_BG))
+                            .border_1()
+                            .border_color(hsla(BORDER))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.5))
+                                            .text_color(hsla(MUTED))
+                                            .child("加密级别"),
+                                    )
+                                    .child(enc_btn("iom-enc-none", "无", 0))
+                                    .child(enc_btn("iom-enc-cred", "仅凭据", 1))
+                                    .child(enc_btn("iom-enc-all", "全部", 2))
+                                    .child(div().flex_1())
+                                    .child(
+                                        h_flex()
+                                            .id("iom-ssl-toggle")
+                                            .gap_1p5()
+                                            .items_center()
+                                            .px(px(4.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(hsla(HOVER_BG)))
+                                            .on_click({
+                                                let app = entity.clone();
+                                                move |_, _, cx| {
+                                                    app.update(cx, |this, cx| {
+                                                        this.iom_use_ssl = !this.iom_use_ssl;
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .child(checkbox_box(self.iom_use_ssl))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(hsla(FG))
+                                                    .child("TLS/SSL"),
+                                            ),
+                                    ),
+                            )
+                            .when(self.iom_encryption_level > 0, |this| {
+                                this.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(label("加密算法"))
+                                                .child(div().flex_1())
+                                                .child(alg_chip("AES"))
+                                                .child(alg_chip("SASProprietary"))
+                                                .child(alg_chip("TripleDes"))
+                                                .child(alg_chip("RC4")),
+                                        )
+                                        .child(
+                                            Input::new(&self.iom_encryption_algorithm_input)
+                                                .small()
+                                                .w_full(),
+                                        ),
+                                )
+                            }),
+                    )
                     .child(
-                        Input::new(&self.iom_user_input)
-                            .small()
-                            .w_full()
-                            .content_type(input::InputContentType::Username),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(label("密码（可选）"))
+                        h_flex()
+                            .id("iom-slow-disk-toggle")
+                            .gap_2()
+                            .items_center()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(HOVER_BG)))
+                            .on_click({
+                                let app = entity.clone();
+                                move |_, _, cx| {
+                                    app.update(cx, |this, cx| {
+                                        this.iom_slow_disk_accel = !this.iom_slow_disk_accel;
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(checkbox_box(self.iom_slow_disk_accel))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(FG))
+                                    .child("慢盘 I/O 加速（自动启用 bufsize=64k bufno=20 大缓冲）"),
+                            ),
+                    )
                     .child(
-                        Input::new(&self.iom_password_input)
-                            .small()
-                            .w_full()
-                            .mask_toggle()
-                            .content_type(input::InputContentType::Password),
-                    ),
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(hsla(MUTED_DIM))
+                            .child("连接配置会保存为本地 iom.json；密码使用 Windows 当前用户加密存储。"),
+                    )
+                    .children(error_box),
             )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(hsla(MUTED_DIM))
-                    .child("连接配置会保存为本地 iom.json；密码使用 Windows 当前用户加密存储。"),
-            )
-            .children(error_box)
             .child(
                 h_flex()
                     .justify_end()
@@ -9656,6 +11499,8 @@ impl IdeApp {
                 .on_action(|_: &SaveFile, _, _| {})
                 .on_action(|_: &CommentLines, _, _| {})
                 .on_action(|_: &UncommentLines, _, _| {})
+                .on_action(|_: &AddSelectionToSnippet, _, _| {})
+                .on_action(|_: &OpenSnippetManager, _, _| {})
                 .on_action(|_: &NewFile, _, _| {})
                 .on_action(|_: &OpenFile, _, _| {})
                 .on_action(|_: &GoToLine, _, _| {})
@@ -10367,12 +12212,36 @@ impl IdeApp {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .capture_action(cx.listener({
+                        let editor = editor.clone();
+                        move |this, _: &input::IndentInline, window, cx| {
+                            if this.try_expand_snippet_in_editor(&editor, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    }))
                     .child(
                         Editor::new(editor)
                             .bordered(false)
                             .appearance(true)
                             .h(relative(1.0))
-                            .gutter_style(gutter),
+                            .gutter_style(gutter)
+                            .context_menu({
+                                let editor = editor.clone();
+                                move |menu, _, cx| {
+                                    let state = editor.read(cx);
+                                    let caps = state.context_menu_capabilities();
+                                    let has_selection = !state.selected_range().is_empty();
+                                    input::default_context_menu(menu, caps)
+                                        .separator()
+                                        .menu_with_disabled(
+                                            "添加到代码片段…",
+                                            !has_selection,
+                                            Box::new(AddSelectionToSnippet),
+                                        )
+                                        .menu("管理代码片段…", Box::new(OpenSnippetManager))
+                                }
+                            }),
                     ),
             );
 
@@ -12286,6 +14155,12 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &UncommentLines, window, cx| {
                 this.comment_active_editor(true, true, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &AddSelectionToSnippet, window, cx| {
+                this.open_add_snippet_from_selection(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSnippetManager, window, cx| {
+                this.open_snippet_manager(None, window, cx);
+            }))
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp,
@@ -12403,6 +14278,9 @@ impl Render for IdeApp {
         if self.update_modal_open {
             root = root.child(self.render_update_modal(&entity, cx));
         }
+        if self.snippet_modal.is_some() {
+            root = root.child(self.render_snippet_modal(&entity, cx));
+        }
         if self.search.replacing {
             root = root.child(div().absolute().top_0().left_0().size_full().occlude());
         }
@@ -12433,7 +14311,14 @@ mod search_tests {
         });
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let app = cx.new(|cx| IdeApp::new(window, cx, Some(root.to_owned())));
+            let app = cx.new(|cx| {
+                let mut app = IdeApp::new(window, cx, Some(root.to_owned()));
+                app.snippets_path = root.join("snippets.json");
+                app.snippets = std::sync::Arc::new(std::sync::RwLock::new(
+                    crate::snippets::default_snippets(),
+                ));
+                app
+            });
             view = Some(app.clone());
             Root::new(app, window, cx)
         });
@@ -16481,6 +18366,260 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(editor.read(cx).value().as_str(), "proc compare");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fast_io_controls_warm_inputs_toggle_tuning_and_update_badges(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "data work.dm1; set raw.dm sdtm.sv; run;\n";
+        fs::write(dir.path().join("fast.sas"), src).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                app.toggle_slow_disk_accel(cx);
+                app.warm_current_program_inputs(cx);
+            });
+        });
+
+        assert!(matches!(commands.try_recv(), Ok(Command::ApplyIoTuning { enabled: false })));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::CacheLibrary { lib, tables: Some(tbls), refresh: false })
+                if lib == "RAW" && tbls == vec!["DM".to_string()]
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::CacheLibrary { lib, tables: Some(tbls), refresh: false })
+                if lib == "SDTM" && tbls == vec!["SV".to_string()]
+        ));
+
+        events
+            .try_send(EngineEvent::FastCacheStatus {
+                cached_libs: vec![crate::sas::engine::CachedLibState {
+                    lib: "RAW".into(),
+                    cached_tables: 1,
+                    full_cached: false,
+                }],
+                sasfile_pins: vec![("RAW".into(), "DM".into())],
+                notice: Ok("已缓存 RAW".into()),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.cached_libs.contains_key("RAW"));
+            assert!(app.sasfile_pins.contains(&("RAW".to_string(), "DM".to_string())));
+            assert!(!app.fast_cache_busy);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn snippets_add_from_selection_manage_uniqueness_and_tab_expand(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "    proc report data=sashelp.class;\n        column name sex;\n    run;\n";
+        fs::write(dir.path().join("snip.sas"), src).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        // 1. 打开文件并选中带缩进的多行代码
+        let editor = cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(dir.path().join("snip.sas"), w, cx);
+                let editor = app.active_tab().unwrap().editor().unwrap().clone();
+                let len = editor.read(cx).value().len();
+                editor.update(cx, |state, cx| {
+                    state.focus(w, cx);
+                    state.set_selected_range(0..len, cx);
+                });
+                editor
+            })
+        });
+
+        // 2. 触发「添加到代码片段…」并验证正文已自动剥离公共缩进
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.dispatch_action(Box::new(super::AddSelectionToSnippet), cx);
+        });
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            let modal = app.snippet_modal.as_ref().expect("snippet modal opened");
+            assert_eq!(modal.editing_index, None);
+            assert_eq!(
+                modal.body_editor.read(cx).value().as_ref(),
+                "proc report data=sashelp.class;\n    column name sex;\nrun;"
+            );
+        });
+
+        // 3. 输入冲突指令 SQL（忽略大小写），验证唯一性拦截
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let modal = app.snippet_modal.as_ref().unwrap();
+                modal.trigger_input.update(cx, |i, cx| i.set_value("SQL", w, cx));
+                app.save_snippet_in_modal(w, cx);
+            });
+            w.render_frame(cx);
+            let modal = view.read(cx).snippet_modal.as_ref().unwrap();
+            assert!(modal.error.as_deref().unwrap_or("").contains("已存在"));
+            assert!(!dir.path().join("snippets.json").exists());
+        });
+
+        // 4. 修改为唯一指令 myrpt 并保存
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let modal = app.snippet_modal.as_ref().unwrap();
+                modal.trigger_input.update(cx, |i, cx| i.set_value("myrpt", w, cx));
+                modal.desc_input.update(cx, |i, cx| i.set_value("自定义报表", w, cx));
+                app.save_snippet_in_modal(w, cx);
+            });
+            w.render_frame(cx);
+            let modal = view.read(cx).snippet_modal.as_ref().unwrap();
+            assert!(modal.error.is_none());
+            assert!(modal.notice.as_deref().unwrap_or("").contains("myrpt"));
+        });
+        let saved = crate::snippets::load_from(&dir.path().join("snippets.json")).unwrap();
+        assert!(saved.iter().any(|s| s.trigger == "myrpt" && s.description == "自定义报表"));
+
+        // 5. 编辑说明并新增后删除临时片段
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let modal = app.snippet_modal.as_ref().unwrap();
+                modal.desc_input.update(cx, |i, cx| i.set_value("报表模板v2", w, cx));
+                app.save_snippet_in_modal(w, cx);
+                app.start_new_snippet_in_modal(w, cx);
+                let modal = app.snippet_modal.as_ref().unwrap();
+                modal.trigger_input.update(cx, |i, cx| i.set_value("tmp_del", w, cx));
+                modal.body_editor.update(cx, |e, cx| e.set_value("%put tmp;", w, cx));
+                app.save_snippet_in_modal(w, cx);
+                app.delete_snippet_in_modal(w, cx);
+                app.close_snippet_manager(w, cx);
+            });
+        });
+        let saved = crate::snippets::load_from(&dir.path().join("snippets.json")).unwrap();
+        assert!(saved.iter().any(|s| s.trigger == "myrpt" && s.description == "报表模板v2"));
+        assert!(!saved.iter().any(|s| s.trigger == "tmp_del"));
+
+        // 6. 在缩进 4 空格的行输入 sql 后按 Tab（IndentInline）展开并对齐缩进 + $0 光标 + 一次撤销
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value("    sql", w, cx);
+                state.set_selected_range(7..7, cx);
+                state.focus(w, cx);
+            });
+            w.render_frame(cx);
+            w.dispatch_action(Box::new(gpui_kit::component::input::IndentInline), cx);
+        });
+        cx.update(|w, cx| {
+            let state = editor.read(cx);
+            let expected = "    proc sql;\n        create table  as\n        select *\n        from ;\n    quit;";
+            assert_eq!(state.value().as_ref(), expected);
+            let expected_caret = "    proc sql;\n        create table ".len();
+            assert_eq!(state.selected_range(), expected_caret..expected_caret);
+            w.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "    sql");
+        });
+
+        // 7. 非片段词按 Tab 仍正常插入 4 个空格
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value("hello", w, cx);
+                state.set_selected_range(5..5, cx);
+                state.focus(w, cx);
+            });
+            w.render_frame(cx);
+            w.dispatch_action(Box::new(gpui_kit::component::input::IndentInline), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "hello    ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn iom_modal_supports_metadata_iwa_aes_and_connects(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_iom_connect_modal(w, cx);
+                app.iom_host_input
+                    .update(cx, |i, cx| i.set_value("meta.corp.net", w, cx));
+                app.set_iom_mode(crate::iom_config::IomConnectionMode::Metadata, w, cx);
+                app.toggle_iom_iwa(w, cx);
+                app.set_iom_encryption_level(2, w, cx);
+                app.apply_iom_connect(w, cx);
+            });
+            w.render_frame(cx);
+        });
+
+        match commands.try_recv() {
+            Ok(Command::Connect { config }) => {
+                assert!(config.use_metadata);
+                assert_eq!(config.host, "meta.corp.net");
+                assert_eq!(config.port, 8561);
+                assert_eq!(config.protocol, 2);
+                assert_eq!(config.logical_name, "SASApp");
+                assert!(config.use_iwa);
+                assert_eq!(config.security_package, "Negotiate");
+                assert_eq!(config.security_package_list, "Kerberos,NTLM");
+                assert_eq!(config.encryption_algorithm, "AES");
+                assert_eq!(config.encryption_level, 2);
+                assert!(config.user.is_empty());
+                assert!(config.password.is_empty());
+            }
+            Ok(_) => panic!("expected Command::Connect"),
+            Err(e) => panic!("missing Command::Connect: {e}"),
+        }
+
+        // 测试从 EgMetadataProfile 一键填入所有字段
+        let profile = crate::sas::eg_config::EgMetadataProfile {
+            name: "My Server".into(),
+            hosts: vec!["dubssasmeta.example.net:8561".into()],
+            user: "q1062865".into(),
+            use_iwa: true,
+            use_ssl: false,
+            security_package: "Negotiate".into(),
+            security_package_list: "Kerberos,NTLM".into(),
+            encryption_algorithm: "AES".into(),
+            encryption_level: 2,
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.iom_connecting = false;
+                app.iom_mode = crate::iom_config::IomConnectionMode::Direct;
+                app.iom_use_iwa = false;
+                app.iom_encryption_level = 0;
+                app.iom_logical_name_input
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                app.iom_security_package_input
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                app.iom_security_package_list_input
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                app.iom_encryption_algorithm_input
+                    .update(cx, |i, cx| i.set_value("", w, cx));
+                app.pick_eg_metadata_profile(&profile, w, cx);
+                let _ = cx;
+            });
+            let app = view.read(cx);
+            assert_eq!(app.iom_mode, crate::iom_config::IomConnectionMode::Metadata);
+            assert_eq!(app.iom_host_input.read(cx).value().as_ref(), "dubssasmeta.example.net");
+            assert_eq!(app.iom_port_input.read(cx).value().as_ref(), "8561");
+            assert_eq!(app.iom_logical_name_input.read(cx).value().as_ref(), "SASApp");
+            assert!(app.iom_use_iwa);
+            assert_eq!(app.iom_security_package_input.read(cx).value().as_ref(), "Negotiate");
+            assert_eq!(
+                app.iom_security_package_list_input.read(cx).value().as_ref(),
+                "Kerberos,NTLM"
+            );
+            assert_eq!(app.iom_encryption_algorithm_input.read(cx).value().as_ref(), "AES");
+            assert_eq!(app.iom_encryption_level, 2);
         });
     }
 }

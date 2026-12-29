@@ -254,12 +254,16 @@ impl LogStreamParser {
     fn parse_line(&mut self, raw: &str) -> Option<LogLine> {
         let raw = raw.trim_end_matches('\r');
         let cleaned = raw.trim_end();
-        if cleaned.contains(crate::annotations::LOG_FILTER_BEGIN) {
+        if cleaned.contains(crate::annotations::LOG_FILTER_BEGIN)
+            || cleaned.contains(crate::sas::fast_io::FAST_LOG_BEGIN)
+        {
             self.suppress_ann_internal = true;
             self.keep_ann_continuation = false;
             return None;
         }
-        if cleaned.contains(crate::annotations::LOG_FILTER_END) {
+        if cleaned.contains(crate::annotations::LOG_FILTER_END)
+            || cleaned.contains(crate::sas::fast_io::FAST_LOG_END)
+        {
             self.suppress_ann_internal = false;
             self.keep_ann_continuation = false;
             return None;
@@ -272,6 +276,7 @@ impl LogStreamParser {
                 || upper.starts_with("ERROR:")
                 || upper.starts_with("ERROR ")
                 || upper.starts_with("NOTE: [SASIDE @")
+                || upper.starts_with("NOTE: [SASIDE 高速输出]")
                 || trimmed.starts_with("警告:")
                 || trimmed.starts_with("警告：")
                 || trimmed.starts_with("错误:")
@@ -539,5 +544,19 @@ mod tests {
         assert_eq!(w_lines[1].kind, LogKind::Warning);
         assert!(w_lines[1].text.contains("<空值>"));
         assert_eq!(w_summary.warnings, 2);
+
+        // 高速输出内部宏应被隐藏，回传 NOTE 应保留。
+        let fast_log = concat!(
+            "1 /* __SASIDE_FAST_BEGIN__ */\n",
+            "2 %macro _saside_fast_flush(id=);\n",
+            "3 %mend _saside_fast_flush;\n",
+            "NOTE: [SASIDE 高速输出] 已回传: C:\\work\\_saside_out_1.rtf -> \\\\nas\\r1.rtf\n",
+            "4 /* __SASIDE_FAST_END__ */\n",
+        );
+        let (f_lines, f_summary) = parse_log(fast_log);
+        assert_eq!(f_lines.len(), 1);
+        assert_eq!(f_lines[0].kind, LogKind::Note);
+        assert!(f_lines[0].text.contains("已回传"));
+        assert_eq!(f_summary.notes, 1);
     }
 }

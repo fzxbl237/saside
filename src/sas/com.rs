@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
     IDispatch, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetDim,
+    IEnumVARIANT, SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetDim,
     SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
@@ -115,6 +115,14 @@ impl Var {
         v
     }
 
+    pub fn unknown(u: &IUnknown) -> Self {
+        let mut v = Self::zeroed();
+        let inner = v.raw();
+        inner.vt = VT_UNKNOWN;
+        inner.Anonymous.punkVal = ManuallyDrop::new(Some(u.clone()));
+        v
+    }
+
     /// 生成一份独立的副本，供每次 Invoke 使用（Invoke 不会消耗参数，但为保持所有权简单，这里复制一份）。
     fn dup(&self) -> Self {
         let inner = unsafe { &self.0.Anonymous.Anonymous };
@@ -134,9 +142,8 @@ impl Var {
                 None => Self::empty(),
             }
         } else if vt == VT_UNKNOWN.0 {
-            let unk = unsafe { &*inner.Anonymous.punkVal };
-            match unk.as_ref().and_then(|u| u.cast::<IDispatch>().ok()) {
-                Some(d) => Self::dispatch(&d),
+            match unsafe { &*inner.Anonymous.punkVal } {
+                Some(u) => Self::unknown(u),
                 None => Self::empty(),
             }
         } else {
@@ -274,6 +281,27 @@ impl Var {
             Err(format!("期望 COM 对象 (VT_DISPATCH/VT_UNKNOWN)，实际 VT={vt}"))
         }
     }
+
+    pub fn as_unknown(&self) -> Result<IUnknown, String> {
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            let vt = inner.vt.0;
+            if vt == VT_UNKNOWN.0 {
+                return (&*inner.Anonymous.punkVal)
+                    .clone()
+                    .ok_or_else(|| "COM IUnknown 指针为空".to_string());
+            }
+            if vt == VT_DISPATCH.0 {
+                let disp = (&*inner.Anonymous.pdispVal)
+                    .clone()
+                    .ok_or_else(|| "COM IDispatch 指针为空".to_string())?;
+                return disp
+                    .cast::<IUnknown>()
+                    .map_err(|e| format!("IDispatch 转 IUnknown 失败: {e}"));
+            }
+            Err(format!("期望 COM 对象 (VT_UNKNOWN/VT_DISPATCH)，实际 VT={vt}"))
+        }
+    }
 }
 
 impl Drop for Var {
@@ -395,6 +423,63 @@ fn invoke_raw(
 
 pub fn get_property(obj: &IDispatch, name: &str) -> Result<Var, String> {
     invoke_raw(obj, name, DISPATCH_PROPERTYGET, &[])
+}
+
+/// 枚举 COM 集合（通过 `_NewEnum` / `DISPID_NEWENUM = -4` 返回 `IEnumVARIANT`）中的 `IDispatch` 元素。
+pub fn enum_dispatches(collection: &IDispatch) -> Result<Vec<IDispatch>, String> {
+    const DISPID_NEWENUM: i32 = -4;
+    let enum_var = match get_property(collection, "_NewEnum") {
+        Ok(v) => v,
+        Err(_) => {
+            let params = DISPPARAMS::default();
+            let mut result = Var::zeroed();
+            let mut excep: EXCEPINFO = unsafe { std::mem::zeroed() };
+            let null_guid = GUID::zeroed();
+            let hr = unsafe {
+                collection.Invoke(
+                    DISPID_NEWENUM,
+                    &null_guid,
+                    0,
+                    DISPATCH_PROPERTYGET,
+                    &params,
+                    Some(&mut result.0),
+                    Some(&mut excep),
+                    None,
+                )
+            };
+            match hr {
+                Ok(()) => result,
+                Err(e) => {
+                    let detail = take_excep_info(&mut excep);
+                    drop(result);
+                    return Err(if detail.is_empty() {
+                        format!("调用 COM _NewEnum 失败: {e}")
+                    } else {
+                        format!("调用 COM _NewEnum 失败: {detail} ({e})")
+                    });
+                }
+            }
+        }
+    };
+    let enumerator: IEnumVARIANT = enum_var
+        .as_unknown()?
+        .cast::<IEnumVARIANT>()
+        .map_err(|e| format!("COM 枚举器不支持 IEnumVARIANT: {e}"))?;
+    let mut items = Vec::new();
+    loop {
+        let mut buf: [VARIANT; 1] = [unsafe { std::mem::zeroed() }];
+        let mut fetched = 0u32;
+        let hr = unsafe { enumerator.Next(&mut buf, &mut fetched) };
+        if hr.is_err() || fetched == 0 {
+            let _ = Var(buf[0].clone());
+            break;
+        }
+        let item = Var(std::mem::replace(&mut buf[0], unsafe { std::mem::zeroed() }));
+        if let Ok(disp) = item.as_dispatch() {
+            items.push(disp);
+        }
+    }
+    Ok(items)
 }
 
 pub fn put_property(obj: &IDispatch, name: &str, mut value: Var) -> Result<(), String> {
