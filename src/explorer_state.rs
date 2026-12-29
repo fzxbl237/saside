@@ -104,7 +104,9 @@ pub fn relative_expanded_dirs(root: &Path, expanded: &[PathBuf]) -> Vec<String> 
                 let Some(_) = p_lower.strip_prefix(&prefix) else {
                     continue;
                 };
-                let rest = &p_norm[prefix.len()..];
+                let Some(rest) = p_norm.get(prefix.len()..) else {
+                    continue;
+                };
                 rest.split(['\\', '/'])
                     .filter(|s| !s.is_empty() && *s != "." && *s != "..")
                     .collect::<Vec<_>>()

@@ -7,14 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, RwLock};
 
-use anyhow::Result;
-use gpui_kit::base::input::{CompletionProvider, Rope};
-use gpui_kit::{App, Task, Window};
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse,
-    CompletionTextEdit, Documentation, Position, TextEdit,
+    CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation, Position, TextEdit,
 };
 
 pub const LOG_FILTER_BEGIN: &str = "__SASIDE_ANN_BEGIN__";
@@ -176,6 +171,58 @@ pub const CHECK_NOT_ENUM_PARAMS: &[ParamSpec] = &[
     },
 ];
 
+pub const CHECK_MAX_LENGTH_PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        name: "vars",
+        required: false,
+        description: "待检测的字符型变量（可选，多个用空格分隔；省略或填 _char_/_all_ 表示检测所有字符型变量）",
+    },
+    ParamSpec {
+        name: "max",
+        required: false,
+        description: "允许的最大长度（可选，默认 200）",
+    },
+    ParamSpec {
+        name: "ds",
+        required: false,
+        description: "待检查数据集（可选，默认取紧邻 DATA/PROC 步输出数据集）",
+    },
+];
+
+pub const CHECK_UNIQUE_KEY_PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        name: "by",
+        required: true,
+        description: "主键变量列表（必填，多个变量用空格分隔），如 usubjid visitnum",
+    },
+    ParamSpec {
+        name: "ds",
+        required: false,
+        description: "待检查数据集（可选，默认取紧邻 DATA/PROC 步输出数据集）",
+    },
+];
+
+pub const CHECK_NOT_EMPTY_PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        name: "ds",
+        required: false,
+        description: "待检查数据集（可选，默认取紧邻 DATA/PROC 步输出数据集）",
+    },
+];
+
+pub const CHECK_NO_MISSING_PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        name: "vars",
+        required: true,
+        description: "待检测的非空变量（必填，支持字符型与数值型，多个变量用空格分隔）",
+    },
+    ParamSpec {
+        name: "ds",
+        required: false,
+        description: "待检查数据集（可选，默认取紧邻 DATA/PROC 步输出数据集）",
+    },
+];
+
 pub const ANNOTATION_SPECS: &[AnnotationSpec] = &[
     AnnotationSpec {
         name: "CheckRowNumberConsistency",
@@ -211,6 +258,34 @@ pub const ANNOTATION_SPECS: &[AnnotationSpec] = &[
         detail: "支持字符型与数值型变量，默认豁免空值（可设 allow_missing=false）。\n语法：** @CheckNotEnum(vars=flag, values='U, UNKNOWN');",
         default_param: "vars",
         params: CHECK_NOT_ENUM_PARAMS,
+    },
+    AnnotationSpec {
+        name: "CheckMaxLength",
+        summary: "检测字符型变量长度是否超过指定长度（默认 200）",
+        detail: "仅适用于字符型变量，使用 lengthn() 检测实际字节长度。省略 vars 时检测数据集内全部字符型变量。\n语法：** @CheckMaxLength(); 或 ** @CheckMaxLength(vars=aeterm, max=200);",
+        default_param: "vars",
+        params: CHECK_MAX_LENGTH_PARAMS,
+    },
+    AnnotationSpec {
+        name: "CheckUniqueKey",
+        summary: "检查数据集主键组合是否唯一（无重复记录）",
+        detail: "通过 PROC SQL GROUP BY 检查指定主键变量组合是否存在重复记录，存在重复时输出 WARNING。\n语法：** @CheckUniqueKey(by=usubjid visitnum); 或 /* @CheckUniqueKey(ds=work.vs, by=usubjid visitnum) */",
+        default_param: "by",
+        params: CHECK_UNIQUE_KEY_PARAMS,
+    },
+    AnnotationSpec {
+        name: "CheckNotEmpty",
+        summary: "检查数据集是否非空（观测数 > 0）",
+        detail: "检查数据集逻辑观测数 (NLOBS)，视图自动回退至 SQL COUNT(*)。观测数为 0 时输出 WARNING。\n语法：** @CheckNotEmpty(); 或 ** @CheckNotEmpty(ds=work.dm);",
+        default_param: "ds",
+        params: CHECK_NOT_EMPTY_PARAMS,
+    },
+    AnnotationSpec {
+        name: "CheckNoMissing",
+        summary: "检查关键变量是否存在缺失值",
+        detail: "支持字符型与数值型变量（含 .A-.Z 特殊缺失值），存在缺失时输出 WARNING 及首次出现行号。\n语法：** @CheckNoMissing(vars=usubjid trt01p);",
+        default_param: "vars",
+        params: CHECK_NO_MISSING_PARAMS,
     },
 ];
 
@@ -270,84 +345,106 @@ fn comment_inner_bounds(comment: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// 解析注释载体中的 `@Name` 或 `@Name(k=v, ...)`。
-/// 返回 `(name, args, inner_annotation_span_within_comment)`。
-pub fn parse_comment_annotation(comment: &str) -> Option<(String, Vec<(String, String)>, Range<usize>)> {
-    let (inner_start, inner_end) = comment_inner_bounds(comment)?;
+/// 解析注释载体中的**所有** `@Name` 或 `@Name(k=v, ...)` 注解（支持单条或多条，以及多行注释内的 `*` 行首装饰）。
+/// 返回每条注解的 `(name, args, inner_annotation_span_within_comment)`；若注释夹杂普通正文则返回空 `Vec`。
+pub fn parse_comment_annotations(
+    comment: &str,
+) -> Vec<(String, Vec<(String, String)>, Range<usize>)> {
+    let Some((inner_start, inner_end)) = comment_inner_bounds(comment) else {
+        return Vec::new();
+    };
     if inner_start >= inner_end {
-        return None;
+        return Vec::new();
     }
+    let is_block = comment.starts_with("/*");
     let inner = &comment[inner_start..inner_end];
     let bytes = inner.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'@' {
-        return None;
-    }
-    let at_rel = i;
-    i += 1;
-    let name_start = i;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    if i == name_start {
-        return None;
-    }
-    let name = inner[name_start..i].to_string();
-    let mut end_rel = i;
-    let mut args = Vec::new();
+    let mut results = Vec::new();
+    let mut saw_newline = false;
 
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'(' {
-        i += 1;
-        let args_start = i;
-        let mut depth = 1usize;
-        let mut quote: Option<u8> = None;
-        let mut close_pos = None;
+    loop {
+        // 跳过空白（块注释多行写法还跳过新行开头的装饰性 `*`）。
         while i < bytes.len() {
             let b = bytes[i];
-            if let Some(q) = quote {
-                if b == q {
-                    if i + 1 < bytes.len() && bytes[i + 1] == q {
-                        i += 2;
-                        continue;
-                    }
-                    quote = None;
+            if b == b'\n' {
+                saw_newline = true;
+                i += 1;
+            } else if b.is_ascii_whitespace() {
+                i += 1;
+            } else if is_block && saw_newline && b == b'*' {
+                while i < bytes.len() && bytes[i] == b'*' {
+                    i += 1;
                 }
-            } else if b == b'\'' || b == b'"' {
-                quote = Some(b);
-            } else if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth -= 1;
-                if depth == 0 {
-                    close_pos = Some(i);
-                    break;
-                }
+                saw_newline = false;
+            } else {
+                break;
             }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'@' {
+            // 夹杂普通说明文字，整条注释不视为注解载体。
+            return Vec::new();
+        }
+        let at_rel = i;
+        i += 1;
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
             i += 1;
         }
-        let close = close_pos?;
-        args = parse_annotation_args(&inner[args_start..close]);
-        end_rel = close + 1;
-        // 括号后允许空白，不允许夹杂无关正文（避免把普通说明注释误判为注解）。
-        let trailing = inner[end_rel..].trim();
-        if !trailing.is_empty() {
-            return None;
+        if i == name_start {
+            return Vec::new();
         }
-    } else {
-        // 无括号的 `@Name` 后面不允许跟无关文本。
-        let trailing = inner[end_rel..].trim();
-        if !trailing.is_empty() {
-            return None;
+        let name = inner[name_start..i].to_string();
+        let mut end_rel = i;
+        let mut args = Vec::new();
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
+        if i < bytes.len() && bytes[i] == b'(' {
+            i += 1;
+            let args_start = i;
+            let mut depth = 1usize;
+            let mut quote: Option<u8> = None;
+            let mut close_pos = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        if i + 1 < bytes.len() && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                } else if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                } else if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = Some(i);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let Some(close) = close_pos else {
+                return Vec::new();
+            };
+            args = parse_annotation_args(&inner[args_start..close]);
+            end_rel = close + 1;
+            i = end_rel;
+        }
+        saw_newline = false;
+        results.push((name, args, (inner_start + at_rel)..(inner_start + end_rel)));
     }
 
-    Some((name, args, (inner_start + at_rel)..(inner_start + end_rel)))
+    results
 }
 
 fn parse_annotation_args(raw: &str) -> Vec<(String, String)> {
@@ -437,14 +534,9 @@ fn sas_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn parse_vars_arg(ann: &ParsedAnnotation) -> Option<Vec<String>> {
-    let raw_vars = ann
-        .arg("vars")
-        .or_else(|| ann.arg("var"))
-        .map(str::trim)
-        .unwrap_or("");
-    let vars: Vec<String> = raw_vars
-        .split_ascii_whitespace()
+fn parse_var_list(raw: &str) -> Option<Vec<String>> {
+    let vars: Vec<String> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
         .filter(|v| {
             !v.is_empty()
                 && v.bytes()
@@ -455,83 +547,99 @@ fn parse_vars_arg(ann: &ParsedAnnotation) -> Option<Vec<String>> {
     (!vars.is_empty()).then_some(vars)
 }
 
-/// 为 `src/syntax.rs` 切分注释载体注解内部的高亮 token。
+fn parse_vars_arg(ann: &ParsedAnnotation) -> Option<Vec<String>> {
+    let raw_vars = ann
+        .arg("vars")
+        .or_else(|| ann.arg("var"))
+        .map(str::trim)
+        .unwrap_or("");
+    parse_var_list(raw_vars)
+}
+
+/// 为 `src/syntax.rs` 切分注释载体注解内部的高亮 token（支持同一注释内多条注解）。
 pub fn lex_comment_annotation_tokens(
     text: &str,
     comment_span: Range<usize>,
 ) -> Option<Vec<(Range<usize>, &'static str)>> {
     let comment = text.get(comment_span.clone())?;
-    let (_name, _args, rel_span) = parse_comment_annotation(comment)?;
-    let abs_start = comment_span.start + rel_span.start;
-    let abs_end = comment_span.start + rel_span.end;
-    let mut tokens = Vec::new();
-
-    if abs_start > comment_span.start {
-        tokens.push((comment_span.start..abs_start, "comment"));
+    let anns = parse_comment_annotations(comment);
+    if anns.is_empty() {
+        return None;
     }
-
     let bytes = text.as_bytes();
-    let mut i = abs_start;
-    // @AnnotationName
-    let mut j = i + 1;
-    while j < abs_end && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-        j += 1;
-    }
-    tokens.push((i..j, "preproc"));
-    i = j;
+    let mut tokens = Vec::new();
+    let mut cursor = comment_span.start;
 
-    // 括号与参数列表
-    let mut expect_value = false;
-    while i < abs_end {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
+    for (_name, _args, rel_span) in anns {
+        let abs_start = comment_span.start + rel_span.start;
+        let abs_end = comment_span.start + rel_span.end;
+        if abs_start > cursor {
+            tokens.push((cursor..abs_start, "comment"));
         }
-        if b == b'(' || b == b')' || b == b',' || b == b'=' {
-            tokens.push((i..i + 1, "operator"));
-            if b == b'=' {
-                expect_value = true;
-            } else if b == b',' || b == b')' {
-                expect_value = false;
+
+        let mut i = abs_start;
+        // @AnnotationName
+        let mut j = i + 1;
+        while j < abs_end && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        tokens.push((i..j, "preproc"));
+        i = j;
+
+        // 括号与参数列表
+        let mut expect_value = false;
+        while i < abs_end {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            let q = b;
-            let s = i;
-            i += 1;
-            while i < abs_end {
-                if bytes[i] == q {
-                    if i + 1 < abs_end && bytes[i + 1] == q {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
+            if b == b'(' || b == b')' || b == b',' || b == b'=' {
+                tokens.push((i..i + 1, "operator"));
+                if b == b'=' {
+                    expect_value = true;
+                } else if b == b',' || b == b')' {
+                    expect_value = false;
                 }
                 i += 1;
+                continue;
             }
-            tokens.push((s..i, "string"));
-            continue;
+            if b == b'\'' || b == b'"' {
+                let q = b;
+                let s = i;
+                i += 1;
+                while i < abs_end {
+                    if bytes[i] == q {
+                        if i + 1 < abs_end && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens.push((s..i, "string"));
+                continue;
+            }
+            let s = i;
+            while i < abs_end
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'(' | b')' | b',' | b'=')
+            {
+                i += 1;
+            }
+            if i > s {
+                tokens.push((s..i, if expect_value { "type" } else { "variable.special" }));
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
         }
-        let s = i;
-        while i < abs_end
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'(' | b')' | b',' | b'=')
-        {
-            i += 1;
-        }
-        if i > s {
-            tokens.push((s..i, if expect_value { "type" } else { "variable.special" }));
-        } else {
-            i += 1;
-        }
+        cursor = abs_end;
     }
 
-    if abs_end < comment_span.end {
-        tokens.push((abs_end..comment_span.end, "comment"));
+    if cursor < comment_span.end {
+        tokens.push((cursor..comment_span.end, "comment"));
     }
     Some(tokens)
 }
@@ -678,14 +786,32 @@ fn tokenize_sas(code: &str) -> Vec<Tok> {
             prev_sig = b'a';
             continue;
         }
+        let ch_len = if b < 0x80 {
+            1
+        } else {
+            let ch = code[i..].chars().next().unwrap_or('\u{FFFD}');
+            if ch == '\u{feff}' || ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            ch.len_utf8()
+        };
         out.push(Tok {
             kind: TokKind::Punct,
-            span: i..i + 1,
+            span: i..i + ch_len,
         });
         prev_sig = b;
-        i += 1;
+        i += ch_len;
     }
     out
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 fn line_number_at(text: &str, byte_offset: usize) -> usize {
@@ -695,7 +821,7 @@ fn line_number_at(text: &str, byte_offset: usize) -> usize {
 
 /// F3 选区运行时，自动向前吸附紧邻在选区之前的注释注解（中间仅允许空白与注释）。
 pub fn prepend_adjacent_annotations(full: &str, selection_start: usize, selected: &str) -> String {
-    let end = selection_start.min(full.len());
+    let end = floor_char_boundary(full, selection_start);
     if end == 0 {
         return selected.to_string();
     }
@@ -707,7 +833,7 @@ pub fn prepend_adjacent_annotations(full: &str, selection_start: usize, selected
             break;
         }
         let raw = &full[tok.span.clone()];
-        if parse_comment_annotation(raw).is_some() {
+        if !parse_comment_annotations(raw).is_empty() {
             kept_comments.push(raw);
         }
     }
@@ -741,6 +867,7 @@ fn is_valid_ds_token(s: &str) -> bool {
 
 struct Statement<'a> {
     toks: Vec<&'a Tok>,
+    end_byte: usize,
 }
 
 fn split_statements<'a>(toks: &'a [Tok], code: &str) -> Vec<Statement<'a>> {
@@ -749,7 +876,10 @@ fn split_statements<'a>(toks: &'a [Tok], code: &str) -> Vec<Statement<'a>> {
     for tok in toks {
         if tok.kind == TokKind::Punct && &code[tok.span.clone()] == ";" {
             if !cur.is_empty() {
-                stmts.push(Statement { toks: cur });
+                stmts.push(Statement {
+                    toks: cur,
+                    end_byte: tok.span.end,
+                });
                 cur = Vec::new();
             }
         } else {
@@ -757,7 +887,8 @@ fn split_statements<'a>(toks: &'a [Tok], code: &str) -> Vec<Statement<'a>> {
         }
     }
     if !cur.is_empty() {
-        stmts.push(Statement { toks: cur });
+        let end_byte = cur.last().map_or(0, |t| t.span.end);
+        stmts.push(Statement { toks: cur, end_byte });
     }
     stmts
 }
@@ -1338,12 +1469,331 @@ fn enum_macro_definition() -> &'static str {
     )
 }
 
+fn maxlen_macro_definition() -> &'static str {
+    concat!(
+        "\n/* __SASIDE_ANN_BEGIN__ */\n",
+        "%macro _saside_chk_maxlen(ds=, vars=_ALL_, max=200, line=);\n",
+        "    %local _d _v _vnum _vtype _vlen _nvars _vcnt _char_cnt _fail_cnt _i _k _keep _oldnotes _is_all;\n",
+        "    %let _vcnt = 0;\n",
+        "    %let _char_cnt = 0;\n",
+        "    %let _fail_cnt = 0;\n",
+        "    %let _keep = ;\n",
+        "    %if %upcase(&vars) = _ALL_ %then %let _is_all = 1;\n",
+        "    %else %let _is_all = 0;\n",
+        "    %let _d = %sysfunc(open(&ds, i));\n",
+        "    %if &_d = 0 %then %do;\n",
+        "        %put WARNING: [SASIDE @CheckMaxLength] 第 &line 行: 无法打开数据集 &ds;\n",
+        "        %return;\n",
+        "    %end;\n",
+        "    %if &_is_all = 1 %then %do;\n",
+        "        %let _nvars = %sysfunc(attrn(&_d, nvars));\n",
+        "        %do _i = 1 %to &_nvars;\n",
+        "            %let _vtype = %sysfunc(vartype(&_d, &_i));\n",
+        "            %if &_vtype = C %then %do;\n",
+        "                %let _char_cnt = %eval(&_char_cnt + 1);\n",
+        "                %let _vlen = %sysfunc(varlen(&_d, &_i));\n",
+        "                %if &_vlen > &max %then %do;\n",
+        "                    %let _v = %sysfunc(varname(&_d, &_i));\n",
+        "                    %let _vcnt = %eval(&_vcnt + 1);\n",
+        "                    %local _v&_vcnt _bad&_vcnt _max&_vcnt _row&_vcnt _rlen&_vcnt;\n",
+        "                    %let _v&_vcnt = &_v;\n",
+        "                    %let _bad&_vcnt = 0;\n",
+        "                    %let _max&_vcnt = 0;\n",
+        "                    %let _row&_vcnt = 0;\n",
+        "                    %let _rlen&_vcnt = 0;\n",
+        "                    %let _keep = &_keep &_v;\n",
+        "                %end;\n",
+        "            %end;\n",
+        "        %end;\n",
+        "    %end;\n",
+        "    %else %do;\n",
+        "        %let _i = 1;\n",
+        "        %do %while(%qscan(&vars, &_i, %str( )) ne );\n",
+        "            %let _v = %qscan(&vars, &_i, %str( ));\n",
+        "            %let _vnum = %sysfunc(varnum(&_d, &_v));\n",
+        "            %if &_vnum = 0 %then %do;\n",
+        "                %put WARNING: [SASIDE @CheckMaxLength] 第 &line 行: 数据集 &ds 中不存在变量 &_v;\n",
+        "            %end;\n",
+        "            %else %do;\n",
+        "                %let _vtype = %sysfunc(vartype(&_d, &_vnum));\n",
+        "                %if &_vtype ne C %then %do;\n",
+        "                    %put WARNING: [SASIDE @CheckMaxLength] 第 &line 行: 变量 &ds..&_v 不是字符型（vartype=&_vtype.），无法执行长度检测;\n",
+        "                %end;\n",
+        "                %else %do;\n",
+        "                    %let _vlen = %sysfunc(varlen(&_d, &_vnum));\n",
+        "                    %if &_vlen <= &max %then %do;\n",
+        "                        %put NOTE: [SASIDE @CheckMaxLength] 第 &line 行: 变量 &ds..&_v 长度未超过 &max.（定义长度 &_vlen.）。;\n",
+        "                    %end;\n",
+        "                    %else %do;\n",
+        "                        %let _vcnt = %eval(&_vcnt + 1);\n",
+        "                        %local _v&_vcnt _bad&_vcnt _max&_vcnt _row&_vcnt _rlen&_vcnt;\n",
+        "                        %let _v&_vcnt = &_v;\n",
+        "                        %let _bad&_vcnt = 0;\n",
+        "                        %let _max&_vcnt = 0;\n",
+        "                        %let _row&_vcnt = 0;\n",
+        "                        %let _rlen&_vcnt = 0;\n",
+        "                        %let _keep = &_keep &_v;\n",
+        "                    %end;\n",
+        "                %end;\n",
+        "            %end;\n",
+        "            %let _i = %eval(&_i + 1);\n",
+        "        %end;\n",
+        "    %end;\n",
+        "    %let _d = %sysfunc(close(&_d));\n",
+        "    %if &_vcnt = 0 %then %do;\n",
+        "        %if &_is_all = 1 %then %do;\n",
+        "            %if &_char_cnt = 0 %then %do;\n",
+        "                %put NOTE: [SASIDE @CheckMaxLength] 第 &line 行: 数据集 &ds 无字符型变量需要检测。;\n",
+        "            %end;\n",
+        "            %else %do;\n",
+        "                %put NOTE: [SASIDE @CheckMaxLength] 第 &line 行: 数据集 &ds 所有字符型变量（共 &_char_cnt 个）长度均不超过 &max.。;\n",
+        "            %end;\n",
+        "        %end;\n",
+        "        %return;\n",
+        "    %end;\n",
+        "    %let _oldnotes = %sysfunc(getoption(notes));\n",
+        "    options nonotes;\n",
+        "    data _null_;\n",
+        "        retain %do _k = 1 %to &_vcnt; _saside_bad&_k _saside_max&_k _saside_row&_k _saside_rlen&_k %end; ;\n",
+        "        if _n_ = 1 then do;\n",
+        "            %do _k = 1 %to &_vcnt;\n",
+        "                _saside_bad&_k = 0;\n",
+        "                _saside_max&_k = 0;\n",
+        "                _saside_row&_k = 0;\n",
+        "                _saside_rlen&_k = 0;\n",
+        "            %end;\n",
+        "        end;\n",
+        "        set &ds(keep=&_keep) end=_saside_eof;\n",
+        "        %do _k = 1 %to &_vcnt;\n",
+        "            _saside_l = lengthn(&&_v&_k);\n",
+        "            if _saside_l > _saside_max&_k then _saside_max&_k = _saside_l;\n",
+        "            if _saside_l > &max then do;\n",
+        "                _saside_bad&_k + 1;\n",
+        "                if _saside_bad&_k = 1 then do;\n",
+        "                    _saside_row&_k = _n_;\n",
+        "                    _saside_rlen&_k = _saside_l;\n",
+        "                end;\n",
+        "            end;\n",
+        "        %end;\n",
+        "        if _saside_eof then do;\n",
+        "            %do _k = 1 %to &_vcnt;\n",
+        "                call symputx(\"_bad&_k\", _saside_bad&_k, 'L');\n",
+        "                call symputx(\"_max&_k\", _saside_max&_k, 'L');\n",
+        "                call symputx(\"_row&_k\", _saside_row&_k, 'L');\n",
+        "                call symputx(\"_rlen&_k\", _saside_rlen&_k, 'L');\n",
+        "            %end;\n",
+        "        end;\n",
+        "    run;\n",
+        "    options &_oldnotes;\n",
+        "    %do _k = 1 %to &_vcnt;\n",
+        "        %if &&_bad&_k > 0 %then %do;\n",
+        "            %let _fail_cnt = %eval(&_fail_cnt + 1);\n",
+        "            %put WARNING: [SASIDE @CheckMaxLength] 第 &line 行: 变量 &ds..&&_v&_k 有 &&_bad&_k 条记录长度超过 &max.（最大长度 &&_max&_k..，如第 &&_row&_k 行: 长度 &&_rlen&_k..）！;\n",
+        "        %end;\n",
+        "        %else %if &_is_all = 0 %then %do;\n",
+        "            %put NOTE: [SASIDE @CheckMaxLength] 第 &line 行: 变量 &ds..&&_v&_k 长度未超过 &max.（最大实际长度 &&_max&_k..）。;\n",
+        "        %end;\n",
+        "    %end;\n",
+        "    %if &_is_all = 1 and &_fail_cnt = 0 %then %do;\n",
+        "        %put NOTE: [SASIDE @CheckMaxLength] 第 &line 行: 数据集 &ds 所有字符型变量（共 &_char_cnt 个）长度均不超过 &max.。;\n",
+        "    %end;\n",
+        "%mend _saside_chk_maxlen;\n",
+        "/* __SASIDE_ANN_END__ */\n",
+    )
+}
+
+fn unique_key_macro_definition() -> &'static str {
+    concat!(
+        "\n/* __SASIDE_ANN_BEGIN__ */\n",
+        "%macro _saside_chk_unique(ds=, by=, line=);\n",
+        "    %local _d _v _vnum _vtype _i _kcnt _missing _by_sql _ex_expr _ex_part _dup_keys _dup_rows _dup_ex _dup_ex_c _oldnotes;\n",
+        "    %let _kcnt = 0;\n",
+        "    %let _missing = 0;\n",
+        "    %let _by_sql = ;\n",
+        "    %let _ex_expr = ;\n",
+        "    %let _d = %sysfunc(open(&ds, i));\n",
+        "    %if &_d = 0 %then %do;\n",
+        "        %put WARNING: [SASIDE @CheckUniqueKey] 第 &line. 行: 无法打开数据集 &ds.;\n",
+        "        %return;\n",
+        "    %end;\n",
+        "    %let _i = 1;\n",
+        "    %do %while(%qscan(&by, &_i, %str( )) ne );\n",
+        "        %let _v = %qscan(&by, &_i, %str( ));\n",
+        "        %let _vnum = %sysfunc(varnum(&_d, &_v));\n",
+        "        %if &_vnum = 0 %then %do;\n",
+        "            %put WARNING: [SASIDE @CheckUniqueKey] 第 &line. 行: 数据集 &ds. 中不存在主键变量 &_v.;\n",
+        "            %let _missing = 1;\n",
+        "        %end;\n",
+        "        %else %do;\n",
+        "            %let _kcnt = %eval(&_kcnt + 1);\n",
+        "            %let _vtype = %sysfunc(vartype(&_d, &_vnum));\n",
+        "            %if &_vtype = C %then %do;\n",
+        "                %let _ex_part = cats(\"&_v.=\", coalescec(strip(&_v.), '<空值>'));\n",
+        "            %end;\n",
+        "            %else %do;\n",
+        "                %let _ex_part = cats(\"&_v.=\", ifc(missing(&_v.), '<空值>', strip(put(&_v., best32.))));\n",
+        "            %end;\n",
+        "            %if &_kcnt = 1 %then %do;\n",
+        "                %let _by_sql = &_v;\n",
+        "                %let _ex_expr = &_ex_part;\n",
+        "            %end;\n",
+        "            %else %do;\n",
+        "                %let _by_sql = &_by_sql, &_v;\n",
+        "                %let _ex_expr = &_ex_expr, &_ex_part;\n",
+        "            %end;\n",
+        "        %end;\n",
+        "        %let _i = %eval(&_i + 1);\n",
+        "    %end;\n",
+        "    %let _d = %sysfunc(close(&_d));\n",
+        "    %if &_missing = 1 or &_kcnt = 0 %then %return;\n",
+        "    %let _dup_keys = 0;\n",
+        "    %let _dup_rows = 0;\n",
+        "    %let _dup_ex = ;\n",
+        "    %let _dup_ex_c = 0;\n",
+        "    %let _oldnotes = %sysfunc(getoption(notes));\n",
+        "    options nonotes;\n",
+        "    proc sql noprint;\n",
+        "        select count(*), coalesce(sum(_saside_c), 0)\n",
+        "            into :_dup_keys trimmed, :_dup_rows trimmed\n",
+        "        from (\n",
+        "            select count(*) as _saside_c\n",
+        "            from &ds\n",
+        "            group by &_by_sql\n",
+        "            having count(*) > 1\n",
+        "        );\n",
+        "        %if &_dup_keys > 0 %then %do;\n",
+        "            select substrn(catx(', ', &_ex_expr), 1, 120), _saside_c\n",
+        "                into :_dup_ex trimmed, :_dup_ex_c trimmed\n",
+        "            from (\n",
+        "                select &_by_sql, count(*) as _saside_c\n",
+        "                from &ds\n",
+        "                group by &_by_sql\n",
+        "                having count(*) > 1\n",
+        "            );\n",
+        "        %end;\n",
+        "    quit;\n",
+        "    options &_oldnotes;\n",
+        "    %if &_dup_keys > 0 %then %do;\n",
+        "        %put WARNING: [SASIDE @CheckUniqueKey] 第 &line. 行: 数据集 &ds. 按主键 (&by.) 存在 &_dup_keys. 组重复（共 &_dup_rows. 条记录，如 \"%superq(_dup_ex)\" 出现 &_dup_ex_c. 次）！;\n",
+        "    %end;\n",
+        "    %else %do;\n",
+        "        %put NOTE: [SASIDE @CheckUniqueKey] 第 &line. 行: 数据集 &ds. 按主键 (&by.) 唯一（无重复记录）。;\n",
+        "    %end;\n",
+        "%mend _saside_chk_unique;\n",
+        "/* __SASIDE_ANN_END__ */\n",
+    )
+}
+
+fn not_empty_macro_definition() -> &'static str {
+    concat!(
+        "\n/* __SASIDE_ANN_BEGIN__ */\n",
+        "%macro _saside_chk_notempty(ds=, line=);\n",
+        "    %local _d _n _rc _oldnotes;\n",
+        "    %let _d = %sysfunc(open(&ds, i));\n",
+        "    %if &_d = 0 %then %do;\n",
+        "        %put WARNING: [SASIDE @CheckNotEmpty] 第 &line. 行: 无法打开数据集 &ds.;\n",
+        "        %return;\n",
+        "    %end;\n",
+        "    %let _n = %sysfunc(attrn(&_d, nlobs));\n",
+        "    %let _rc = %sysfunc(close(&_d));\n",
+        "    %if &_n < 0 %then %do;\n",
+        "        %let _oldnotes = %sysfunc(getoption(notes));\n",
+        "        options nonotes;\n",
+        "        proc sql noprint;\n",
+        "            select count(*) into :_n trimmed from &ds;\n",
+        "        quit;\n",
+        "        options &_oldnotes;\n",
+        "    %end;\n",
+        "    %if &_n <= 0 %then %do;\n",
+        "        %put WARNING: [SASIDE @CheckNotEmpty] 第 &line. 行: 数据集 &ds. 为空（0 条观测）！;\n",
+        "    %end;\n",
+        "    %else %do;\n",
+        "        %put NOTE: [SASIDE @CheckNotEmpty] 第 &line. 行: 数据集 &ds. 非空（共 &_n. 条观测）。;\n",
+        "    %end;\n",
+        "%mend _saside_chk_notempty;\n",
+        "/* __SASIDE_ANN_END__ */\n",
+    )
+}
+
+fn no_missing_macro_definition() -> &'static str {
+    concat!(
+        "\n/* __SASIDE_ANN_BEGIN__ */\n",
+        "%macro _saside_chk_nomiss(ds=, vars=, line=);\n",
+        "    %local _d _v _vnum _vcnt _i _k _keep _oldnotes;\n",
+        "    %let _vcnt = 0;\n",
+        "    %let _keep = ;\n",
+        "    %let _d = %sysfunc(open(&ds, i));\n",
+        "    %if &_d = 0 %then %do;\n",
+        "        %put WARNING: [SASIDE @CheckNoMissing] 第 &line. 行: 无法打开数据集 &ds.;\n",
+        "        %return;\n",
+        "    %end;\n",
+        "    %let _i = 1;\n",
+        "    %do %while(%qscan(&vars, &_i, %str( )) ne );\n",
+        "        %let _v = %qscan(&vars, &_i, %str( ));\n",
+        "        %let _vnum = %sysfunc(varnum(&_d, &_v));\n",
+        "        %if &_vnum = 0 %then %do;\n",
+        "            %put WARNING: [SASIDE @CheckNoMissing] 第 &line. 行: 数据集 &ds. 中不存在变量 &_v.;\n",
+        "        %end;\n",
+        "        %else %do;\n",
+        "            %let _vcnt = %eval(&_vcnt + 1);\n",
+        "            %local _v&_vcnt _bad&_vcnt _row&_vcnt;\n",
+        "            %let _v&_vcnt = &_v;\n",
+        "            %let _bad&_vcnt = 0;\n",
+        "            %let _row&_vcnt = 0;\n",
+        "            %let _keep = &_keep &_v;\n",
+        "        %end;\n",
+        "        %let _i = %eval(&_i + 1);\n",
+        "    %end;\n",
+        "    %let _d = %sysfunc(close(&_d));\n",
+        "    %if &_vcnt = 0 %then %return;\n",
+        "    %let _oldnotes = %sysfunc(getoption(notes));\n",
+        "    options nonotes;\n",
+        "    data _null_;\n",
+        "        retain %do _k = 1 %to &_vcnt; _saside_bad&_k _saside_row&_k %end; ;\n",
+        "        if _n_ = 1 then do;\n",
+        "            %do _k = 1 %to &_vcnt;\n",
+        "                _saside_bad&_k = 0;\n",
+        "                _saside_row&_k = 0;\n",
+        "            %end;\n",
+        "        end;\n",
+        "        set &ds(keep=&_keep) end=_saside_eof;\n",
+        "        %do _k = 1 %to &_vcnt;\n",
+        "            if missing(&&_v&_k) then do;\n",
+        "                _saside_bad&_k + 1;\n",
+        "                if _saside_bad&_k = 1 then _saside_row&_k = _n_;\n",
+        "            end;\n",
+        "        %end;\n",
+        "        if _saside_eof then do;\n",
+        "            %do _k = 1 %to &_vcnt;\n",
+        "                call symputx(\"_bad&_k\", _saside_bad&_k, 'L');\n",
+        "                call symputx(\"_row&_k\", _saside_row&_k, 'L');\n",
+        "            %end;\n",
+        "        end;\n",
+        "    run;\n",
+        "    options &_oldnotes;\n",
+        "    %do _k = 1 %to &_vcnt;\n",
+        "        %if &&_bad&_k > 0 %then %do;\n",
+        "            %put WARNING: [SASIDE @CheckNoMissing] 第 &line. 行: 变量 &ds..&&_v&_k 有 &&_bad&_k 条缺失记录（首次出现于第 &&_row&_k 行）！;\n",
+        "        %end;\n",
+        "        %else %do;\n",
+        "            %put NOTE: [SASIDE @CheckNoMissing] 第 &line. 行: 变量 &ds..&&_v&_k 无缺失值。;\n",
+        "        %end;\n",
+        "    %end;\n",
+        "%mend _saside_chk_nomiss;\n",
+        "/* __SASIDE_ANN_END__ */\n",
+    )
+}
+
 #[derive(Default)]
 struct MacroNeeds {
     nobs: bool,
     iso8601: bool,
     regex: bool,
     enum_chk: bool,
+    maxlen: bool,
+    unique_key: bool,
+    not_empty: bool,
+    no_missing: bool,
 }
 
 fn validate_and_render_call(
@@ -1540,6 +1990,144 @@ fn validate_and_render_call(
             ann.line
         ));
     }
+    if ann.name.eq_ignore_ascii_case("CheckMaxLength") {
+        let raw_max = ann
+            .arg("max")
+            .or_else(|| ann.arg("length"))
+            .or_else(|| ann.arg("len"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let max_len = match raw_max {
+            None => 200usize,
+            Some(s) => match s.parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    diagnostics.push(AnnotationDiagnostic {
+                        line: ann.line,
+                        message: format!(
+                            "@CheckMaxLength max 参数值无效: {s}（请使用大于 0 的整数）"
+                        ),
+                    });
+                    return None;
+                }
+            },
+        };
+        let raw_vars = ann
+            .arg("vars")
+            .or_else(|| ann.arg("var"))
+            .map(str::trim)
+            .unwrap_or("");
+        let vars_arg = if raw_vars.is_empty()
+            || raw_vars.eq_ignore_ascii_case("_all_")
+            || raw_vars.eq_ignore_ascii_case("_char_")
+        {
+            "_ALL_".to_string()
+        } else {
+            let Some(vars) = parse_vars_arg(ann) else {
+                diagnostics.push(AnnotationDiagnostic {
+                    line: ann.line,
+                    message: format!("@CheckMaxLength vars 参数值无效: {raw_vars}"),
+                });
+                return None;
+            };
+            vars.join(" ")
+        };
+        let ds = ann
+            .arg("ds")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(inferred_ds);
+        let Some(ds) = ds else {
+            diagnostics.push(AnnotationDiagnostic {
+                line: ann.line,
+                message: "@CheckMaxLength 无法自动推断输出数据集，请显式指定 ds=".into(),
+            });
+            return None;
+        };
+        needs.maxlen = true;
+        return Some(format!(
+            "%_saside_chk_maxlen(ds={ds}, vars={vars_arg}, max={max_len}, line={});",
+            ann.line
+        ));
+    }
+    if ann.name.eq_ignore_ascii_case("CheckUniqueKey") {
+        let raw_by = ann
+            .arg("by")
+            .or_else(|| ann.arg("keys"))
+            .or_else(|| ann.arg("key"))
+            .or_else(|| ann.arg("vars"))
+            .or_else(|| ann.arg("var"))
+            .map(str::trim)
+            .unwrap_or("");
+        let Some(keys) = parse_var_list(raw_by) else {
+            diagnostics.push(AnnotationDiagnostic {
+                line: ann.line,
+                message: "@CheckUniqueKey 缺少必填参数 by=".into(),
+            });
+            return None;
+        };
+        let ds = ann
+            .arg("ds")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(inferred_ds);
+        let Some(ds) = ds else {
+            diagnostics.push(AnnotationDiagnostic {
+                line: ann.line,
+                message: "@CheckUniqueKey 无法自动推断输出数据集，请显式指定 ds=".into(),
+            });
+            return None;
+        };
+        needs.unique_key = true;
+        return Some(format!(
+            "%_saside_chk_unique(ds={ds}, by={}, line={});",
+            keys.join(" "),
+            ann.line
+        ));
+    }
+    if ann.name.eq_ignore_ascii_case("CheckNotEmpty") {
+        let ds = ann
+            .arg("ds")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(inferred_ds);
+        let Some(ds) = ds else {
+            diagnostics.push(AnnotationDiagnostic {
+                line: ann.line,
+                message: "@CheckNotEmpty 无法自动推断输出数据集，请显式指定 ds=".into(),
+            });
+            return None;
+        };
+        needs.not_empty = true;
+        return Some(format!("%_saside_chk_notempty(ds={ds}, line={});", ann.line));
+    }
+    if ann.name.eq_ignore_ascii_case("CheckNoMissing") {
+        let Some(vars) = parse_vars_arg(ann) else {
+            diagnostics.push(AnnotationDiagnostic {
+                line: ann.line,
+                message: "@CheckNoMissing 缺少必填参数 vars=".into(),
+            });
+            return None;
+        };
+        let ds = ann
+            .arg("ds")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(inferred_ds);
+        let Some(ds) = ds else {
+            diagnostics.push(AnnotationDiagnostic {
+                line: ann.line,
+                message: "@CheckNoMissing 无法自动推断输出数据集，请显式指定 ds=".into(),
+            });
+            return None;
+        };
+        needs.no_missing = true;
+        return Some(format!(
+            "%_saside_chk_nomiss(ds={ds}, vars={}, line={});",
+            vars.join(" "),
+            ann.line
+        ));
+    }
     None
 }
 
@@ -1562,12 +2150,12 @@ pub fn expand_annotations(code: &str) -> ExpandedCode {
         for tok in &stmt.toks {
             if tok.kind == TokKind::Comment {
                 let raw = &code[tok.span.clone()];
-                if let Some((name, args, _)) = parse_comment_annotation(raw) {
+                for (name, args, rel_span) in parse_comment_annotations(raw) {
                     leading_anns.push(ParsedAnnotation {
                         name,
                         args,
-                        line: line_number_at(code, tok.span.start),
-                        span: tok.span.clone(),
+                        line: line_number_at(code, tok.span.start + rel_span.start),
+                        span: (tok.span.start + rel_span.start)..(tok.span.start + rel_span.end),
                     });
                 }
             } else {
@@ -1589,11 +2177,7 @@ pub fn expand_annotations(code: &str) -> ExpandedCode {
                 // 扫描本步骤直到 run;/quit; 或下一个 data/proc 步或文件末尾。
                 let mut step_ncts: Vec<Vec<&Tok>> = vec![nct];
                 let mut end_idx = s_idx;
-                let mut insert_pos = stmt.toks.last().map_or(code.len(), |t| t.span.end);
-                // 定位到语句末尾分号之后。
-                if let Some(semi) = code[insert_pos..].find(';') {
-                    insert_pos += semi + 1;
-                }
+                let mut insert_pos = stmt.end_byte;
                 let mut j = s_idx + 1;
                 while j < stmts.len() {
                     let next_nct = non_comment_toks(&stmts[j]);
@@ -1605,21 +2189,14 @@ pub fn expand_annotations(code: &str) -> ExpandedCode {
                         break;
                     }
                     let ends = is_step_end(&next_nct, code, &proc_name);
-                    let last_end = next_nct.last().map_or(code.len(), |t| t.span.end);
                     step_ncts.push(next_nct);
                     if ends {
                         end_idx = j;
-                        insert_pos = last_end;
-                        if let Some(semi) = code[insert_pos..].find(';') {
-                            insert_pos += semi + 1;
-                        }
+                        insert_pos = stmts[j].end_byte;
                         break;
                     } else {
                         end_idx = j;
-                        insert_pos = last_end;
-                        if let Some(semi) = code[insert_pos..].find(';') {
-                            insert_pos += semi + 1;
-                        }
+                        insert_pos = stmts[j].end_byte;
                     }
                     j += 1;
                 }
@@ -1719,7 +2296,23 @@ pub fn expand_annotations(code: &str) -> ExpandedCode {
     if needs.enum_chk {
         out.push_str(enum_macro_definition());
     }
-    let mut cursor = 0usize;
+    if needs.maxlen {
+        out.push_str(maxlen_macro_definition());
+    }
+    if needs.unique_key {
+        out.push_str(unique_key_macro_definition());
+    }
+    if needs.not_empty {
+        out.push_str(not_empty_macro_definition());
+    }
+    if needs.no_missing {
+        out.push_str(no_missing_macro_definition());
+    }
+    let mut cursor = if code.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
     for (pos, snippet) in insertions {
         let p = pos.clamp(cursor, code.len());
         out.push_str(&code[cursor..p]);
@@ -1797,22 +2390,39 @@ pub fn extract_declared_datasets(code: &str) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub is_char: bool,
+    pub length: usize,
+    pub format: String,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct DatasetCatalog {
     pub libraries: Vec<String>,
     pub members: HashMap<String, Vec<String>>,
+    pub columns: HashMap<(String, String), Vec<ColumnMeta>>,
+    pending_libraries: HashSet<String>,
+    pending_columns: HashSet<(String, String)>,
 }
 
 impl DatasetCatalog {
     pub fn clear(&mut self) {
         self.libraries.clear();
         self.members.clear();
+        self.columns.clear();
+        self.pending_libraries.clear();
+        self.pending_columns.clear();
     }
 
     pub fn set_libraries(&mut self, libs: Vec<String>) {
         let valid: HashSet<String> = libs.iter().map(|l| l.to_ascii_uppercase()).collect();
         self.libraries = libs;
         self.members.retain(|k, _| valid.contains(&k.to_ascii_uppercase()));
+        self.columns.retain(|(lib, _), _| valid.contains(&lib.to_ascii_uppercase()));
+        self.pending_libraries.retain(|k| valid.contains(k));
+        self.pending_columns.retain(|(lib, _)| valid.contains(lib));
     }
 
     pub fn set_members(&mut self, lib: &str, members: Vec<String>) {
@@ -1820,7 +2430,54 @@ impl DatasetCatalog {
         if !self.libraries.iter().any(|l| l.eq_ignore_ascii_case(&key)) {
             self.libraries.push(key.clone());
         }
-        self.members.insert(key, members);
+        self.members.insert(key.clone(), members);
+        self.pending_libraries.remove(&key);
+    }
+
+    pub fn set_bulk_members(&mut self, groups: Vec<(String, Vec<String>)>) {
+        for (lib, members) in groups {
+            self.set_members(&lib, members);
+        }
+    }
+
+    pub fn set_columns(&mut self, lib: &str, name: &str, cols: Vec<ColumnMeta>) {
+        let key = (lib.to_ascii_uppercase(), name.to_ascii_uppercase());
+        self.columns.insert(key.clone(), cols);
+        self.pending_columns.remove(&key);
+    }
+
+    pub fn invalidate_dataset_columns(&mut self, lib: &str, name: &str) {
+        let key = (lib.to_ascii_uppercase(), name.to_ascii_uppercase());
+        self.columns.remove(&key);
+        self.pending_columns.remove(&key);
+    }
+
+    pub fn columns_for(&self, lib: &str, name: &str) -> Option<&[ColumnMeta]> {
+        let key = (lib.to_ascii_uppercase(), name.to_ascii_uppercase());
+        self.columns.get(&key).map(Vec::as_slice)
+    }
+
+    pub fn claim_library_load(&mut self, lib: &str) -> bool {
+        let key = lib.to_ascii_uppercase();
+        let known = self.libraries.iter().any(|l| l.eq_ignore_ascii_case(&key));
+        if !known || self.members.contains_key(&key) || self.pending_libraries.contains(&key) {
+            return false;
+        }
+        self.pending_libraries.insert(key)
+    }
+
+    pub fn claim_columns_load(&mut self, lib: &str, name: &str) -> bool {
+        let lib_up = lib.to_ascii_uppercase();
+        let known = lib_up == "WORK"
+            || self.libraries.iter().any(|l| l.eq_ignore_ascii_case(&lib_up));
+        if !known {
+            return false;
+        }
+        let key = (lib_up, name.to_ascii_uppercase());
+        if self.columns.contains_key(&key) || self.pending_columns.contains(&key) {
+            return false;
+        }
+        self.pending_columns.insert(key)
     }
 }
 
@@ -1854,21 +2511,70 @@ enum CompletionCtx {
     },
 }
 
-fn detect_comment_carrier(line_before_at: &str) -> CommentCarrier {
-    if let Some(open) = line_before_at.rfind("/*") {
-        let after = &line_before_at[open + 2..];
+fn detect_comment_carrier(doc_before_at: &str) -> CommentCarrier {
+    if let Some(open) = doc_before_at.rfind("/*") {
+        let after = &doc_before_at[open + 2..];
         if !after.contains("*/") {
             return CommentCarrier::Block;
         }
     }
-    let trimmed = line_before_at.trim_start();
-    if trimmed.starts_with("**") && !trimmed.contains(';') {
+    let after_semi = doc_before_at
+        .rsplit_once(';')
+        .map_or(doc_before_at, |(_, rest)| rest);
+    let mut s = after_semi;
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some(close) = rest.find("*/") {
+                s = &rest[close + 2..];
+                continue;
+            }
+            return CommentCarrier::Block;
+        }
+        break;
+    }
+    if s.starts_with("**") {
         return CommentCarrier::DoubleStar;
     }
     CommentCarrier::Bare
 }
 
-fn analyze_completion_context(line_before_cursor: &str, line_start_byte: usize) -> Option<CompletionCtx> {
+fn has_closing_block_comment(after_cursor: &str) -> bool {
+    let close = after_cursor.find("*/");
+    let next_open = after_cursor.find("/*");
+    match (close, next_open) {
+        (Some(c), Some(o)) => c < o,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+fn has_closing_semicolon(after_cursor: &str) -> bool {
+    for (idx, line) in after_cursor.split('\n').enumerate() {
+        let trimmed = line.trim_start();
+        if idx > 0 {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("data ")
+                || lower.starts_with("data;")
+                || lower.starts_with("proc ")
+                || trimmed.starts_with("**")
+                || trimmed.starts_with("/*")
+            {
+                return false;
+            }
+        }
+        if trimmed.contains(';') {
+            return true;
+        }
+    }
+    false
+}
+
+fn analyze_completion_context(
+    doc_text: &str,
+    line_before_cursor: &str,
+    line_start_byte: usize,
+) -> Option<CompletionCtx> {
     let at_pos = line_before_cursor.rfind('@')?;
     let after_at = &line_before_cursor[at_pos + 1..];
 
@@ -1878,10 +2584,11 @@ fn analyze_completion_context(line_before_cursor: &str, line_start_byte: usize) 
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
+            let at_abs = line_start_byte + at_pos;
             return Some(CompletionCtx::AnnotationName {
-                replace_start_byte: line_start_byte + at_pos,
+                replace_start_byte: at_abs,
                 prefix: after_at.to_string(),
-                carrier: detect_comment_carrier(&line_before_cursor[..at_pos]),
+                carrier: detect_comment_carrier(&doc_text[..at_abs]),
             });
         }
         return None;
@@ -1902,9 +2609,14 @@ fn analyze_completion_context(line_before_cursor: &str, line_start_byte: usize) 
             let key = k.trim().to_ascii_lowercase();
             if !key.is_empty() {
                 match key.as_str() {
+                    "keys" | "key" => used_params.insert("by".into()),
+                    "vars" | "var" if spec_name.eq_ignore_ascii_case("CheckUniqueKey") => {
+                        used_params.insert("by".into())
+                    }
                     "var" => used_params.insert("vars".into()),
                     "regex" => used_params.insert("pattern".into()),
                     "in" | "exclude" => used_params.insert("values".into()),
+                    "length" | "len" => used_params.insert("max".into()),
                     _ => used_params.insert(key),
                 };
             }
@@ -1941,8 +2653,8 @@ fn analyze_completion_context(line_before_cursor: &str, line_start_byte: usize) 
     })
 }
 
-fn byte_to_lsp_pos(text: &str, byte_offset: usize) -> Position {
-    let clamped = byte_offset.min(text.len());
+pub(crate) fn byte_to_lsp_pos(text: &str, byte_offset: usize) -> Position {
+    let clamped = floor_char_boundary(text, byte_offset);
     let before = &text[..clamped];
     let line = before.as_bytes().iter().filter(|&&b| b == b'\n').count() as u32;
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -1961,7 +2673,7 @@ pub fn build_completion_items(
     }
     let line_start = doc_text[..cursor].rfind('\n').map_or(0, |i| i + 1);
     let line_before = &doc_text[line_start..cursor];
-    let Some(ctx) = analyze_completion_context(line_before, line_start) else {
+    let Some(ctx) = analyze_completion_context(doc_text, line_before, line_start) else {
         return Vec::new();
     };
     let end_pos = byte_to_lsp_pos(doc_text, cursor);
@@ -1973,12 +2685,9 @@ pub fn build_completion_items(
             carrier,
         } => {
             let start_pos = byte_to_lsp_pos(doc_text, replace_start_byte);
-            let line_end = doc_text[cursor..]
-                .find('\n')
-                .map_or(doc_text.len(), |i| cursor + i);
-            let rest_of_line = &doc_text[cursor..line_end];
-            let has_semi = rest_of_line.trim_start().starts_with(';');
-            let has_block_close = rest_of_line.contains("*/");
+            let after_cursor = &doc_text[cursor..];
+            let has_semi = has_closing_semicolon(after_cursor);
+            let has_block_close = has_closing_block_comment(after_cursor);
             let p_lower = prefix.to_ascii_lowercase();
             ANNOTATION_SPECS
                 .iter()
@@ -2127,70 +2836,46 @@ pub fn build_completion_items(
     }
 }
 
-pub struct SasAnnotationCompletionProvider {
-    catalog: Arc<RwLock<DatasetCatalog>>,
-}
-
-impl SasAnnotationCompletionProvider {
-    pub fn new(catalog: Arc<RwLock<DatasetCatalog>>) -> Self {
-        Self { catalog }
-    }
-}
-
-impl CompletionProvider for SasAnnotationCompletionProvider {
-    fn completions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        _trigger: CompletionContext,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Task<Result<CompletionResponse>> {
-        let doc_text = text.to_string();
-        let catalog = self
-            .catalog
-            .read()
-            .map(|c| c.clone())
-            .unwrap_or_default();
-        let items = build_completion_items(&doc_text, offset, &catalog);
-        Task::ready(Ok(CompletionResponse::Array(items)))
-    }
-
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        new_text.chars().any(|c| {
-            matches!(c, '@' | '(' | ',' | '=' | '.' | '_') || c.is_ascii_alphanumeric()
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_double_star_and_block_annotations_only() {
-        let (n1, a1, _) =
-            parse_comment_annotation("** @CheckRowNumberConsistency(ds=work.a, with=raw.dm);")
-                .unwrap();
-        assert_eq!(n1, "CheckRowNumberConsistency");
-        assert_eq!(a1, vec![("ds".into(), "work.a".into()), ("with".into(), "raw.dm".into())]);
+        let r1 = parse_comment_annotations("** @CheckRowNumberConsistency(ds=work.a, with=raw.dm);");
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].0, "CheckRowNumberConsistency");
+        assert_eq!(r1[0].1, vec![("ds".into(), "work.a".into()), ("with".into(), "raw.dm".into())]);
 
-        let (n2, a2, _) =
-            parse_comment_annotation("**@CheckRowNumberConsistency(with='raw.dm',);").unwrap();
-        assert_eq!(n2, "CheckRowNumberConsistency");
-        assert_eq!(a2, vec![("with".into(), "raw.dm".into())]);
+        let r2 = parse_comment_annotations("**@CheckRowNumberConsistency(with='raw.dm',);");
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].1, vec![("with".into(), "raw.dm".into())]);
 
-        let (n3, a3, _) =
-            parse_comment_annotation("/* @CheckRowNumberConsistency(with = &src.) */").unwrap();
-        assert_eq!(n3, "CheckRowNumberConsistency");
-        assert_eq!(a3, vec![("with".into(), "&src.".into())]);
+        let r3 = parse_comment_annotations("/* @CheckRowNumberConsistency(with = &src.) */");
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].1, vec![("with".into(), "&src.".into())]);
+
+        // 同一注释内多条注解（单行及多行）
+        let multi_ds = parse_comment_annotations(
+            "** @CheckRowNumberConsistency(with=raw.dm)\n   @CheckEnum(vars=sex, values='F, M');",
+        );
+        assert_eq!(multi_ds.len(), 2);
+        assert_eq!(multi_ds[0].0, "CheckRowNumberConsistency");
+        assert_eq!(multi_ds[1].0, "CheckEnum");
+
+        let multi_blk = parse_comment_annotations(
+            "/*\n * @CheckRowNumberConsistency(with=raw.dm)\n * @CheckEnum(vars=sex, values='F, M')\n */",
+        );
+        assert_eq!(multi_blk.len(), 2);
+        assert_eq!(multi_blk[0].0, "CheckRowNumberConsistency");
+        assert_eq!(multi_blk[1].0, "CheckEnum");
 
         // 单星注释、宏注释及普通注释均不应解析为注解
-        assert!(parse_comment_annotation("* @CheckRowNumberConsistency(with=raw.dm);").is_none());
-        assert!(parse_comment_annotation("%* @CheckRowNumberConsistency(with=raw.dm);").is_none());
-        assert!(parse_comment_annotation("/* 普通注释 @author 张三 */").is_none());
-        assert!(parse_comment_annotation("** 普通注释 @author 张三;").is_none());
-        assert!(parse_comment_annotation("** @CheckRowNumberConsistency(with=a) 其他文字;").is_none());
+        assert!(parse_comment_annotations("* @CheckRowNumberConsistency(with=raw.dm);").is_empty());
+        assert!(parse_comment_annotations("%* @CheckRowNumberConsistency(with=raw.dm);").is_empty());
+        assert!(parse_comment_annotations("/* 普通注释 @author 张三 */").is_empty());
+        assert!(parse_comment_annotations("** 普通注释 @author 张三;").is_empty());
+        assert!(parse_comment_annotations("** @CheckRowNumberConsistency(with=a) 其他文字;").is_empty());
     }
 
     #[test]
@@ -2269,10 +2954,10 @@ mod tests {
         catalog.set_libraries(vec!["RAW".into(), "WORK".into()]);
         catalog.set_members("RAW", vec!["DM".into(), "AE".into()]);
 
-        // 1. 裸输入 `@Check` -> 命中全部 5 个注解，默认插入 `** @...;` 模板
+        // 1. 裸输入 `@Check` -> 命中全部 9 个注解，默认插入 `** @...;` 模板
         let bare = "@Check";
         let items = build_completion_items(bare, bare.len(), &catalog);
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 9);
         let row_item = items
             .iter()
             .find(|i| i.label == "@CheckRowNumberConsistency")
@@ -2435,7 +3120,9 @@ mod tests {
         assert_eq!(parse_enum_values("1 2 3"), vec!["1", "2", "3"]);
         assert_eq!(parse_enum_values("A, B"), vec!["A", "B"]);
         let (_, args, _) =
-            parse_comment_annotation("** @CheckRegex(vars=x, pattern='^[A-Z]{2}-[0-9]{1,3}$');")
+            parse_comment_annotations("** @CheckRegex(vars=x, pattern='^[A-Z]{2}-[0-9]{1,3}$');")
+                .into_iter()
+                .next()
                 .unwrap();
         assert_eq!(args[1].1, "^[A-Z]{2}-[0-9]{1,3}$");
     }
@@ -2495,5 +3182,275 @@ mod tests {
         assert!(!labels.contains(&"values="));
         assert!(labels.contains(&"allow_missing="));
         assert!(labels.contains(&"ds="));
+    }
+
+    #[test]
+    fn supports_multiple_annotations_on_single_data_or_proc_step() {
+        // 1. 同一多行 `/* ... */` 注释中挂多个注解到单个 data 步
+        let blk_src = concat!(
+            "/*\n",
+            " * @CheckRowNumberConsistency(with=raw.dm)\n",
+            " * @CheckEnum(vars=sex, values='F, M')\n",
+            " * @CheckIso8601Date(vars=rfstdtc)\n",
+            " */\n",
+            "data work.dm1;\n",
+            "  set raw.dm;\n",
+            "run;\n",
+        );
+        let blk_exp = expand_annotations(blk_src);
+        assert_eq!(blk_exp.annotation_count, 3);
+        assert!(blk_exp.diagnostics.is_empty(), "{:?}", blk_exp.diagnostics);
+        assert!(blk_exp.code.contains("%_saside_chk_nobs(ds=work.dm1, with=raw.dm, line=2);"));
+        assert!(blk_exp.code.contains("mode=IN, allow_missing=1, nvals=2, line=3);"));
+        assert!(blk_exp.code.contains("%_saside_chk_iso8601(ds=work.dm1, vars=rfstdtc, line=4);"));
+
+        // 2. 同一多行 `** ... ;` 注释中挂多个注解到单个 proc sql 步
+        let ds_src = concat!(
+            "** @CheckRowNumberConsistency(with=raw.ae)\n",
+            "   @CheckNotEnum(vars=flag, values='U, UNKNOWN');\n",
+            "proc sql;\n",
+            "  create table work.ae1 as select * from raw.ae;\n",
+            "quit;\n",
+        );
+        let ds_exp = expand_annotations(ds_src);
+        assert_eq!(ds_exp.annotation_count, 2);
+        assert!(ds_exp.diagnostics.is_empty(), "{:?}", ds_exp.diagnostics);
+        assert!(ds_exp.code.contains("%_saside_chk_nobs(ds=work.ae1, with=raw.ae, line=1);"));
+        assert!(ds_exp.code.contains("mode=NOTIN, allow_missing=1, nvals=2, line=2);"));
+
+        // 3. 混合堆叠 `**` + 普通注释 + `/* */` 挂到同一 data 步
+        let stacked = concat!(
+            "** @CheckRowNumberConsistency(with=raw.dm);\n",
+            "/* 普通说明注释 */\n",
+            "/* @CheckEnum(vars=sex, values='F, M') */\n",
+            "data work.dm2;\n",
+            "  set raw.dm;\n",
+            "run;\n",
+        );
+        let st_exp = expand_annotations(stacked);
+        assert_eq!(st_exp.annotation_count, 2);
+        assert!(st_exp.diagnostics.is_empty());
+
+        // 4. 多行注释内的自动补全不重复添加 `*/` 或 `;`
+        let catalog = DatasetCatalog::default();
+        let ml_block = "/*\n * @CheckEnum(vars=sex, values='F, M')\n * @CheckRow\n */";
+        let cur = ml_block.find("@CheckRow").unwrap() + "@CheckRow".len();
+        let items = build_completion_items(ml_block, cur, &catalog);
+        assert_eq!(items.len(), 1);
+        match items[0].text_edit.as_ref().unwrap() {
+            CompletionTextEdit::Edit(e) => {
+                assert_eq!(e.new_text, "@CheckRowNumberConsistency(with=)");
+            }
+            _ => panic!("expected Edit"),
+        }
+
+        let ml_ds = "** @CheckEnum(vars=sex, values='F, M')\n   @CheckRow\n;";
+        let cur_ds = ml_ds.find("@CheckRow").unwrap() + "@CheckRow".len();
+        let items_ds = build_completion_items(ml_ds, cur_ds, &catalog);
+        assert_eq!(items_ds.len(), 1);
+        match items_ds[0].text_edit.as_ref().unwrap() {
+            CompletionTextEdit::Edit(e) => {
+                assert_eq!(e.new_text, "@CheckRowNumberConsistency(with=)");
+            }
+            _ => panic!("expected Edit"),
+        }
+
+        // 5. F3 选区运行自动吸附多条紧邻注解
+        let start = stacked.find("data work.dm2;").unwrap();
+        let combined = prepend_adjacent_annotations(stacked, start, "data work.dm2;\n  set raw.dm;\nrun;");
+        assert!(combined.contains("@CheckRowNumberConsistency"));
+        assert!(combined.contains("@CheckEnum"));
+    }
+
+    #[test]
+    fn expands_max_length_annotation_with_default_200_custom_max_and_all_vars() {
+        // 1. 省略 vars 和 max -> 默认 _ALL_ 和 200
+        let src_default = concat!(
+            "** @CheckMaxLength();\n",
+            "data work.dm_len;\n",
+            "  set raw.dm;\n",
+            "run;\n",
+        );
+        let exp = expand_annotations(src_default);
+        assert_eq!(exp.annotation_count, 1);
+        assert!(exp.diagnostics.is_empty(), "{:?}", exp.diagnostics);
+        assert!(exp.code.contains("%macro _saside_chk_maxlen("));
+        assert!(exp
+            .code
+            .contains("%_saside_chk_maxlen(ds=work.dm_len, vars=_ALL_, max=200, line=1);"));
+
+        // 2. 自定义别名 var= 与 length= 以及显式 _char_
+        let src_custom = concat!(
+            "/* @CheckMaxLength(var=aeterm, length=40) */\n",
+            "** @CheckMaxLength(vars=_char_, max=100);\n",
+            "data work.ae_len;\n",
+            "  set raw.ae;\n",
+            "run;\n",
+        );
+        let exp2 = expand_annotations(src_custom);
+        assert_eq!(exp2.annotation_count, 2);
+        assert!(exp2.diagnostics.is_empty(), "{:?}", exp2.diagnostics);
+        assert!(exp2
+            .code
+            .contains("%_saside_chk_maxlen(ds=work.ae_len, vars=aeterm, max=40, line=1);"));
+        assert!(exp2
+            .code
+            .contains("%_saside_chk_maxlen(ds=work.ae_len, vars=_ALL_, max=100, line=2);"));
+
+        // 3. 无效 max=0 / max=abc 产生诊断
+        let src_bad = concat!(
+            "** @CheckMaxLength(max=0);\n",
+            "** @CheckMaxLength(max=abc);\n",
+            "data work.bad_len;\n",
+            "  set raw.ae;\n",
+            "run;\n",
+        );
+        let exp_bad = expand_annotations(src_bad);
+        assert_eq!(exp_bad.annotation_count, 0);
+        assert_eq!(exp_bad.diagnostics.len(), 2);
+
+        // 4. 补全 @CheckMax 以及 length= 别名去重
+        let catalog = DatasetCatalog::default();
+        let ml_items = build_completion_items("** @CheckMax", "** @CheckMax".len(), &catalog);
+        assert_eq!(ml_items.len(), 1);
+        assert_eq!(ml_items[0].label, "@CheckMaxLength");
+
+        let param_src = "** @CheckMaxLength(length=50, ";
+        let p_items = build_completion_items(param_src, param_src.len(), &catalog);
+        let labels: Vec<&str> = p_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(!labels.contains(&"max="));
+        assert!(labels.contains(&"vars="));
+        assert!(labels.contains(&"ds="));
+    }
+
+    #[test]
+    fn handles_utf8_bom_and_non_ascii_code_without_panicking() {
+        // 1. UTF-8 BOM 开头的普通 SAS 代码
+        let bom_plain = "\u{feff}data work.a;\n  set sashelp.class;\nrun;\n";
+        let exp_plain = expand_annotations(bom_plain);
+        assert_eq!(exp_plain.annotation_count, 0);
+        assert!(exp_plain.diagnostics.is_empty());
+
+        // 2. UTF-8 BOM 开头紧跟 ** @CheckMaxLength();
+        let bom_ann = "\u{feff}** @CheckMaxLength();\ndata work.a;\n  set sashelp.class;\nrun;\n";
+        let exp_bom = expand_annotations(bom_ann);
+        assert_eq!(exp_bom.annotation_count, 1);
+        assert!(exp_bom.diagnostics.is_empty(), "{:?}", exp_bom.diagnostics);
+        assert!(exp_bom
+            .code
+            .contains("%_saside_chk_maxlen(ds=work.a, vars=_ALL_, max=200, line=1);"));
+        assert!(!exp_bom.code.contains('\u{feff}'));
+
+        // 3. 引号/注释外的中文、全角空格、全角标点与尾随含分号块注释
+        let mixed = "\u{feff}%put 开始运行中文;\ntitle 人口统计学；;\n\u{3000}** @CheckEnum(vars=sex, values='男|女');\ndata work.dm;\n  set raw.dm;\nrun /* a;b */;\n";
+        let exp_mixed = expand_annotations(mixed);
+        assert_eq!(exp_mixed.annotation_count, 1);
+        assert!(exp_mixed.diagnostics.is_empty(), "{:?}", exp_mixed.diagnostics);
+        assert!(!exp_mixed.code.contains('\u{feff}'));
+        let run_comment_end = exp_mixed.code.find("run /* a;b */;").unwrap() + "run /* a;b */;".len();
+        let call_pos = exp_mixed.code.find("%_saside_chk_enum(").unwrap();
+        assert!(
+            call_pos > run_comment_end,
+            "annotation call inserted before trailing comment end:\n{}",
+            exp_mixed.code
+        );
+
+        let datasets = extract_declared_datasets(mixed);
+        assert!(datasets.iter().any(|d| d.eq_ignore_ascii_case("work.dm")), "{datasets:?}");
+        assert!(datasets.iter().any(|d| d.eq_ignore_ascii_case("raw.dm")), "{datasets:?}");
+
+        // 4. 在含 BOM 与中文的文档中触发补全（with=）不崩溃
+        let comp_doc = "\u{feff}%put 中文;\n** @CheckRowNumberConsistency(with=);\ndata work.dm;\n  set raw.dm;\nrun;\n";
+        let cur = comp_doc.find("with=").unwrap() + "with=".len();
+        let items = build_completion_items(comp_doc, cur, &DatasetCatalog::default());
+        assert!(items.iter().any(|i| i.label.eq_ignore_ascii_case("raw.dm")));
+
+        // 5. 传入落在多字节 UTF-8 字符内部的字节偏移也不 panic
+        let prep = prepend_adjacent_annotations(bom_ann, 1, "data work.a;\nrun;");
+        assert_eq!(prep, "data work.a;\nrun;");
+    }
+
+    #[test]
+    fn expands_unique_key_not_empty_and_no_missing_annotations() {
+        // 1. 单步堆叠三条注解（含空 ds= 自动推断及省略括号写法）
+        let stacked = concat!(
+            "** @CheckUniqueKey(ds=, by=usubjid visitnum);\n",
+            "** @CheckNotEmpty(ds=);\n",
+            "** @CheckNotEmpty;\n",
+            "/* @CheckNoMissing(ds=, vars=usubjid trt01p) */\n",
+            "data work.vs1;\n",
+            "  set raw.vs;\n",
+            "run;\n",
+        );
+        let exp = expand_annotations(stacked);
+        assert_eq!(exp.annotation_count, 4);
+        assert!(exp.diagnostics.is_empty(), "{:?}", exp.diagnostics);
+        assert!(exp.code.contains("%macro _saside_chk_unique("));
+        assert!(exp.code.contains("%macro _saside_chk_notempty("));
+        assert!(exp.code.contains("%macro _saside_chk_nomiss("));
+        assert!(exp
+            .code
+            .contains("%_saside_chk_unique(ds=work.vs1, by=usubjid visitnum, line=1);"));
+        assert!(exp
+            .code
+            .contains("%_saside_chk_notempty(ds=work.vs1, line=2);"));
+        assert!(exp
+            .code
+            .contains("%_saside_chk_notempty(ds=work.vs1, line=3);"));
+        assert!(exp
+            .code
+            .contains("%_saside_chk_nomiss(ds=work.vs1, vars=usubjid trt01p, line=4);"));
+
+        // 2. 显式 ds= 与别名（keys=、var=、逗号分隔的引号列表）
+        let aliases = concat!(
+            "** @CheckUniqueKey(ds=raw.vs, keys='usubjid, visitnum');\n",
+            "** @CheckNoMissing(ds=raw.adsl, var=usubjid);\n",
+            "options notes;\n",
+        );
+        let exp2 = expand_annotations(aliases);
+        assert_eq!(exp2.annotation_count, 2);
+        assert!(exp2.diagnostics.is_empty(), "{:?}", exp2.diagnostics);
+        assert!(exp2
+            .code
+            .contains("%_saside_chk_unique(ds=raw.vs, by=usubjid visitnum, line=1);"));
+        assert!(exp2
+            .code
+            .contains("%_saside_chk_nomiss(ds=raw.adsl, vars=usubjid, line=2);"));
+
+        // 3. 缺少必填参数产生诊断
+        let missing = concat!(
+            "** @CheckUniqueKey(ds=work.vs);\n",
+            "** @CheckNoMissing(ds=work.adsl);\n",
+            "data work.x; set raw.x; run;\n",
+        );
+        let exp_miss = expand_annotations(missing);
+        assert_eq!(exp_miss.annotation_count, 0);
+        assert_eq!(exp_miss.diagnostics.len(), 2);
+
+        // 4. 自动补全前缀、别名去重与数据集值补全
+        let mut catalog = DatasetCatalog::default();
+        catalog.set_libraries(vec!["RAW".into()]);
+        catalog.set_members("RAW", vec!["DM".into()]);
+
+        let u_items = build_completion_items("** @CheckU", "** @CheckU".len(), &catalog);
+        assert_eq!(u_items.len(), 1);
+        assert_eq!(u_items[0].label, "@CheckUniqueKey");
+
+        let ne_items = build_completion_items("** @CheckNotE", "** @CheckNotE".len(), &catalog);
+        assert!(ne_items.iter().any(|i| i.label == "@CheckNotEmpty"));
+
+        let nm_items = build_completion_items("** @CheckNoM", "** @CheckNoM".len(), &catalog);
+        assert_eq!(nm_items.len(), 1);
+        assert_eq!(nm_items[0].label, "@CheckNoMissing");
+
+        let key_param = "** @CheckUniqueKey(keys=usubjid, ";
+        let kp_items = build_completion_items(key_param, key_param.len(), &catalog);
+        let kp_labels: Vec<&str> = kp_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(!kp_labels.contains(&"by="));
+        assert!(kp_labels.contains(&"ds="));
+
+        let ds_src = "** @CheckNotEmpty(ds=RAW.";
+        let ds_items = build_completion_items(ds_src, ds_src.len(), &catalog);
+        assert!(ds_items.iter().any(|i| i.label == "RAW.DM"));
     }
 }

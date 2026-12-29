@@ -53,7 +53,9 @@ gpui_kit::actions!(
         WorkspaceFind,
         WorkspaceReplace,
         GoToLine,
-        SelectColorTheme
+        SelectColorTheme,
+        CommentLines,
+        UncommentLines
     ]
 );
 
@@ -1806,6 +1808,8 @@ pub struct IdeApp {
     update_cancel: Option<Arc<AtomicBool>>,
     update_notes_scroll: ScrollHandle,
     dataset_catalog: Arc<std::sync::RwLock<crate::annotations::DatasetCatalog>>,
+    catalog_engine_tx: Arc<std::sync::RwLock<crate::sas::engine::CommandSender>>,
+    auto_preload_catalog: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2419,11 +2423,14 @@ impl IdeApp {
             },
         );
 
+        #[cfg(not(test))]
+        let engine = EngineHandle::spawn();
+        #[cfg(test)]
+        let engine = EngineHandle::disconnected();
+        let catalog_engine_tx = Arc::new(std::sync::RwLock::new(engine.command_sender()));
+
         let mut this = Self {
-            #[cfg(not(test))]
-            engine: EngineHandle::spawn(),
-            #[cfg(test)]
-            engine: EngineHandle::disconnected(),
+            engine,
             status: EngineStatus::Connecting,
             status_detail: "正在连接 SAS 9.4 工作区...".to_string(),
             workspace_dir,
@@ -2539,6 +2546,8 @@ impl IdeApp {
             dataset_catalog: Arc::new(std::sync::RwLock::new(
                 crate::annotations::DatasetCatalog::default(),
             )),
+            catalog_engine_tx,
+            auto_preload_catalog: true,
         };
         if let Some(e) = iom_config_error {
             this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
@@ -2653,6 +2662,9 @@ impl IdeApp {
             EngineEvent::WorkspaceReady { info, libraries } => {
                 self.clear_workspace_data(cx);
                 self.apply_libraries(libraries, cx);
+                if self.auto_preload_catalog {
+                    self.engine.load_completion_catalog();
+                }
                 if self.iom_connecting {
                     self.iom_connecting = false;
                     self.iom_error = None;
@@ -2844,6 +2856,11 @@ impl IdeApp {
                 self.dataset_selection = DatasetSelection::default();
                 match datasets {
                     Ok(datasets) => {
+                        if let Ok(mut cat) = self.dataset_catalog.write() {
+                            for d in &datasets {
+                                cat.invalidate_dataset_columns(&d.lib, &d.name);
+                            }
+                        }
                         self.datasets = datasets;
                         self.refresh_open_dataset_tabs();
                     }
@@ -2853,6 +2870,9 @@ impl IdeApp {
                         }
                         self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] 刷新数据集列表失败：{e}"));
                     }
+                }
+                if self.auto_preload_catalog {
+                    self.engine.load_completion_catalog();
                 }
                 if !listing.trim().is_empty() {
                     self.listing_lines = listing
@@ -2912,6 +2932,21 @@ impl IdeApp {
                     }
                     match &result {
                         Ok(payload) => {
+                            if let Ok(mut cat) = self.dataset_catalog.write() {
+                                if cat.columns_for(&lib, &name).is_none() {
+                                    let cols = payload
+                                        .columns
+                                        .iter()
+                                        .map(|c| crate::annotations::ColumnMeta {
+                                            name: c.clone(),
+                                            is_char: false,
+                                            length: 0,
+                                            format: String::new(),
+                                        })
+                                        .collect();
+                                    cat.set_columns(&lib, &name, cols);
+                                }
+                            }
                             let loaded = payload.rows.len();
                             let delegate = DatasetTable::from_payload(payload);
                             table.update(cx, |state, cx| {
@@ -2929,27 +2964,53 @@ impl IdeApp {
             EngineEvent::LibrariesRefreshed(result) => {
                 if self.refreshing_libraries {
                     self.refreshing_libraries = false;
+                    let ok = result.is_ok();
                     self.apply_libraries(result, cx);
+                    if ok && self.auto_preload_catalog {
+                        self.engine.load_completion_catalog();
+                    }
                 }
             }
             EngineEvent::LibraryMembers { lib, result } => {
                 let key = lib.to_ascii_uppercase();
-                // 切换工作区或取消分配后，旧请求不应重新填充成员缓存。
+                let known_lib = self
+                    .libraries
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(&key));
+                if let Ok(ref list) = result {
+                    if known_lib {
+                        let names: Vec<String> = list.iter().map(|m| m.name.clone()).collect();
+                        self.notify_diff_library_members(&key, &names, cx);
+                    }
+                }
+                // 切换工作区或取消分配后，旧请求不应重新填充侧栏成员缓存。
                 if !matches!(self.library_members.get(&key), Some(LibMembers::Loading)) {
                     return;
                 }
                 let members = match result {
-                    Ok(members) => {
-                        let names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
-                        self.notify_diff_library_members(&key, &names, cx);
-                        LibMembers::Ready(members)
-                    }
+                    Ok(members) => LibMembers::Ready(members),
                     Err(e) => {
                         self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] 读取库 {key} 失败：{e}"));
                         LibMembers::Error(e)
                     }
                 };
                 self.library_members.insert(key, members);
+            }
+            EngineEvent::CompletionCatalogLoaded(result) => {
+                if let Ok(groups) = result {
+                    if let Ok(mut cat) = self.dataset_catalog.write() {
+                        cat.set_bulk_members(groups);
+                    }
+                }
+                return;
+            }
+            EngineEvent::DatasetColumnsLoaded { lib, name, result } => {
+                if let Ok(cols) = result {
+                    if let Ok(mut cat) = self.dataset_catalog.write() {
+                        cat.set_columns(&lib, &name, cols);
+                    }
+                }
+                return;
             }
             EngineEvent::DiffLoaded { seq, req, result } => {
                 let target = self.groups.iter().flat_map(|g| g.tabs.iter()).find_map(|t| {
@@ -3406,14 +3467,30 @@ impl IdeApp {
 
     fn new_editor(&self, text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
         let catalog = self.dataset_catalog.clone();
+        let tx_cell = self.catalog_engine_tx.clone();
         cx.new(|cx| {
             let mut state = EditorState::new(window, cx).searchable(false).default_value(text.to_string());
             if sas {
+                let fetcher: crate::completion::CatalogFetcher = Arc::new(move |req| {
+                    if let Ok(tx) = tx_cell.read() {
+                        match req {
+                            crate::completion::CatalogFetch::Library(lib) => tx.load_library(&lib),
+                            crate::completion::CatalogFetch::Columns(lib, ds) => {
+                                tx.load_dataset_columns(&lib, &ds);
+                            }
+                        }
+                    }
+                });
                 state = state.language("sas");
                 state.set_highlighter_factory(sas_highlighter_factory(), cx);
-                state.lsp_mut().completion_provider = Some(std::rc::Rc::new(
-                    crate::annotations::SasAnnotationCompletionProvider::new(catalog),
+                let lsp = state.lsp_mut();
+                lsp.completion_provider = Some(std::rc::Rc::new(
+                    crate::completion::SasCompletionProvider::new(catalog, Some(fetcher)),
                 ));
+                lsp.set_completion_highlighter(std::rc::Rc::new(
+                    crate::completion::sas_completion_highlighter,
+                ));
+                lsp.completion_menu.max_width = px(400.);
             }
             state
         })
@@ -5631,6 +5708,47 @@ impl IdeApp {
         }
     }
 
+    fn comment_active_editor(
+        &mut self,
+        uncomment: bool,
+        require_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_picker.is_some()
+            || self.iom_open
+            || self.picker_open
+            || self.save_project_open
+            || self.search.replacing
+        {
+            return;
+        }
+        let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() else {
+            return;
+        };
+        if require_focus && !editor.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if !require_focus {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        }
+        editor.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let reversed = state.is_selection_reversed();
+            let edit = if uncomment {
+                crate::syntax::uncomment_lines(&text, sel)
+            } else {
+                crate::syntax::comment_lines(&text, sel)
+            };
+            if let Some(edit) = edit {
+                state.set_selected_range(edit.replace_range, cx);
+                state.replace(edit.replacement, window, cx);
+                state.set_selected_range_with_direction(edit.new_selection, reversed, cx);
+            }
+        });
+    }
+
     fn editor_command(
         &mut self,
         action: Box<dyn Action>,
@@ -7066,6 +7184,21 @@ impl IdeApp {
             )
             .separator()
             .item(
+                menu_item(&e, "注释", |this, w, cx| {
+                    this.comment_active_editor(false, false, w, cx)
+                })
+                .action(Box::new(CommentLines))
+                .disabled(!has_editor),
+            )
+            .item(
+                menu_item(&e, "取消注释", |this, w, cx| {
+                    this.comment_active_editor(true, false, w, cx)
+                })
+                .action(Box::new(UncommentLines))
+                .disabled(!has_editor),
+            )
+            .separator()
+            .item(
                 menu_item(&e, "查找", move |this, w, cx| {
                     if log { this.log_focus.focus(w, cx); }
                     this.open_find(false, w, cx)
@@ -7817,6 +7950,8 @@ impl IdeApp {
                     }))
                     .on_action(|_: &RunSelection, _, _| {})
                     .on_action(|_: &SaveFile, _, _| {})
+                    .on_action(|_: &CommentLines, _, _| {})
+                    .on_action(|_: &UncommentLines, _, _| {})
                     .child(if edit.folder { svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)) } else { file_icon(15.) })
                     .child(div().flex_1().min_w_0().h(px(22.)).bg(hsla(INPUT_BG)).border_1()
                         .border_color(hsla(if edit.error.is_some() { ERROR_FG } else { ACCENT }))
@@ -9519,6 +9654,8 @@ impl IdeApp {
                 // 输入框仍可剪切、粘贴和撤销，但不能操作背后的文件和工作台。
                 .on_action(|_: &RunSelection, _, _| {})
                 .on_action(|_: &SaveFile, _, _| {})
+                .on_action(|_: &CommentLines, _, _| {})
+                .on_action(|_: &UncommentLines, _, _| {})
                 .on_action(|_: &NewFile, _, _| {})
                 .on_action(|_: &OpenFile, _, _| {})
                 .on_action(|_: &GoToLine, _, _| {})
@@ -12143,6 +12280,12 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &SelectColorTheme, window, cx| {
                 this.open_theme_picker(window.focused(cx), window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CommentLines, window, cx| {
+                this.comment_active_editor(false, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UncommentLines, window, cx| {
+                this.comment_active_editor(true, true, window, cx);
+            }))
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp,
@@ -12952,7 +13095,7 @@ mod search_tests {
                 w.within("popup-menu").click(index, cx);
             });
         };
-        choose_edit(cx, 9); // 编辑 > 查找
+        choose_edit(cx, 12); // 编辑 > 查找
         cx.update(|w, cx| {
             w.render_frame(cx);
             let app = view.read(cx);
@@ -12965,7 +13108,7 @@ mod search_tests {
             w.click("find-next", cx);
             assert_eq!(view.read(cx).find.results.current, 1);
         });
-        choose_edit(cx, 13); // 编辑 > 跳转到行
+        choose_edit(cx, 16); // 编辑 > 跳转到行
         cx.update(|w, cx| {
             w.render_frame(cx);
             let app = view.read(cx);
@@ -12974,14 +13117,14 @@ mod search_tests {
         });
         press(cx, "escape");
         cx.update(|w, cx| view.update(cx, |app, cx| app.focus_active_editor(w, cx)));
-        choose_edit(cx, 9);
+        choose_edit(cx, 12);
         cx.update(|w, cx| {
             w.render_frame(cx);
             assert!(matches!(view.read(cx).find.target, Some(FindTarget::Editor(_))));
             view.update(cx, |app, cx| app.close_active_tab(w, cx));
             assert!(view.read(cx).active_tab().is_none());
         });
-        choose_edit(cx, 9);
+        choose_edit(cx, 12);
         cx.update(|w, cx| {
             w.render_frame(cx);
             assert_eq!(view.read(cx).find.target, Some(FindTarget::Log));
@@ -14355,6 +14498,7 @@ mod search_tests {
             let shift = Modifiers { shift: true, ..Default::default() };
             w.click_with_modifiers(("file-row", 4usize), shift, cx);
             view.update(cx, |app, cx| {
+                app.auto_preload_catalog = false;
                 app.engine = engine;
                 app.run_explorer_selected(w, cx);
                 assert_eq!(app.pending_runs.len(), 3);
@@ -14720,6 +14864,10 @@ mod search_tests {
         let (engine, commands, events) = EngineHandle::channels();
         cx.update(|w, cx| {
             view.update(cx, |app, cx| {
+                if let Ok(mut slot) = app.catalog_engine_tx.write() {
+                    *slot = engine.command_sender();
+                }
+                app.auto_preload_catalog = false;
                 app.engine = engine;
                 app.spawn_engine_listener(w, cx);
             });
@@ -16172,11 +16320,167 @@ mod search_tests {
         }
 
         // 验证补全数据集联动
-        let catalog = crate::annotations::DatasetCatalog {
-            libraries: vec!["RAW".into()],
-            members: [("RAW".into(), vec!["DM".into()])].into_iter().collect(),
-        };
+        let mut catalog = crate::annotations::DatasetCatalog::default();
+        catalog.set_libraries(vec!["RAW".into()]);
+        catalog.set_members("RAW", vec!["DM".into()]);
         let items = crate::annotations::build_completion_items("** @", 4, &catalog);
         assert!(items.iter().any(|i| i.label == "@CheckRowNumberConsistency"));
+    }
+
+    #[gpui_kit::test]
+    fn opens_and_runs_utf8_bom_sas_file_with_chinese_and_annotation_after_iom_connect(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let sas_path = dir.path().join("bom_cn.sas");
+        let src = "\u{feff}%put 开始运行中文;\n** @CheckMaxLength();\ndata work.bom_out;\n  set sashelp.class;\nrun;\n";
+        fs::write(&sas_path, src.as_bytes()).unwrap();
+
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock IOM".into(),
+                libraries: Ok(libs(&["WORK", "SASHELP"])),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.run_all(w, cx);
+            });
+        });
+
+        match commands.try_recv() {
+            Ok(Command::Submit { code, debug: false }) => {
+                assert!(!code.contains('\u{feff}'), "BOM leaked into submitted code: {code}");
+                assert!(code.contains("%macro _saside_chk_maxlen("));
+                assert!(code.contains("%_saside_chk_maxlen(ds=work.bom_out, vars=_ALL_, max=200, line=2);"));
+            }
+            Ok(_) => panic!("expected Submit command"),
+            Err(e) => panic!("expected Submit command, got {e:?}"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn comment_and_uncomment_shortcuts_support_single_multiline_and_undo(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let sas_path = dir.path().join("comment_test.sas");
+        let initial = "data work.a;\n  set sashelp.class;\nrun;\n";
+        fs::write(&sas_path, initial).unwrap();
+
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.focus(w, cx);
+                state.set_selected_range(2..2, cx);
+            });
+            editor
+        });
+
+        // 1. 单行 Ctrl+/ 注释并标记 dirty；Ctrl+Z 一步撤销
+        cx.simulate_keystrokes("ctrl-/");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).value().as_str(),
+                "/* data work.a; */\n  set sashelp.class;\nrun;\n"
+            );
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), initial);
+        });
+
+        // 2. 多行选区 Ctrl+/ 注释，再用 Ctrl+Shift+/ 取消注释还原
+        cx.update(|_, cx| {
+            let end = initial.find("run;").unwrap();
+            editor.update(cx, |state, cx| state.set_selected_range(0..end, cx));
+        });
+        cx.simulate_keystrokes("ctrl-/");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).value().as_str(),
+                "/* data work.a; */\n  /* set sashelp.class; */\nrun;\n"
+            );
+        });
+        cx.simulate_keystrokes("ctrl-shift-/");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), initial);
+        });
+
+        // 3. 光标置于多行块注释内部，Ctrl+Shift+/ 取消整块注释
+        let block = "/*\n  x = 1;\n  y = 2;\n*/\nrun;\n";
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value(block, w, cx);
+                let pos = block.find("x = 1;").unwrap();
+                state.set_selected_range(pos..pos, cx);
+            });
+        });
+        cx.simulate_keystrokes("ctrl-shift-/");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), "  x = 1;\n  y = 2;\nrun;\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sas_eg_completion_suggests_procs_and_datasets_and_accepts_enter(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("eg_comp.sas"), "").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock".into(),
+                libraries: Ok(libs(&["WORK", "RAW", "SASHELP"])),
+            })
+            .unwrap();
+        events
+            .try_send(EngineEvent::CompletionCatalogLoaded(Ok(vec![
+                ("WORK".into(), vec!["DM1".into()]),
+                ("RAW".into(), vec!["AE".into()]),
+                ("SASHELP".into(), vec!["CLASS".into()]),
+            ])))
+            .unwrap();
+        cx.run_until_parked();
+
+        // 1. 直接验证编辑器挂接的 catalog 已同步全部逻辑库数据集
+        cx.update(|_, cx| {
+            let mut cat = view.read(cx).dataset_catalog.write().unwrap();
+            let proc_items = crate::completion::build_sas_completion_items("proc c", 6, false, &mut cat, None);
+            assert_eq!(proc_items.first().map(|i| i.label.as_str()), Some("compare"));
+
+            let ds_items = crate::completion::build_sas_completion_items("set ", 4, false, &mut cat, None);
+            let ds_labels: Vec<&str> = ds_items.iter().map(|i| i.label.as_str()).collect();
+            assert!(ds_labels.contains(&"WORK.DM1"), "{ds_labels:?}");
+            assert!(ds_labels.contains(&"RAW.AE"), "{ds_labels:?}");
+            assert!(ds_labels.contains(&"SASHELP.CLASS"), "{ds_labels:?}");
+        });
+
+        // 2. 聚焦编辑器输入 `proc c` -> 弹出补全菜单并回车接受 `compare`
+        let editor = cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| state.focus(w, cx));
+            editor
+        });
+        cx.simulate_input("proc c");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), "proc compare");
+        });
     }
 }

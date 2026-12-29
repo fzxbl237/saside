@@ -130,6 +130,12 @@ pub enum EngineEvent {
         result: Result<(crate::diff::Dataset, crate::diff::Dataset), String>,
     },
     LibraryMembers { lib: String, result: Result<Vec<DatasetInfo>, String> },
+    CompletionCatalogLoaded(Result<Vec<(String, Vec<String>)>, String>),
+    DatasetColumnsLoaded {
+        lib: String,
+        name: String,
+        result: Result<Vec<crate::annotations::ColumnMeta>, String>,
+    },
     Stopped,
 }
 
@@ -143,8 +149,28 @@ pub(crate) enum Command {
     ConvertRtfToPdf { path: String },
     RefreshLibraries,
     LoadLibrary { lib: String },
+    LoadCompletionCatalog,
+    LoadDatasetColumns { lib: String, name: String },
     Cancel,
     Shutdown,
+}
+
+#[derive(Clone)]
+pub struct CommandSender {
+    tx: Sender<Command>,
+}
+
+impl CommandSender {
+    pub fn load_library(&self, lib: &str) {
+        let _ = self.tx.send(Command::LoadLibrary { lib: lib.to_string() });
+    }
+
+    pub fn load_dataset_columns(&self, lib: &str, name: &str) {
+        let _ = self.tx.send(Command::LoadDatasetColumns {
+            lib: lib.to_string(),
+            name: name.to_string(),
+        });
+    }
 }
 
 pub struct EngineHandle {
@@ -205,9 +231,25 @@ impl EngineHandle {
         self.tx.send(Command::RefreshLibraries).map_err(|_| "SAS 引擎已停止".to_string())
     }
 
+    pub fn command_sender(&self) -> CommandSender {
+        CommandSender { tx: self.tx.clone() }
+    }
+
     pub fn load_library(&self, lib: &str) -> Result<(), String> {
         self.tx.send(Command::LoadLibrary { lib: lib.to_string() })
             .map_err(|_| "SAS 引擎已停止".to_string())
+    }
+
+    pub fn load_completion_catalog(&self) {
+        let _ = self.tx.send(Command::LoadCompletionCatalog);
+    }
+
+    #[cfg(test)]
+    pub fn load_dataset_columns(&self, lib: &str, name: &str) {
+        let _ = self.tx.send(Command::LoadDatasetColumns {
+            lib: lib.to_string(),
+            name: name.to_string(),
+        });
     }
 
     pub fn fetch_output_file(&self, path: &str) -> Result<(), String> {
@@ -505,6 +547,24 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         None => Err("SAS 工作区尚未连接".into()),
                     };
                     let _ = ev_tx.send_blocking(EngineEvent::LibraryMembers { lib, result });
+                }
+                Command::LoadCompletionCatalog => {
+                    let result = match ws.as_ref() {
+                        Some(w) => query_completion_catalog(&w.language),
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::CompletionCatalogLoaded(result));
+                }
+                Command::LoadDatasetColumns { lib, name } => {
+                    let result = match ws.as_ref() {
+                        Some(w) => query_dataset_columns(&w.language, &lib, &name),
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::DatasetColumnsLoaded {
+                        lib,
+                        name,
+                        result,
+                    });
                 }
                 Command::Cancel => {
                     deferred.retain(|c| !matches!(c, Command::Submit { .. }));
@@ -1821,6 +1881,89 @@ fn query_library_datasets(language: &IDispatch, lib: &str) -> Result<Vec<Dataset
     Ok(out)
 }
 
+fn query_completion_catalog(language: &IDispatch) -> Result<Vec<(String, Vec<String>)>, String> {
+    let body = r#"
+        set sashelp.vmember(keep=libname memname memtype);
+        where memtype in ('DATA', 'VIEW')
+          and upcase(libname) not in ('MAPS', 'MAPSSAS', 'MAPSGFK');
+        if _n_ > 5000 then stop;
+        putlog '@SI:M|' libname '|' memname;"#;
+    parse_completion_catalog(&metadata_log(language, body)?)
+}
+
+fn parse_completion_catalog(log: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for row in metadata_rows(log)? {
+        let Some((lib, mem)) = row.strip_prefix("M|").and_then(|r| r.split_once('|')) else {
+            continue;
+        };
+        let lib = lib.trim().to_ascii_uppercase();
+        let mem = mem.trim();
+        if !valid_sas_name(&lib) || mem.is_empty() {
+            continue;
+        }
+        grouped.entry(lib).or_default().push(mem.to_string());
+    }
+    let out = grouped
+        .into_iter()
+        .map(|(lib, mut list)| {
+            list.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+            list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            (lib, list)
+        })
+        .collect();
+    Ok(out)
+}
+
+fn query_dataset_columns(
+    language: &IDispatch,
+    lib: &str,
+    name: &str,
+) -> Result<Vec<crate::annotations::ColumnMeta>, String> {
+    if !valid_sas_name(lib) || !valid_sas_name(name) {
+        return Err(format!("无效的数据集名: {lib}.{name}"));
+    }
+    let lib_up = lib.to_ascii_uppercase();
+    let name_up = name.to_ascii_uppercase();
+    let body = format!(
+        r#"
+        set sashelp.vcolumn(keep=libname memname name type length format);
+        where upcase(libname)='{lib_up}' and upcase(memname)='{name_up}';
+        putlog '@SI:C|' name '|' type '|' length :best32. '|' format;"#
+    );
+    parse_dataset_columns(&metadata_log(language, &body)?)
+}
+
+fn parse_dataset_columns(log: &str) -> Result<Vec<crate::annotations::ColumnMeta>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in metadata_rows(log)? {
+        let Some(rest) = row.strip_prefix("C|") else {
+            continue;
+        };
+        let mut fields = rest.splitn(4, '|');
+        let name = fields.next().unwrap_or("").trim();
+        if name.is_empty() || !seen.insert(name.to_ascii_uppercase()) {
+            continue;
+        }
+        let col_type = fields.next().unwrap_or("").trim();
+        let is_char = col_type.eq_ignore_ascii_case("char");
+        let length = fields
+            .next()
+            .and_then(|s| parse_uint(s.trim()).ok())
+            .unwrap_or(0) as usize;
+        let format = fields.next().unwrap_or("").trim().to_string();
+        out.push(crate::annotations::ColumnMeta {
+            name: name.to_string(),
+            is_char,
+            length,
+            format,
+        });
+    }
+    Ok(out)
+}
+
 /// 仅查询本次运行实际输出/更新的目标数据集元数据；若无输出数据集则跳过 SAS 查询。
 fn query_specific_datasets(
     language: &IDispatch,
@@ -2264,7 +2407,12 @@ pub fn run_engine_cli(code: String) -> i32 {
             }
             Ok(EngineEvent::OutputFileFetched { .. }) => {}
             Ok(EngineEvent::DatasetLoaded { .. }) => {}
-            Ok(EngineEvent::LibrariesRefreshed(_) | EngineEvent::LibraryMembers { .. }) => {}
+            Ok(
+                EngineEvent::LibrariesRefreshed(_)
+                | EngineEvent::LibraryMembers { .. }
+                | EngineEvent::CompletionCatalogLoaded(_)
+                | EngineEvent::DatasetColumnsLoaded { .. }
+            ) => {}
             Ok(EngineEvent::RunFailed(e)) => {
                 eprintln!("[engine] 运行失败: {e}");
                 return 1;
@@ -2277,7 +2425,10 @@ pub fn run_engine_cli(code: String) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_datasets, parse_libraries, query_libraries, read_metadata_log, user_code_arg};
+    use super::{
+        parse_completion_catalog, parse_dataset_columns, parse_datasets, parse_libraries,
+        query_libraries, read_metadata_log, user_code_arg,
+    };
 
     #[test]
     fn iom_submit_strips_only_the_leading_bom() {
@@ -3350,8 +3501,10 @@ mod tests {
             "run;\n",
             "** @CheckEnum(vars=sex_ok sex_bad, values='F, M');\n",
             "/* @CheckEnum(vars=sex_req, values='F, M', allow_missing=false) */\n",
-            "** @CheckEnum(vars=sex_cn, values='男|女');\n",
-            "/* @CheckEnum(vars=sex_num, values='1, 2') */\n",
+            "/*\n",
+            " * @CheckEnum(vars=sex_cn, values='男|女')\n",
+            " * @CheckEnum(vars=sex_num, values='1, 2')\n",
+            " */\n",
             "** @CheckNotEnum(vars=flag_ok flag_bad, values='U, UNKNOWN');\n",
             "data work.en_ds;\n",
             "  length sex_ok sex_bad sex_req sex_cn flag_ok flag_bad $16;\n",
@@ -3404,6 +3557,307 @@ mod tests {
         assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckNotEnum") && l.text.contains("flag_ok")), "{raw_log}");
         assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Warning && l.text.contains("@CheckNotEnum") && l.text.contains("flag_bad") && l.text.contains("2 条记录")), "{raw_log}");
         assert!(lines.iter().all(|l| !l.text.contains("%macro _saside_chk_regex") && !l.text.contains("%macro _saside_chk_enum")));
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_executes_check_max_length_annotation() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let src = concat!(
+            "** @CheckMaxLength(vars=ok_short ok_wide_short bad_over num_v missing_v);\n",
+            "data work.ml_ds;\n",
+            "  length ok_short $50 ok_wide_short bad_over $300;\n",
+            "  num_v = 123;\n",
+            "  ok_short = 'hello'; ok_wide_short = repeat('z', 199); bad_over = repeat('x', 200); output;\n",
+            "  ok_short = 'world'; ok_wide_short = 'short';           bad_over = repeat('y', 249); output;\n",
+            "  ok_short = '';      ok_wide_short = '';                bad_over = repeat('a', 199); output;\n",
+            "run;\n",
+            "** @CheckMaxLength(max=10);\n",
+            "data work.ml_dirty;\n",
+            "  length a $5 b $30;\n",
+            "  a = 'ok'; b = repeat('b', 14); output;\n",
+            "run;\n",
+            "** @CheckMaxLength(max=10);\n",
+            "data work.ml_clean;\n",
+            "  length a $5 b $30;\n",
+            "  a = 'ok'; b = repeat('c', 9); output;\n",
+            "run;\n",
+        );
+        let expanded = crate::annotations::expand_annotations(src);
+        assert_eq!(expanded.annotation_count, 3);
+        assert!(expanded.diagnostics.is_empty(), "{:?}", expanded.diagnostics);
+
+        engine.submit(expanded.code);
+        let mut raw_log = String::new();
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } => {}
+                EngineEvent::LogChunk(c) => raw_log.push_str(&c),
+                EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                EngineEvent::RunFinished { log, .. } => {
+                    raw_log.push_str(&log);
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let mut parser = crate::sas::log::LogStreamParser::new();
+        let mut lines = parser.push_chunk(&raw_log);
+        lines.extend(parser.finish());
+        let summary = parser.summary();
+
+        assert_eq!(summary.errors, 0, "raw_log:\n{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckMaxLength") && l.text.contains("ok_short")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckMaxLength") && l.text.contains("ok_wide_short")), "{raw_log}");
+        let joined_warnings = lines
+            .iter()
+            .filter(|l| l.kind == crate::sas::log::LogKind::Warning)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined_warnings.contains("@CheckMaxLength") && joined_warnings.contains("bad_over") && joined_warnings.contains("2 条记录") && joined_warnings.contains("250"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckMaxLength") && joined_warnings.contains("num_v") && joined_warnings.contains("不是字符型"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckMaxLength") && joined_warnings.contains("missing_v") && joined_warnings.contains("不存在变量"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckMaxLength") && joined_warnings.contains("work.ml_dirty.b") && joined_warnings.contains("15"), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckMaxLength") && l.text.contains("work.ml_clean") && l.text.contains("所有字符型变量")), "{raw_log}");
+        assert!(lines.iter().all(|l| !l.text.contains("%macro _saside_chk_maxlen")));
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_executes_unique_key_not_empty_and_no_missing_annotations() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let src = concat!(
+            "** @CheckUniqueKey(by=usubjid visitnum);\n",
+            "** @CheckNotEmpty();\n",
+            "** @CheckNoMissing(vars=usubjid visitnum);\n",
+            "data work.uk_ok;\n",
+            "  length usubjid $16;\n",
+            "  usubjid='01'; visitnum=1; output;\n",
+            "  usubjid='01'; visitnum=2; output;\n",
+            "  usubjid='02'; visitnum=1; output;\n",
+            "run;\n",
+            "** @CheckUniqueKey(by=usubjid visitnum);\n",
+            "** @CheckUniqueKey(by=usubjid no_such_key);\n",
+            "/* @CheckNoMissing(vars=usubjid trt01p num_miss no_such_var) */\n",
+            "data work.uk_dup;\n",
+            "  length usubjid trt01p $16;\n",
+            "  usubjid='01'; visitnum=2; trt01p='A'; num_miss=1;  output;\n",
+            "  usubjid='01'; visitnum=2; trt01p='';  num_miss=.;  output;\n",
+            "  usubjid='02'; visitnum=.; trt01p='B'; num_miss=.A; output;\n",
+            "  usubjid='02'; visitnum=.; trt01p='B'; num_miss=2;  output;\n",
+            "run;\n",
+            "** @CheckNotEmpty();\n",
+            "** @CheckUniqueKey(by=usubjid);\n",
+            "** @CheckNoMissing(vars=usubjid);\n",
+            "data work.empty_ds;\n",
+            "  length usubjid $16;\n",
+            "  usubjid='';\n",
+            "  if 0;\n",
+            "run;\n",
+            "** @CheckNotEmpty(ds=work.empty_view);\n",
+            "data work.empty_view / view=work.empty_view;\n",
+            "  set work.empty_ds;\n",
+            "run;\n",
+        );
+        let expanded = crate::annotations::expand_annotations(src);
+        assert_eq!(expanded.annotation_count, 10);
+        assert!(expanded.diagnostics.is_empty(), "{:?}", expanded.diagnostics);
+
+        engine.submit(expanded.code);
+        let mut raw_log = String::new();
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } => {}
+                EngineEvent::LogChunk(c) => raw_log.push_str(&c),
+                EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                EngineEvent::RunFinished { log, .. } => {
+                    raw_log.push_str(&log);
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let mut parser = crate::sas::log::LogStreamParser::new();
+        let mut lines = parser.push_chunk(&raw_log);
+        lines.extend(parser.finish());
+        let summary = parser.summary();
+
+        assert_eq!(summary.errors, 0, "raw_log:\n{raw_log}");
+
+        let joined_notes = lines
+            .iter()
+            .filter(|l| l.kind == crate::sas::log::LogKind::Note)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let joined_warnings = lines
+            .iter()
+            .filter(|l| l.kind == crate::sas::log::LogKind::Warning)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        // work.uk_ok
+        assert!(joined_notes.contains("@CheckUniqueKey") && joined_notes.contains("work.uk_ok") && joined_notes.contains("唯一"), "{raw_log}");
+        assert!(joined_notes.contains("@CheckNotEmpty") && joined_notes.contains("work.uk_ok") && joined_notes.contains("非空"), "{raw_log}");
+        assert!(joined_notes.contains("@CheckNoMissing") && joined_notes.contains("work.uk_ok.usubjid") && joined_notes.contains("无缺失值"), "{raw_log}");
+        assert!(joined_notes.contains("@CheckNoMissing") && joined_notes.contains("work.uk_ok.visitnum") && joined_notes.contains("无缺失值"), "{raw_log}");
+
+        // work.uk_dup
+        assert!(joined_warnings.contains("@CheckUniqueKey") && joined_warnings.contains("work.uk_dup") && joined_warnings.contains("2 组重复") && joined_warnings.contains("4 条记录"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckUniqueKey") && joined_warnings.contains("不存在主键变量 no_such_key"), "{raw_log}");
+        assert!(joined_notes.contains("@CheckNoMissing") && joined_notes.contains("work.uk_dup.usubjid") && joined_notes.contains("无缺失值"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckNoMissing") && joined_warnings.contains("work.uk_dup.trt01p"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckNoMissing") && joined_warnings.contains("work.uk_dup.num_miss") && joined_warnings.contains("2 条缺失"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckNoMissing") && joined_warnings.contains("不存在变量 no_such_var"), "{raw_log}");
+
+        // work.empty_ds & work.empty_view
+        assert!(joined_warnings.contains("@CheckNotEmpty") && joined_warnings.contains("work.empty_ds") && joined_warnings.contains("为空（0 条观测）"), "{raw_log}");
+        assert!(joined_notes.contains("@CheckUniqueKey") && joined_notes.contains("work.empty_ds") && joined_notes.contains("唯一"), "{raw_log}");
+        assert!(joined_notes.contains("@CheckNoMissing") && joined_notes.contains("work.empty_ds.usubjid") && joined_notes.contains("无缺失值"), "{raw_log}");
+        assert!(joined_warnings.contains("@CheckNotEmpty") && joined_warnings.contains("work.empty_view") && joined_warnings.contains("为空（0 条观测）"), "{raw_log}");
+
+        // 内部宏代码应被日志过滤器隐藏
+        assert!(lines.iter().all(|l| {
+            !l.text.contains("%macro _saside_chk_unique")
+                && !l.text.contains("%macro _saside_chk_notempty")
+                && !l.text.contains("%macro _saside_chk_nomiss")
+        }));
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    fn parses_completion_catalog_and_dataset_columns() {
+        let catalog_log = concat!(
+            "@SI:BEGIN\n",
+            "@SI:M|work|dm\n",
+            "@SI:M|WORK|AE\n",
+            "@SI:M|work|dm\n",
+            "@SI:M|sashelp|class\n",
+            "@SI:END\n",
+        );
+        let parsed = parse_completion_catalog(catalog_log).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("SASHELP".to_string(), vec!["class".to_string()]),
+                ("WORK".to_string(), vec!["AE".to_string(), "dm".to_string()]),
+            ]
+        );
+
+        let cols_log = concat!(
+            "@SI:BEGIN\n",
+            "@SI:C|Name|char|8|$8.\n",
+            "@SI:C|Age|num|8|BEST12.\n",
+            "@SI:C|Height|num|8|\n",
+            "@SI:END\n",
+        );
+        let cols = parse_dataset_columns(cols_log).unwrap();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].name, "Name");
+        assert!(cols[0].is_char);
+        assert_eq!(cols[0].length, 8);
+        assert_eq!(cols[0].format, "$8.");
+        assert!(!cols[1].is_char);
+        assert_eq!(cols[2].format, "");
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_loads_completion_catalog_and_dataset_columns() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        engine.submit("data work.saside_comp_test; set sashelp.class; run;".into());
+        loop {
+            match next() {
+                EngineEvent::RunFinished { .. } => break,
+                EngineEvent::RunStarted { .. }
+                | EngineEvent::LogChunk(_)
+                | EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        engine.load_completion_catalog();
+        let catalog = match next() {
+            EngineEvent::CompletionCatalogLoaded(res) => res.expect("catalog ok"),
+            other => panic!("expected CompletionCatalogLoaded, got {other:?}"),
+        };
+        let has_class = catalog.iter().any(|(lib, list)| {
+            lib == "SASHELP" && list.iter().any(|m| m.eq_ignore_ascii_case("CLASS"))
+        });
+        let has_work_test = catalog.iter().any(|(lib, list)| {
+            lib == "WORK" && list.iter().any(|m| m.eq_ignore_ascii_case("SASIDE_COMP_TEST"))
+        });
+        assert!(has_class, "SASHELP.CLASS missing from catalog");
+        assert!(has_work_test, "WORK.SASIDE_COMP_TEST missing from catalog");
+
+        engine.load_dataset_columns("SASHELP", "CLASS");
+        let cols = match next() {
+            EngineEvent::DatasetColumnsLoaded { result, .. } => result.expect("columns ok"),
+            other => panic!("expected DatasetColumnsLoaded, got {other:?}"),
+        };
+        let find = |n: &str| cols.iter().find(|c| c.name.eq_ignore_ascii_case(n));
+        assert!(find("Name").is_some_and(|c| c.is_char));
+        assert!(find("Sex").is_some_and(|c| c.is_char));
+        assert!(find("Age").is_some_and(|c| !c.is_char));
+        assert!(find("Height").is_some_and(|c| !c.is_char));
+        assert!(find("Weight").is_some_and(|c| !c.is_char));
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));

@@ -3,6 +3,7 @@
 
 mod components;
 mod annotations;
+mod completion;
 mod diff;
 mod explorer_state;
 mod iom_config;
@@ -29,6 +30,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-h", ui::WorkspaceReplace, None),
         KeyBinding::new("ctrl-g", ui::GoToLine, None),
         KeyBinding::new("ctrl-k ctrl-t", ui::SelectColorTheme, None),
+        KeyBinding::new("ctrl-/", ui::CommentLines, None),
+        KeyBinding::new("ctrl-shift-/", ui::UncommentLines, None),
         KeyBinding::new("ctrl-space", input::ShowCompletions, None),
         KeyBinding::new("escape", input::Escape, Some("LogPanel")),
         KeyBinding::new("ctrl-z", input::Undo, None),
@@ -39,7 +42,35 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
+fn install_panic_logger() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = projects::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!("[{ts}] PANIC at {loc}: {info}\n{bt}\n\n");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+        {
+            use std::io::Write as _;
+            let _ = file.write_all(entry.as_bytes());
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_panic_logger();
     updater::cleanup_old_binary();
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--engine-test") {
