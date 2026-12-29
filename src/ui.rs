@@ -1,6 +1,6 @@
 //! SAS IDE 主界面：工作台主题、标题栏、活动栏、资源管理器、编辑器、日志/结果面板与状态栏。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Theme,
-    ThemeMode, TitleBar, h_flex, v_flex,
+    ThemeMode, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::base::{InteractiveElementExt as _, SelectableText};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -189,6 +189,7 @@ const LINK: Swatch = Swatch([0x4daafc, 0x005fb8, 0x77c1ff, 0x106496, 0x00ffff, 0
 const ERROR_FG: Swatch = Swatch([0xff6969, 0xb42318, 0xf5838d, 0xb42328, 0xff8787, 0x8b0000, 0xe06c75]);
 const WARNING_FG: Swatch = Swatch([0xcca700, 0x825000, 0xe5c07b, 0x805700, 0xffff00, 0x572d00, 0xd19a66]);
 const INFO_FG: Swatch = Swatch([0x58a6ff, 0x005fb8, 0x61afef, 0x09659c, 0x00ffff, 0x000080, 0x61afef]);
+const CHKLOG_FG: Swatch = Swatch([0xd6a0ff, 0x7835a8, 0xd9a2fa, 0x804197, 0xffaaff, 0x650080, 0xd59aff]);
 const SUCCESS_FG: Swatch = Swatch([0x89d185, 0x166b31, 0x98c379, 0x447000, 0x68ff68, 0x004000, 0x98c379]);
 const ERROR_BG: Swatch = Swatch([0x391f20, 0xffecea, 0x402831, 0xffe7d8, 0x300000, 0xffeded, 0x402831]);
 const WARNING_BG: Swatch = Swatch([0x332b21, 0xfff6da, 0x393428, 0xffefbf, 0x242000, 0xfffacd, 0x393428]);
@@ -1020,6 +1021,46 @@ fn cell_width(s: &str) -> f32 {
     (display_width(s) as f32 * 7.6 + 26.0).clamp(72.0, 320.0)
 }
 
+#[derive(Default)]
+struct DatasetSelection {
+    // 按输出列表顺序展示属性，不按点击顺序。
+    rows: BTreeSet<usize>,
+    anchor: Option<usize>,
+}
+
+impl DatasetSelection {
+    fn click(&mut self, ix: usize, mods: Modifiers) {
+        if mods.shift {
+            let anchor = *self.anchor.get_or_insert(ix);
+            if !mods.control {
+                self.rows.clear();
+            }
+            self.rows.extend(anchor.min(ix)..=anchor.max(ix));
+        } else {
+            self.anchor = Some(ix);
+            if !mods.control {
+                self.rows.clear();
+            }
+            if !self.rows.insert(ix) {
+                self.rows.remove(&ix);
+            }
+        }
+    }
+
+    fn properties(&self, datasets: &[DatasetInfo]) -> DatasetTable {
+        let rows = self.rows.iter().filter_map(|&ix| datasets.get(ix)).map(|ds| {
+            vec![ds.lib.clone(), ds.name.clone(), ds.nobs.to_string(), ds.nvar.to_string(), ds.label.clone()]
+        }).collect();
+        let columns = ["逻辑库", "数据集", "行数", "列数", "标签"].map(String::from).into();
+        let mut table = DatasetTable::from_rows(columns, rows);
+        for (width, min) in table.widths.iter_mut().zip([100., 160., 112., 88., 240.]) {
+            *width = width.max(min);
+        }
+        table.numeric = vec![false, false, true, true, false];
+        table
+    }
+}
+
 #[derive(Clone, Default)]
 struct DatasetTable {
     columns: Vec<String>,
@@ -1031,9 +1072,11 @@ struct DatasetTable {
 
 impl DatasetTable {
     fn from_payload(payload: &DatasetPayload) -> Self {
-        let columns = payload.columns.clone();
+        Self::from_rows(payload.columns.clone(), payload.rows.clone())
+    }
+
+    fn from_rows(columns: Vec<String>, mut rows: Vec<Vec<String>>) -> Self {
         let col_count = columns.len();
-        let mut rows = payload.rows.clone();
         let mut widths: Vec<f32> = columns.iter().map(|c| cell_width(c)).collect();
         let mut numeric = vec![true; col_count];
         for row in rows.iter_mut() {
@@ -1477,6 +1520,14 @@ const LOG_ROW_HEIGHT: f32 = 18.;
 const LOG_PADDING: f32 = 12.;
 const LOG_FONT_SIZE: f32 = 12.5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogFilter {
+    Error,
+    Warning,
+    Note,
+    Chklog,
+}
+
 // 分类索引覆盖全部累计日志；选区、查找和跳行始终保存原始行号，只有列表使用可见位置。
 #[derive(Default)]
 struct LogIndex {
@@ -1484,14 +1535,18 @@ struct LogIndex {
     errors: Vec<usize>,
     warnings: Vec<usize>,
     notes: Vec<usize>,
+    chklog: Vec<usize>,
     context: LogContext,
-    filter: Option<LogKind>,
+    filter: Option<LogFilter>,
 }
 
 impl LogIndex {
     fn append(&mut self, lines: &[LogLine]) {
         for (row, line) in lines.iter().enumerate().skip(self.indexed) {
             self.context.append(row, line);
+            if line.chklog {
+                self.chklog.push(row);
+            }
             match line.kind {
                 LogKind::Error => self.errors.push(row),
                 LogKind::Warning => self.warnings.push(row),
@@ -1504,17 +1559,18 @@ impl LogIndex {
 
     fn filtered(&self) -> Option<&[usize]> {
         match self.filter {
-            Some(LogKind::Error) => Some(&self.context.errors.rows),
-            Some(LogKind::Warning) => Some(&self.context.warnings.rows),
-            Some(LogKind::Note) => Some(&self.notes),
-            _ => None,
+            Some(LogFilter::Error) => Some(&self.context.errors.rows),
+            Some(LogFilter::Warning) => Some(&self.context.warnings.rows),
+            Some(LogFilter::Note) => Some(&self.notes),
+            Some(LogFilter::Chklog) => Some(&self.chklog),
+            None => None,
         }
     }
 
     fn divider_before(&self, row: usize) -> bool {
         match self.filter {
-            Some(LogKind::Error) => self.context.errors.divider_before(row),
-            Some(LogKind::Warning) => self.context.warnings.divider_before(row),
+            Some(LogFilter::Error) => self.context.errors.divider_before(row),
+            Some(LogFilter::Warning) => self.context.warnings.divider_before(row),
             _ => false,
         }
     }
@@ -1676,6 +1732,8 @@ pub struct IdeApp {
     converting_rtf_pdf: Option<String>,
     diff_seq: u64,
     datasets: Vec<DatasetInfo>,
+    dataset_selection: DatasetSelection,
+    dataset_focus: FocusHandle,
     libraries: Vec<LibraryInfo>,
     library_error: Option<String>,
     refreshing_libraries: bool,
@@ -1747,6 +1805,7 @@ pub struct IdeApp {
     update_download_seq: u64,
     update_cancel: Option<Arc<AtomicBool>>,
     update_notes_scroll: ScrollHandle,
+    dataset_catalog: Arc<std::sync::RwLock<crate::annotations::DatasetCatalog>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2404,6 +2463,8 @@ impl IdeApp {
             converting_rtf_pdf: None,
             diff_seq: 0,
             datasets: Vec::new(),
+            dataset_selection: DatasetSelection::default(),
+            dataset_focus: cx.focus_handle(),
             libraries: Vec::new(),
             library_error: None,
             refreshing_libraries: false,
@@ -2475,9 +2536,12 @@ impl IdeApp {
             update_download_seq: 0,
             update_cancel: None,
             update_notes_scroll: ScrollHandle::new(),
+            dataset_catalog: Arc::new(std::sync::RwLock::new(
+                crate::annotations::DatasetCatalog::default(),
+            )),
         };
         if let Some(e) = iom_config_error {
-            this.push_log_lines(LogKind::Error, &format!("[SASIDE] {e}"));
+            this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
         }
         this.engine.start();
         this.spawn_engine_listener(window, cx);
@@ -2512,7 +2576,7 @@ impl IdeApp {
         match crate::explorer_state::save_workspace(&path, &self.workspace_dir, collapsed, expanded_dirs) {
             Ok(state) => self.explorer_state = state,
             Err(e) => self.push_log_lines(
-                LogKind::Warning,
+                LogKind::IdeWarning,
                 &format!("[SASIDE] 保存资源管理器状态失败：{e}"),
             ),
         }
@@ -2631,7 +2695,7 @@ impl IdeApp {
                     self.focus_active_editor(window, cx);
                 }
             }
-            EngineEvent::RunStarted => {
+            EngineEvent::RunStarted { debug } => {
                 self.log_index.context.end_step();
                 self.status = EngineStatus::Running;
                 self.status_detail = "正在执行 SAS 程序...".to_string();
@@ -2640,9 +2704,12 @@ impl IdeApp {
                 self.pending_rtf_checks.clear();
                 self.fetching_output_file = None;
                 self.converting_rtf_pdf = None;
-                self.log_stream = LogStreamParser::new();
+                self.log_stream = LogStreamParser::for_run(debug);
                 self.run_log_lines = 0;
                 self.summary = LogSummary::default();
+            }
+            EngineEvent::IdeWarning(message) => {
+                self.push_log_lines(LogKind::IdeWarning, &message);
             }
             EngineEvent::LogChunk(chunk) => {
                 let lines = self.log_stream.push_chunk(&chunk);
@@ -2726,10 +2793,12 @@ impl IdeApp {
                 let tail = self.log_stream.finish();
                 self.run_log_lines += tail.len();
                 self.log_lines.extend(tail);
-                let mut summary = self.log_stream.summary();
+                let summary = self.log_stream.summary();
+                let mut rtf_mismatch = false;
                 let rtf_checks = std::mem::take(&mut self.pending_rtf_checks);
                 if self.run_log_lines == 0 && rtf_checks.is_empty() {
                     self.log_lines.push(LogLine {
+                        chklog: false,
                         kind: LogKind::Normal,
                         text: "（本次运行没有日志输出）".to_string(),
                     });
@@ -2748,9 +2817,9 @@ impl IdeApp {
                             );
                         }
                         Ok(count) => {
-                            summary.errors += 1;
+                            rtf_mismatch = true;
                             self.push_log_lines(
-                                LogKind::Error,
+                                LogKind::IdeError,
                                 &format!(
                                     "ERROR: [RTF页码] {} — 真实页码: {}，计划页码: {}（页码不一致）",
                                     check.file_name, count.actual, count.planned
@@ -2759,7 +2828,7 @@ impl IdeApp {
                         }
                         Err(err) => {
                             self.push_log_lines(
-                                LogKind::Warning,
+                                LogKind::IdeWarning,
                                 &format!(
                                     "WARNING: [RTF页码] {} — 计算失败: {err}",
                                     check.file_name
@@ -2772,6 +2841,7 @@ impl IdeApp {
                 self.log_stream = LogStreamParser::new();
                 self.run_log_lines = 0;
                 self.apply_libraries(libraries, cx);
+                self.dataset_selection = DatasetSelection::default();
                 match datasets {
                     Ok(datasets) => {
                         self.datasets = datasets;
@@ -2781,7 +2851,7 @@ impl IdeApp {
                         for d in &mut self.datasets {
                             d.updated = false;
                         }
-                        self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 刷新数据集列表失败：{e}"));
+                        self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] 刷新数据集列表失败：{e}"));
                     }
                 }
                 if !listing.trim().is_empty() {
@@ -2807,7 +2877,11 @@ impl IdeApp {
                     ),
                     None => format!("运行完成，用时 {} ms", elapsed.as_millis()),
                 };
-                self.finish_run(issue, cx);
+                // 页码不一致仍标记对应文件，但不增加 SAS 错误数。
+                if rtf_mismatch {
+                    self.status_detail.push_str("；RTF 页码不一致");
+                }
+                self.finish_run(if rtf_mismatch { Some(RunIssue::Error) } else { issue }, cx);
             }
             EngineEvent::RunFailed(e) => {
                 let tail = self.log_stream.finish();
@@ -2871,7 +2945,7 @@ impl IdeApp {
                         LibMembers::Ready(members)
                     }
                     Err(e) => {
-                        self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 读取库 {key} 失败：{e}"));
+                        self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] 读取库 {key} 失败：{e}"));
                         LibMembers::Error(e)
                     }
                 };
@@ -2908,6 +2982,7 @@ impl IdeApp {
         self.expanded_libs.clear();
         self.library_members.clear();
         self.datasets.clear();
+        self.dataset_selection = DatasetSelection::default();
         self.output_files.clear();
         self.pending_rtf_checks.clear();
         self.fetching_output_file = None;
@@ -2947,7 +3022,7 @@ impl IdeApp {
                 self.sync_diff_tabs_libraries(cx);
             }
             Err(e) => {
-                self.push_log_lines(LogKind::Warning, &format!("[SASIDE] 刷新逻辑库失败：{e}"));
+                self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] 刷新逻辑库失败：{e}"));
                 self.library_error = Some(e);
             }
         }
@@ -3329,12 +3404,16 @@ impl IdeApp {
         }
     }
 
-    fn new_editor(text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+    fn new_editor(&self, text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+        let catalog = self.dataset_catalog.clone();
         cx.new(|cx| {
             let mut state = EditorState::new(window, cx).searchable(false).default_value(text.to_string());
             if sas {
                 state = state.language("sas");
                 state.set_highlighter_factory(sas_highlighter_factory(), cx);
+                state.lsp_mut().completion_provider = Some(std::rc::Rc::new(
+                    crate::annotations::SasAnnotationCompletionProvider::new(catalog),
+                ));
             }
             state
         })
@@ -3349,7 +3428,7 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = Self::new_editor(text, path.as_deref().is_none_or(is_sas_path), window, cx);
+        let editor = self.new_editor(text, path.as_deref().is_none_or(is_sas_path), window, cx);
         let sub = cx.subscribe(
             &editor,
             |this: &mut IdeApp,
@@ -4219,7 +4298,7 @@ impl IdeApp {
                                 LogKind::Separator,
                                 &format!("──── 运行 {} ────", file_title(&path)),
                             );
-                            this.submit_code(code, Some(path), false, cx);
+                            this.submit_code(code, Some(path), false, false, cx);
                         }
                     }
                     Err(e) => {
@@ -4251,6 +4330,7 @@ impl IdeApp {
     fn push_log_lines(&mut self, kind: LogKind, text: &str) {
         for line in text.lines() {
             self.log_lines.push(LogLine {
+                chklog: false,
                 kind,
                 text: line.to_string(),
             });
@@ -4278,7 +4358,7 @@ impl IdeApp {
 
     fn push_error(&mut self, message: String) {
         let text = format!("[SASIDE] {message}");
-        self.push_log_lines(LogKind::Error, &text);
+        self.push_log_lines(LogKind::IdeError, &text);
         self.bottom_tab = BottomTab::Log;
         self.panel_visible = true;
     }
@@ -4897,7 +4977,7 @@ impl IdeApp {
             .and_then(|cfg| crate::iom_config::save(&cfg));
         if let Err(e) = save_result {
             self.push_log_lines(
-                LogKind::Error,
+                LogKind::IdeError,
                 &format!("[SASIDE] 保存 IOM 连接配置失败: {e}"),
             );
         }
@@ -6158,6 +6238,7 @@ impl IdeApp {
         self.bottom_tab = BottomTab::Log;
         self.panel_visible = true;
         self.log_lines.push(LogLine {
+            chklog: false,
             kind: LogKind::Note,
             text: "[SASIDE] 快捷键：F3 运行选中代码（未选中时运行整个 SAS 文件） · Ctrl+N 新建 · Ctrl+O 打开 · Ctrl+S 保存 · Ctrl+F 编辑器/日志查找 · Ctrl+H 替换 · Ctrl+Shift+F 全局搜索 · Ctrl+Shift+H 全局替换 · Ctrl+G 编辑器/日志跳转到行 · Ctrl+K Ctrl+T 颜色主题 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Ctrl+A 全选".to_string(),
         });
@@ -6169,6 +6250,7 @@ impl IdeApp {
         self.bottom_tab = BottomTab::Log;
         self.panel_visible = true;
         self.log_lines.push(LogLine {
+            chklog: false,
             kind: LogKind::Note,
             text: format!(
                 "[SASIDE] SAS IDE v{} · Rust + GPUI 界面，调用本机 SAS 9.4 COM 工作区 · 工作目录 {}",
@@ -6388,7 +6470,7 @@ impl IdeApp {
         self.project_settings.auto_check_updates = enabled;
         if let Err(e) = save_auto_check_updates(&self.settings_path, enabled) {
             self.push_log_lines(
-                LogKind::Warning,
+                LogKind::IdeWarning,
                 &format!("[SASIDE] 保存自动检查更新设置失败：{e}"),
             );
         }
@@ -6397,7 +6479,7 @@ impl IdeApp {
 
     fn open_release_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Err(e) = crate::updater::open_url_in_browser(url) {
-            self.push_log_lines(LogKind::Warning, &format!("[SASIDE] {e}"));
+            self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {e}"));
             cx.notify();
         }
     }
@@ -6407,6 +6489,7 @@ impl IdeApp {
         code: String,
         running_file: Option<PathBuf>,
         clear_log_first: bool,
+        debug: bool,
         cx: &mut Context<Self>,
     ) {
         if code.trim().is_empty() {
@@ -6418,7 +6501,7 @@ impl IdeApp {
         self.submitted_files.push_back(running_file);
         self.status = EngineStatus::Running;
         self.status_detail = "正在执行 SAS 程序...".to_string();
-        if self.bottom_tab != BottomTab::Datasets {
+        if debug || self.bottom_tab != BottomTab::Datasets {
             self.bottom_tab = BottomTab::Log;
         }
         self.panel_visible = true;
@@ -6429,7 +6512,18 @@ impl IdeApp {
             LogKind::Separator,
             &format!("──── 提交 {line_count} 行 SAS 代码 ────"),
         );
-        self.engine.submit(code);
+        let expanded = crate::annotations::expand_annotations(&code);
+        for d in &expanded.diagnostics {
+            self.push_log_lines(
+                LogKind::IdeWarning,
+                &format!("[SASIDE 注解] 第 {} 行: {}", d.line, d.message),
+            );
+        }
+        if debug {
+            self.engine.submit_debug(&expanded.code);
+        } else {
+            self.engine.submit(expanded.code);
+        }
         cx.notify();
     }
 
@@ -6439,7 +6533,7 @@ impl IdeApp {
         };
         let code = editor.read(cx).value().to_string();
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, true, cx);
+        self.submit_code(code, path, true, false, cx);
     }
 
     fn run_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -6451,20 +6545,16 @@ impl IdeApp {
             return;
         };
         let full = editor.read(cx).value().to_string();
+        let sel_range = editor.read(cx).selected_range();
         let selected = editor.read(cx).selected_text().to_string();
         let is_full_file = selected.trim().is_empty() || selected == full;
         let code = if selected.trim().is_empty() {
             full
         } else {
-            selected
+            crate::annotations::prepend_adjacent_annotations(&full, sel_range.start, &selected)
         };
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        if debug && !code.trim().is_empty() {
-            self.bottom_tab = BottomTab::Log;
-            self.submit_code(crate::sas::engine::debug_code(&code), path, is_full_file, cx);
-        } else {
-            self.submit_code(code, path, is_full_file, cx);
-        }
+        self.submit_code(code, path, is_full_file, debug, cx);
     }
 
     fn cancel_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -6484,6 +6574,7 @@ impl IdeApp {
         self.listing_lines.clear();
         self.output_files.clear();
         self.datasets.clear();
+        self.dataset_selection = DatasetSelection::default();
         self.fetching_output_file = None;
         self.converting_rtf_pdf = None;
         self.summary = LogSummary::default();
@@ -6573,6 +6664,34 @@ impl IdeApp {
         }
     }
 
+    fn on_dataset_click(&mut self, ix: usize, mods: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = self.datasets.get(ix) else { return };
+        self.dataset_selection.click(ix, mods);
+        if mods.control || mods.shift {
+            self.dataset_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.open_dataset(info.clone(), window, cx);
+        }
+    }
+
+    fn show_dataset_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let properties = self.dataset_selection.properties(&self.datasets);
+        let count = properties.rows.len();
+        if count == 0 { return; }
+        let width = properties.widths.iter().sum::<f32>() + 72.;
+        let table = cx.new(|cx| TableState::new(properties, window, cx).cell_selectable(true));
+        window.open_dialog(cx, move |dialog, window, _| {
+            let height = px(54. + 30. * count as f32).min(window.viewport_size().height * 0.6);
+            dialog.title(format!("数据集属性 ({count})"))
+                .width(px(width))
+                .child(div().id("dataset-properties").test_support().w_full().h(height).child(
+                    DataTable::new(&table).small().stripe(true)
+                        .scroll_bounce(false).scrollbar_visible(true, true),
+                ))
+        });
+    }
+
     fn open_dataset(&mut self, info: DatasetInfo, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((gi, ti)) = self.groups.iter().enumerate().find_map(|(gi, g)| {
             g.tabs
@@ -6659,6 +6778,12 @@ impl IdeApp {
 
     fn sync_diff_tabs_libraries(&self, cx: &mut Context<Self>) {
         let (libs, members) = self.collect_diff_libraries();
+        if let Ok(mut cat) = self.dataset_catalog.write() {
+            cat.set_libraries(libs.clone());
+            for (k, list) in &members {
+                cat.set_members(k, list.clone());
+            }
+        }
         for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
             if let TabContent::Diff(view) = &tab.content {
                 view.update(cx, |v, cx| v.sync_libraries(libs.clone(), members.clone(), cx));
@@ -6667,6 +6792,9 @@ impl IdeApp {
     }
 
     fn notify_diff_library_members(&self, lib: &str, members: &[String], cx: &mut Context<Self>) {
+        if let Ok(mut cat) = self.dataset_catalog.write() {
+            cat.set_members(lib, members.to_vec());
+        }
         for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
             if let TabContent::Diff(view) = &tab.content {
                 view.update(cx, |v, cx| v.set_library_members(lib, members.to_vec(), cx));
@@ -6675,6 +6803,9 @@ impl IdeApp {
     }
 
     fn reset_diff_tabs_for_workspace(&self, cx: &mut Context<Self>) {
+        if let Ok(mut cat) = self.dataset_catalog.write() {
+            cat.clear();
+        }
         for tab in self.groups.iter().flat_map(|g| g.tabs.iter()) {
             if let TabContent::Diff(view) = &tab.content {
                 view.update(cx, |v, cx| v.reset_for_new_workspace(cx));
@@ -7763,6 +7894,14 @@ impl IdeApp {
                             let selected = &this.explorer.selected;
                             (selected.len(), selected.iter().filter(|p| is_sas_path(p)).count())
                         });
+                        let menu = if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rtf")) {
+                            let path = target.clone();
+                            menu.item(menu_item(&app, "打开源码", move |this, w, cx| {
+                                this.open_path(path.clone(), w, cx);
+                            }))
+                        } else {
+                            menu
+                        };
                         let menu = if programs > 0 {
                             let label = format!("运行选中的 SAS 程序 ({programs})");
                             menu.item(menu_item(&app, &label, |this, w, cx| this.run_explorer_selected(w, cx)))
@@ -10297,7 +10436,7 @@ impl IdeApp {
     }
 
     // ---------- 日志筛选与选区 ----------
-    fn toggle_log_filter(&mut self, kind: LogKind, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_log_filter(&mut self, kind: LogFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.bottom_tab = BottomTab::Log;
         self.cancel_goto();
         self.log_index.filter = (self.log_index.filter != Some(kind)).then_some(kind);
@@ -10503,10 +10642,10 @@ impl IdeApp {
                 .on_click(move |_, window, cx| {
                     app.update(cx, |this, cx| {
                         this.bottom_tab = target;
-                        if target == BottomTab::Log {
-                            this.log_focus.focus(window, cx);
-                        } else {
-                            this.focus_active_editor(window, cx);
+                        match target {
+                            BottomTab::Log => this.log_focus.focus(window, cx),
+                            BottomTab::Datasets => this.dataset_focus.focus(window, cx),
+                            BottomTab::Listing => this.focus_active_editor(window, cx),
                         }
                         cx.notify();
                     });
@@ -10520,9 +10659,10 @@ impl IdeApp {
 
         let mut header_right: Vec<AnyElement> = Vec::new();
         for (id, kind, label, count, color) in [
-            ("log-filter-error", LogKind::Error, "错误", self.log_index.errors.len(), ERROR_FG),
-            ("log-filter-warning", LogKind::Warning, "警告", self.log_index.warnings.len(), WARNING_FG),
-            ("log-filter-note", LogKind::Note, "NOTE", self.log_index.notes.len(), INFO_FG),
+            ("log-filter-error", LogFilter::Error, "错误", self.log_index.errors.len(), ERROR_FG),
+            ("log-filter-warning", LogFilter::Warning, "警告", self.log_index.warnings.len(), WARNING_FG),
+            ("log-filter-note", LogFilter::Note, "NOTE", self.log_index.notes.len(), INFO_FG),
+            ("log-filter-chklog", LogFilter::Chklog, "CHKLOG", self.log_index.chklog.len(), CHKLOG_FG),
         ] {
             if count == 0 { continue; }
             let active = self.log_index.filter == Some(kind);
@@ -10564,6 +10704,8 @@ impl IdeApp {
 
         let dataset_label = if self.datasets.is_empty() {
             "数据集".to_string()
+        } else if self.dataset_selection.rows.len() > 1 {
+            format!("数据集 ({}/{})", self.dataset_selection.rows.len(), self.datasets.len())
         } else {
             format!("数据集 ({})", self.datasets.len())
         };
@@ -10669,8 +10811,9 @@ impl IdeApp {
                                             let Some(ix) = this.log_index.row(position) else { continue };
                                             let line = &this.log_lines[ix];
                                             let color = match line.kind {
-                                                LogKind::Error => hsla(ERROR_FG),
-                                                LogKind::Warning => hsla(WARNING_FG),
+                                                LogKind::Error | LogKind::IdeError => hsla(ERROR_FG),
+                                                LogKind::Warning | LogKind::IdeWarning => hsla(WARNING_FG),
+                                                _ if line.chklog => hsla(CHKLOG_FG),
                                                 LogKind::Note => hsla(INFO_FG),
                                                 LogKind::Statement => hsla(FG).opacity(0.72),
                                                 LogKind::Separator => hsla(MUTED_DIM),
@@ -10689,6 +10832,9 @@ impl IdeApp {
                                                     .items_center()
                                                     .overflow_hidden()
                                                     .when(current, |row| row.bg(hsla(INFO_BG)))
+                                                    .when(line.chklog, |row| row.relative().child(
+                                                        div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(hsla(CHKLOG_FG)),
+                                                    ))
                                                     .when(this.log_index.divider_before(ix), |row| {
                                                         row.border_t_1().border_color(hsla(MUTED).opacity(0.55))
                                                     })
@@ -10993,26 +11139,22 @@ impl IdeApp {
                                         let mut items: Vec<AnyElement> =
                                             Vec::with_capacity(range.len());
                                         for ix in range {
-                                            let Some(ds) = this.datasets.get(ix).cloned() else {
-                                                continue;
-                                            };
+                                            let Some(ds) = this.datasets.get(ix) else { continue };
                                             let app = list_app.clone();
-                                            let info = ds.clone();
+                                            let selected = this.dataset_selection.rows.contains(&ix);
                                             items.push(
                                                 h_flex()
-                                                    .id(("dataset-row", ix))
-                                                    .h(px(24.))
+                                                    .id(("dataset-row", ix)).test_support()
+                                                    .w_full().h(px(24.))
                                                     .px(px(12.))
                                                     .gap_2()
                                                     .items_center()
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(hsla(HOVER_BG)))
-                                                    .on_click(move |_, window, cx| {
-                                                        let info = info.clone();
-                                                        app.update(cx, |this, cx| {
-                                                            this.open_dataset(info, window, cx)
-                                                        });
-                                                    })
+                                                    .when(selected, |s| s.bg(hsla(SELECTED_BG)))
+                                                    .when(!selected, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
+                                                    .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                                                        this.on_dataset_click(ix, event.modifiers(), w, cx);
+                                                    }))
                                                     .child(dataset_icon(14.))
                                                     .child(
                                                         div()
@@ -11055,6 +11197,18 @@ impl IdeApp {
                                                                 ds.nobs, ds.nvar
                                                             )),
                                                     )
+                                                    .context_menu(move |menu, _, cx| {
+                                                        let count = app.update(cx, |this, cx| {
+                                                            let selection = &mut this.dataset_selection;
+                                                            if ix < this.datasets.len() && !selection.rows.contains(&ix) {
+                                                                selection.click(ix, Modifiers::default());
+                                                                cx.notify();
+                                                            }
+                                                            selection.rows.len()
+                                                        });
+                                                        menu.item(menu_item(&app, &format!("数据集属性 ({count})"),
+                                                            Self::show_dataset_properties))
+                                                    })
                                                     .into_any_element(),
                                             );
                                         }
@@ -11134,7 +11288,11 @@ impl IdeApp {
             .top(px(0.))
             .left(px(0.)),
         };
-        let log_focus = self.log_focus.clone();
+        let panel_focus = if self.bottom_tab == BottomTab::Datasets {
+            self.dataset_focus.clone()
+        } else {
+            self.log_focus.clone()
+        };
         root.child(panel_header)
             .when(self.bottom_tab == BottomTab::Log && !header_right.is_empty(), |panel| {
                 panel.child(h_flex().flex_none().flex_wrap().gap_1().px_2().py_1().children(header_right))
@@ -11147,8 +11305,15 @@ impl IdeApp {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .track_focus(&self.log_focus)
-                    .key_context("LogPanel")
+                    .track_focus(&panel_focus)
+                    .when(self.bottom_tab == BottomTab::Log, |panel| panel.key_context("LogPanel"))
+                    .when(self.bottom_tab == BottomTab::Datasets && !self.datasets.is_empty(), |panel| {
+                        panel.on_action(cx.listener(|this, _: &input::SelectAll, _, cx| {
+                            this.dataset_selection.rows = (0..this.datasets.len()).collect();
+                            this.dataset_selection.anchor = Some(0);
+                            cx.notify();
+                        }))
+                    })
                     .when(self.bottom_tab == BottomTab::Log && self.log_index.len() > 0, |panel| {
                         panel
                             .on_action(cx.listener(|this, _: &input::SelectAll, _, cx| {
@@ -11167,7 +11332,7 @@ impl IdeApp {
                             }))
                     })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        log_focus.focus(window, cx);
+                        panel_focus.focus(window, cx);
                     })
                     .child(panel_content);
                 if self.bottom_tab == BottomTab::Log {
@@ -12693,7 +12858,7 @@ mod search_tests {
         for (range, expected) in [(0..15, "data test;\nrun;"), (15..15, full), (15..16, full)] {
             cx.update(|_, cx| editor.update(cx, |state, cx| state.set_selected_range(range, cx)));
             press(cx, "f3");
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
             // 执行期间绿色播放按钮应切换为红色停止按钮。
             cx.update(|w, cx| {
                 let gid = view.read(cx).active_group_id;
@@ -12705,7 +12870,7 @@ mod search_tests {
                 assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_none());
                 w.click(format!("tab-bar-run-{gid}"), cx);
             });
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
             cx.update(|_, cx| {
                 view.update(cx, |app, cx| app.finish_run(None, cx));
             });
@@ -12994,16 +13159,111 @@ mod search_tests {
                 w.render_frame(cx);
                 assert!(w.try_find(format!("tab-bar-debug-{gid}")).is_none());
                 assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_some());
-                assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected.replace("'test.log'", "log")));
+                assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: true }) if code == expected.replace("'test.log'", "log")));
                 assert_eq!(editor.read(cx).value().to_string(), full);
                 assert!(!view.read(cx).active_tab().unwrap().dirty);
                 view.update(cx, |app, cx| app.finish_run(None, cx));
             });
             press(cx, "f3");
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
             cx.update(|_, cx| view.update(cx, |app, cx| app.finish_run(None, cx)));
         }
         assert_eq!(fs::read_to_string(path).unwrap(), full);
+    }
+
+    #[gpui_kit::test]
+    fn log_filter_chklog_debug_only_stream_copy_and_clear(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunStarted { debug: true }, w, cx);
+            app.on_engine_event(EngineEvent::LogChunk("1 data test;\nNOTE: MER".into()), w, cx);
+            app.on_engine_event(EngineEvent::IdeWarning("WARNING: [SASIDE] MERGE".into()), w, cx);
+            assert!(app.log_index.chklog.is_empty());
+            app.on_engine_event(EngineEvent::LogChunk("GE invalid data\r".into()), w, cx);
+            app.on_engine_event(EngineEvent::LogChunk("\nERROR: missing\n2 run;\nWARNING: issue\n".into()), w, cx);
+            assert_eq!(app.log_index.chklog, [2, 3, 5]);
+        }));
+        append_run(&view, cx, "WARNING: scheduled to expire\nINFO: division by zero");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!((app.summary.errors, app.summary.warnings, app.summary.notes), (1, 2, 1));
+            assert_eq!(app.log_index.context.errors.rows, [0, 3, 4]);
+            assert_eq!(app.log_index.warnings, [5, 6]);
+            assert_eq!(app.log_index.notes, [2]);
+            assert_eq!(app.log_index.chklog, [2, 3, 5, 7]);
+            let origin = app.log_scroll.0.borrow().base_handle.bounds().origin;
+            let quads = w.painted_quads();
+            for row in 0..8 {
+                let sample = (origin + point(px(1.5), px((row as f32 + 0.5) * super::LOG_ROW_HEIGHT))).scale(w.scale_factor());
+                let marked = quads.iter().any(|q| q.background.as_solid() == Some(super::hsla(super::CHKLOG_FG))
+                    && q.bounds.intersect(&q.content_mask.bounds).contains(&sample));
+                assert_eq!(marked, app.log_lines[row].chklog, "row {row}");
+            }
+        });
+        click_log_filter(cx, "log-filter-chklog");
+        press(cx, "ctrl-a");
+        assert_eq!(copy_text(cx).unwrap(), "NOTE: MERGE invalid data\nERROR: missing\nWARNING: issue\nINFO: division by zero");
+        press(cx, "ctrl-f");
+        cx.simulate_input("late_hit");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunStarted { debug: false }, w, cx);
+        }));
+        append_run(&view, cx, "NOTE: late_hit invalid data");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.find.results.hits.is_empty());
+            app.on_engine_event(EngineEvent::RunStarted { debug: true }, w, cx);
+        }));
+        append_run(&view, cx, "NOTE: late_hit invalid data");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.log_index.filtered().unwrap(), [2, 3, 5, 7, 9]);
+            assert_eq!(app.log_index.position(9), Some(4));
+            assert_eq!(app.find.results.active().unwrap().line, 9);
+            let bytes = super::export_log_bytes(&app.log_lines);
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(text.matches("late_hit").count(), 2);
+            assert!(text.contains("[SASIDE]") && text.contains("scheduled to expire"));
+        });
+        click_log_filter(cx, "log-filter-chklog");
+        cx.update(|_, cx| assert_eq!(view.read(cx).log_index.len(), 10));
+        click_log_filter(cx, "log-filter-chklog");
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            app.clear_log(cx);
+            assert!(app.log_index.chklog.is_empty() && app.log_index.filter.is_none());
+            assert!(app.find.results.hits.is_empty());
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn log_filter_excludes_ide_messages_without_breaking_sas_steps(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunStarted { debug: false }, w, cx);
+            app.on_engine_event(EngineEvent::LogChunk("1 data test;\nERR".into()), w, cx);
+            app.push_error("保存失败\nERROR: 系统详情".into());
+            app.on_engine_event(EngineEvent::IdeWarning("WARNING: [SASIDE] 调试提示\n  详情".into()), w, cx);
+            assert!(app.log_index.errors.is_empty() && app.log_index.warnings.is_empty());
+            assert_eq!((app.summary.errors, app.summary.warnings), (0, 0));
+            app.on_engine_event(EngineEvent::LogChunk("OR: SAS error\n2 run;\n".into()), w, cx);
+        }));
+        append_run(&view, cx, "WARNING: SAS warning");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!((app.summary.errors, app.summary.warnings), (1, 1));
+            assert_eq!(app.log_index.errors, [5]);
+            assert_eq!(app.log_index.warnings, [7]);
+            assert_eq!(app.log_index.len(), 8);
+            let bytes = super::export_log_bytes(&app.log_lines);
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("[SASIDE] 保存失败") && text.contains("WARNING: [SASIDE] 调试提示"));
+        });
+        click_log_filter(cx, "log-filter-error");
+        cx.update(|_, cx| assert_eq!(view.read(cx).log_index.filtered().unwrap(), [0, 5, 6]));
+        click_log_filter(cx, "log-filter-warning");
+        cx.update(|_, cx| assert_eq!(view.read(cx).log_index.filtered().unwrap(), [0, 6, 7]));
     }
 
     #[gpui_kit::test]
@@ -13041,7 +13301,7 @@ mod search_tests {
         press(cx, "ctrl-f");
         cx.simulate_input("late_code");
         cx.update(|w, cx| view.update(cx, |app, cx| {
-            app.on_engine_event(EngineEvent::RunStarted, w, cx);
+            app.on_engine_event(EngineEvent::RunStarted { debug: false }, w, cx);
             app.on_engine_event(EngineEvent::LogChunk("10 data late_code;\n11 set x;\n".into()), w, cx);
             assert!(app.find.results.hits.is_empty());
             app.on_engine_event(EngineEvent::LogChunk("12 run;\nWARNING: late\n".into()), w, cx);
@@ -13154,7 +13414,7 @@ mod search_tests {
         press(cx, "escape");
         cx.update(|_, cx| {
             let app = view.read(cx);
-            assert_eq!(app.log_index.filter, Some(super::LogKind::Note));
+            assert_eq!(app.log_index.filter, Some(super::LogFilter::Note));
             assert_eq!(app.log_scroll.0.borrow().base_handle.offset().y, offset);
         });
         press(cx, "ctrl-g");
@@ -14006,7 +14266,7 @@ mod search_tests {
         cx.update(|w, cx| w.click(("file-row", 2usize), cx));
         cx.run_until_parked();
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "run;"));
         append_run(&view, cx, "WARNING: check\nERROR 180-322: invalid statement\n警告：检查");
         assert_run_badge(cx, 2, Some(super::RunIssue::Error));
         press(cx, "f3");
@@ -14057,7 +14317,7 @@ mod search_tests {
         cx.run_until_parked();
         press(cx, "f3");
         for expected in ["run;", "quit;", "data b; run;"] {
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
         }
         assert!(commands.try_recv().is_err());
         append_run(&view, cx, "错误：语句无效");
@@ -14101,23 +14361,23 @@ mod search_tests {
             });
         });
         cx.run_until_parked();
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "run;"));
         assert!(commands.try_recv().is_err());
         cx.update(|w, cx| view.update(cx, |app, cx| {
             app.on_engine_event(EngineEvent::RunFailed("工作区尚未就绪".into()), w, cx);
         }));
         cx.run_until_parked();
         assert_run_badge(cx, 0, Some(super::RunIssue::Error));
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "quit;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "quit;"));
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "run;"));
         append_run(&view, cx, "WARNING: check");
         assert_run_badge(cx, 3, Some(super::RunIssue::Warning));
         assert_run_badge(cx, 0, None);
         assert!(commands.try_recv().is_err());
         append_run(&view, cx, "NOTE: completed");
         cx.run_until_parked();
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "data e; run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data e; run;"));
         append_run(&view, cx, "");
         assert_run_badge(cx, 0, None);
         assert_run_badge(cx, 3, Some(super::RunIssue::Warning));
@@ -14126,6 +14386,54 @@ mod search_tests {
             assert!(app.pending_runs.is_empty() && app.submitted_files.is_empty());
             assert_eq!(app.run_issues.len(), 1);
         });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_open_rtf_source_reuses_dirty_tab(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b 报告.RtF");
+        let source = r"{\rtf1\ansi{\b Test}\par \'d6\'d0}";
+        fs::write(dir.path().join("a.sas"), "run;").unwrap();
+        fs::write(&path, source).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let open_source = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.within("popup-menu").click(0usize, cx);
+            });
+            cx.run_until_parked();
+        };
+        cx.update(|w, cx| {
+            w.click(("file-row", 0usize), cx);
+            w.click_with_modifiers(("file-row", 1usize), Modifiers { control: true, ..Default::default() }, cx);
+        });
+        cx.run_until_parked();
+        open_source(cx);
+        let editor = cx.update(|w, cx| {
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&path));
+            assert!(!tab.is_sas() && !tab.dirty);
+            let editor = tab.editor().unwrap().clone();
+            assert_eq!(editor.read(cx).value().to_string(), source);
+            w.press("ctrl-a", cx);
+            w.input("修改", cx);
+            editor
+        });
+        cx.update(|w, cx| w.click(("file-row", 0usize), cx));
+        cx.run_until_parked();
+        open_source(cx);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 2);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty);
+            assert_eq!(tab.editor().unwrap().entity_id(), editor.entity_id());
+            assert_eq!(editor.read(cx).value().to_string(), "修改");
+        });
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
     }
 
     #[gpui_kit::test]
@@ -14521,7 +14829,7 @@ mod search_tests {
             assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "WORK"));
         });
         events.try_send(EngineEvent::LibraryMembers { lib: "WORK".into(), result: Ok(vec![]) }).unwrap();
-        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         events.try_send(EngineEvent::RunFinished {
             log: "NOTE: Libref RAWDATA1 was successfully assigned.".into(),
             listing: "user output".into(),
@@ -14609,7 +14917,8 @@ mod search_tests {
             assert!(matches!(&app.library_members["RAWDATA1"], LibMembers::Ready(v) if v[0].name == "AE"));
             assert_eq!(app.library_error.as_deref(), Some("模拟刷新失败"));
             let warning = app.log_lines.last().unwrap();
-            assert_eq!(warning.kind, super::LogKind::Warning);
+            assert_eq!(warning.kind, super::LogKind::IdeWarning);
+            assert!(app.log_index.warnings.is_empty());
             assert!(warning.text.contains("刷新逻辑库失败：模拟刷新失败"));
             w.render_frame(cx);
             w.click("libraries-refresh", cx);
@@ -14681,7 +14990,7 @@ mod search_tests {
             });
         });
 
-        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         events.try_send(EngineEvent::LogChunk("NOTE: 第一行\r".into())).unwrap();
         cx.run_until_parked();
         cx.update(|_, cx| {
@@ -14725,6 +15034,104 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn dataset_properties_multi_select_menu_and_preview(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let datasets = [("WORK", "A", 0, 2, "空表"), ("WORK", "B", 3, 6, ""),
+                        ("OUT", "A", 50001, 81, "受试者数据"), ("OUT", "C", 8, 1, "")]
+            .into_iter().map(|(lib, name, nobs, nvar, label)| DatasetInfo {
+                lib: lib.into(), name: name.into(), label: label.into(), nobs, nvar, updated: true,
+            }).collect();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(), listing: String::new(), elapsed: Default::default(),
+            datasets: Ok(datasets), libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| w.click("bottom-tab-datasets", cx));
+        let click = |cx: &mut VisualTestContext, ix: usize, mods: Modifiers| {
+            let pos = bounds(cx, ("dataset-row", ix)).center();
+            cx.simulate_mouse_down(pos, MouseButton::Left, mods);
+            cx.simulate_mouse_up(pos, MouseButton::Left, mods);
+            cx.run_until_parked();
+        };
+        let selected = |cx: &mut VisualTestContext| cx.update(|_, cx| {
+            view.read(cx).dataset_selection.rows.iter().copied().collect::<Vec<_>>()
+        });
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let shift = Modifiers { shift: true, ..Default::default() };
+        press(cx, "ctrl-a");
+        assert_eq!(selected(cx), [0, 1, 2, 3]);
+        click(cx, 2, ctrl);
+        assert_eq!(selected(cx), [0, 1, 3]);
+        click(cx, 0, shift);
+        assert_eq!(selected(cx), [0, 1, 2]);
+        click(cx, 3, shift);
+        assert_eq!(selected(cx), [2, 3]);
+        click(cx, 3, ctrl);
+        click(cx, 0, ctrl);
+        assert_eq!(selected(cx), [0, 2]);
+        for (ix, expected) in [(2usize, vec![0, 2]), (1, vec![1])] {
+            let pos = bounds(cx, ("dataset-row", ix)).center();
+            cx.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(selected(cx), expected);
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                let app = view.read(cx);
+                let table = app.dataset_selection.properties(&app.datasets);
+                assert_eq!(table.columns, ["逻辑库", "数据集", "行数", "列数", "标签"]);
+                if ix == 2 {
+                    assert_eq!(table.rows[0], ["WORK", "A", "0", "2", "空表"]);
+                    assert_eq!(table.rows[1], ["OUT", "A", "50001", "81", "受试者数据"]);
+                } else {
+                    assert_eq!(table.rows[0], ["WORK", "B", "3", "6", ""]);
+                }
+                w.within("popup-menu").click(0usize, cx);
+            });
+            cx.run_until_parked();
+            let area = bounds(cx, "dataset-properties");
+            assert!(area.size.width > px(500.) && area.size.height > px(60.));
+            press(cx, "escape");
+            cx.update(|w, cx| assert!(!w.has_active_dialog(cx)));
+            assert_eq!(selected(cx), expected);
+        }
+        assert!(commands.try_recv().is_err(), "多选和属性不应读取数据或提交代码");
+        click(cx, 0, Modifiers::default());
+        assert_eq!(selected(cx), [0]);
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadDataset { lib, name, .. })
+            if lib == "WORK" && name == "A"));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn dataset_selection_reset_on_refresh_clear_and_reconnect(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            for i in 0..3 {
+                app.datasets = vec![DatasetInfo { name: "OLD".into(), ..Default::default() }];
+                app.dataset_selection.click(0, Modifiers::default());
+                app.clear_log(cx);
+                assert_eq!(app.dataset_selection.rows.len(), 1);
+                match i {
+                    0 => app.on_engine_event(EngineEvent::RunFinished {
+                        log: String::new(), listing: String::new(), elapsed: Default::default(),
+                        datasets: Ok(vec![DatasetInfo { name: "NEW".into(), ..Default::default() }]),
+                        libraries: Ok(vec![]),
+                    }, w, cx),
+                    1 => app.clear_output(cx),
+                    _ => app.clear_workspace_data(cx),
+                }
+                assert!(app.dataset_selection.rows.is_empty());
+                assert!(app.dataset_selection.anchor.is_none());
+            }
+        }));
+    }
+
+    #[gpui_kit::test]
     fn results_tab_lists_output_files_and_fetches_remote_on_click(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -14735,7 +15142,7 @@ mod search_tests {
 
         let remote_rtf = r"\\nonexistent-saside-host\share\table1.rtf".to_string();
         let remote_pdf = r"\\nonexistent-saside-host\share\report1.pdf".to_string();
-        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         events.try_send(EngineEvent::OutputFiles(vec![
             super::OutputFileInfo { path: remote_rtf.clone(), kind: "RTF".into() },
             super::OutputFileInfo { path: remote_pdf.clone(), kind: "PDF".into() },
@@ -14790,11 +15197,12 @@ mod search_tests {
         cx.update(|_, cx| {
             let app = view.read(cx);
             assert!(app.converting_rtf_pdf.is_none());
-            assert!(app.log_lines.iter().any(|l| l.kind == super::LogKind::Error && l.text.contains("boom")));
+            assert!(app.log_lines.iter().any(|l| l.kind == super::LogKind::IdeError && l.text.contains("boom")));
+            assert!(app.log_index.errors.is_empty());
         });
 
         // 新一次运行或清空输出应清空列表。
-        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert!(view.read(cx).output_files.is_empty());
@@ -14826,7 +15234,7 @@ mod search_tests {
             editor.update(cx, |state, cx| state.set_selected_range(0..7, cx));
         });
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "data a;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data a;"));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
             assert!(texts.contains(&"NOTE: old log"), "{texts:?}");
@@ -14839,7 +15247,7 @@ mod search_tests {
             editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
         });
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code }) if code == "data a;\nrun;\nquit;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data a;\nrun;\nquit;"));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
             assert_eq!(texts, vec!["──── 提交 3 行 SAS 代码 ────"]);
@@ -14900,7 +15308,7 @@ mod search_tests {
         let (_commands, events) = mock_iom(&view, cx);
 
         // 1. 页码一致 -> NOTE，不计为 error。
-        events.try_send(EngineEvent::RunStarted).unwrap();
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         events.try_send(EngineEvent::RtfPageChecks(vec![super::RtfPageCheck {
             path: r"C:\out\ok.rtf".into(),
             file_name: "ok.rtf".into(),
@@ -14925,8 +15333,8 @@ mod search_tests {
             }), "{:?}", app.log_lines);
         });
 
-        // 2. 页码不一致 -> ERROR，且计入 summary.errors。
-        events.try_send(EngineEvent::RunStarted).unwrap();
+        // 2. 页码不一致仍显示红色提示，不计入 SAS 的 ERROR。
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         events.try_send(EngineEvent::RtfPageChecks(vec![super::RtfPageCheck {
             path: r"C:\out\bad.rtf".into(),
             file_name: "bad.rtf".into(),
@@ -14942,9 +15350,11 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             let app = view.read(cx);
-            assert_eq!(app.summary.errors, 1);
+            assert_eq!(app.summary.errors, 0);
+            assert!(app.log_index.errors.is_empty() && app.log_index.context.errors.rows.is_empty());
+            assert!(app.status_detail.contains("RTF 页码不一致"));
             assert!(app.log_lines.iter().any(|l| {
-                l.kind == super::LogKind::Error
+                l.kind == super::LogKind::IdeError
                     && l.text.contains("bad.rtf")
                     && l.text.contains("真实页码: 4")
                     && l.text.contains("计划页码: 2")
@@ -15729,5 +16139,44 @@ mod search_tests {
         let settings_text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
         let settings_json: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
         assert_eq!(settings_json.get("autoCheckUpdates"), Some(&serde_json::Value::Bool(false)));
+    }
+
+    #[gpui_kit::test]
+    fn annotation_expansion_submits_injected_check_and_completion_provider_attaches_to_sas_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+
+        let src = "** @CheckRowNumberConsistency(with=sashelp.class);\ndata work.dm1;\n  set sashelp.class;\nrun;\n";
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            assert!(editor.read(cx).lsp().completion_provider.is_some());
+            editor.update(cx, |state, cx| {
+                state.set_value(src, w, cx);
+                let start = src.find("data work.dm1;").unwrap();
+                state.set_selected_range(start..src.len(), cx);
+            });
+            // F3 选区运行：未选中注解行也应自动吸附并展开。
+            view.update(cx, |app, cx| app.run_selection(w, cx));
+        });
+
+        match commands.try_recv() {
+            Ok(Command::Submit { code, .. }) => {
+                assert!(code.contains("%macro _saside_chk_nobs"));
+                assert!(code.contains("%_saside_chk_nobs(ds=work.dm1, with=sashelp.class, line=1);"));
+            }
+            Ok(_) => panic!("expected Submit command"),
+            Err(e) => panic!("expected Submit command, got {e:?}"),
+        }
+
+        // 验证补全数据集联动
+        let catalog = crate::annotations::DatasetCatalog {
+            libraries: vec!["RAW".into()],
+            members: [("RAW".into(), vec!["DM".into()])].into_iter().collect(),
+        };
+        let items = crate::annotations::build_completion_items("** @", 4, &catalog);
+        assert!(items.iter().any(|i| i.label == "@CheckRowNumberConsistency"));
     }
 }

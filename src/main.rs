@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod components;
+mod annotations;
 mod diff;
 mod explorer_state;
 mod iom_config;
@@ -28,6 +29,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-h", ui::WorkspaceReplace, None),
         KeyBinding::new("ctrl-g", ui::GoToLine, None),
         KeyBinding::new("ctrl-k ctrl-t", ui::SelectColorTheme, None),
+        KeyBinding::new("ctrl-space", input::ShowCompletions, None),
         KeyBinding::new("escape", input::Escape, Some("LogPanel")),
         KeyBinding::new("ctrl-z", input::Undo, None),
         KeyBinding::new("ctrl-y", input::Redo, None),

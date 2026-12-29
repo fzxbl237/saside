@@ -6391,8 +6391,9 @@ dependencies = [
 
 [[package]]
 name = "saside"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
+ "anyhow",
  "async-channel",
  "crc32fast",
  "embed-resource",
@@ -6400,6 +6401,7 @@ dependencies = [
  "globset",
  "gpui-kit",
  "icu_properties",
+ "lsp-types",
  "regex",
  "rfd",
  "serde",

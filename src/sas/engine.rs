@@ -107,8 +107,9 @@ pub enum EngineEvent {
     LibrariesRefreshed(Result<Vec<LibraryInfo>, String>),
     WorkspaceFailed(String),
     ConnectFailed { error: String, still_connected: Option<String> },
-    RunStarted,
+    RunStarted { debug: bool },
     LogChunk(String),
+    IdeWarning(String),
     OutputFiles(Vec<OutputFileInfo>),
     RtfPageChecks(Vec<RtfPageCheck>),
     ProcCompareDetected(Vec<crate::diff::CompareRequest>),
@@ -135,7 +136,7 @@ pub enum EngineEvent {
 pub(crate) enum Command {
     Start,
     Connect { config: ConnectionConfig },
-    Submit { code: String },
+    Submit { code: String, debug: bool },
     LoadDataset { lib: String, name: String, max_rows: u64 },
     LoadDiff { seq: u64, req: crate::diff::CompareRequest, max_rows: u64 },
     FetchOutputFile { path: String },
@@ -181,7 +182,11 @@ impl EngineHandle {
     }
 
     pub fn submit(&self, code: String) {
-        let _ = self.tx.send(Command::Submit { code });
+        let _ = self.tx.send(Command::Submit { code, debug: false });
+    }
+
+    pub fn submit_debug(&self, code: &str) {
+        let _ = self.tx.send(Command::Submit { code: debug_code(code), debug: true });
     }
 
     pub fn load_dataset(&self, lib: &str, name: &str, max_rows: u64) {
@@ -260,7 +265,7 @@ impl Workspace {
 }
 
 /// 调试只改提交副本。LOG=LOG 是 SAS 的标准日志目标；保留 PRINT=、NEW 和原有行数。
-pub fn debug_code(code: &str) -> String {
+fn debug_code(code: &str) -> String {
     use std::sync::LazyLock;
     // 将引号（含双写转义）和注释当作一个词，避免改动示例文字和路径中的分号。
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(
@@ -393,7 +398,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         }
                     }
                 }
-                Command::Submit { code } => {
+                Command::Submit { code, debug } => {
                     if ws.is_none() {
                         if let Err(e) = ensure_workspace(&mut ws, &config) {
                             let _ = ev_tx.send_blocking(EngineEvent::RunFailed(format!(
@@ -407,8 +412,8 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         });
                     }
                     let Some(w) = ws.as_mut() else { continue };
-                    let _ = ev_tx.send_blocking(EngineEvent::RunStarted);
-                    let shutdown_requested = run_submit(w, &code, &cmd_rx, &mut deferred, &ev_tx);
+                    let _ = ev_tx.send_blocking(EngineEvent::RunStarted { debug });
+                    let shutdown_requested = run_submit(w, &code, debug, &cmd_rx, &mut deferred, &ev_tx);
                     if shutdown_requested {
                         if let Some(w) = ws.take() {
                             w.close();
@@ -1013,17 +1018,75 @@ impl Drop for SubmitGuard<'_> {
     }
 }
 
+struct DebugState {
+    obs: u64,
+    syscc: i32,
+    internal_stop: bool,
+}
+
+impl DebugState {
+    fn read(language: &IDispatch, prefix: &str) -> Result<Self, String> {
+        // OBS=0 时 DATA 步不会执行，用 %PUT 区分 SAS 自动停机和用户显式指定的 OBS=0。
+        let code = format!("{prefix}%put @SI:STATE|%sysfunc(getoption(obs))|&syscc|%sysfunc(getoption(obs,howset));");
+        let log = internal_log(language, &code)?;
+        log.lines().find_map(|line| {
+            let mut fields = line.trim().strip_prefix("@SI:STATE|")?.split('|');
+            let obs = fields.next()?.parse().ok()?;
+            let syscc = fields.next()?.parse().ok()?;
+            let internal_stop = obs == 0 && fields.next()?.eq_ignore_ascii_case("Internal");
+            Some(Self { obs, syscc, internal_stop })
+        }).ok_or_else(|| "无法读取 SAS 的 OBS 和 SYSCC".to_string())
+    }
+
+    fn restore(&self, language: &IDispatch, log: &str) -> Result<(), String> {
+        if self.internal_stop {
+            return Ok(());
+        }
+        let after = Self::read(language, "")?;
+        let mut prefix = String::new();
+        let mut obs = after.obs;
+        if after.internal_stop {
+            // 只改 OBS 会在下一步再次变成 0。Reset 清除语言服务的错误状态，不重建工作区。
+            com::call_method(language, "Reset", &[])?;
+            obs = self.obs;
+            prefix = format!("options obs={obs};\n");
+        } else if after.syscc <= self.syscc || !log.lines().any(|line| {
+            super::log::classify_line(line) == super::log::LogKind::Error
+        }) {
+            return Ok(());
+        }
+        // DATA _NULL_ 等步骤报错可能只提高 SYSCC，不进入语法检查。保留原始错误日志。
+        prefix.push_str(&format!("%let syscc={};\n", self.syscc));
+        let restored = Self::read(language, &prefix)?;
+        if restored.internal_stop || restored.obs != obs || restored.syscc != self.syscc {
+            return Err("SAS 未恢复原有的 OBS 和 SYSCC".into());
+        }
+        Ok(())
+    }
+}
+
 /// 优先以 Async=true + 复用的 CILanguageEvents 订阅流式执行并实时推送 LogChunk；
 /// 若未挂接连接点或 Async 设置失败，则自动回退到同步 Submit。
 /// 返回是否收到 Shutdown 命令。
 fn run_submit(
     w: &mut Workspace,
     code: &str,
+    debug: bool,
     cmd_rx: &mpsc::Receiver<Command>,
     deferred: &mut VecDeque<Command>,
     ev_tx: &AsyncSender<EngineEvent>,
 ) -> bool {
     let start = Instant::now();
+    let before = debug.then(|| DebugState::read(&w.language, ""));
+    let finish_debug = |log: &str| {
+        if let Some(state) = before {
+            if let Err(e) = state.and_then(|state| state.restore(&w.language, log)) {
+                let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
+                    "WARNING: [SASIDE] 无法确认调试后 SAS 会话状态已恢复：{e}"
+                )));
+            }
+        }
+    };
     let ods_collector = w.ods_sub.as_ref().map(|sub| sub.collector().clone());
     if let Some(collector) = &ods_collector {
         collector.begin_run();
@@ -1168,8 +1231,8 @@ fn run_submit(
                     let _ = ev_tx.send_blocking(EngineEvent::LogChunk(chunk));
                 }
                 Err(e) => {
-                    let _ = ev_tx.send_blocking(EngineEvent::LogChunk(format!(
-                        "[SASIDE] 读取 SAS 日志失败: {e}\n"
+                    let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
+                        "[SASIDE] 读取 SAS 日志失败: {e}"
                     )));
                     break;
                 }
@@ -1192,6 +1255,7 @@ fn run_submit(
         if shutdown_requested {
             return true;
         }
+        finish_debug(&run_log);
         let output_files = extract_output_files(&ods_events, &run_log);
         if !output_files.is_empty() {
             let checks = check_rtf_output_pages(&w.workspace, &output_files);
@@ -1220,10 +1284,11 @@ fn run_submit(
         match com::call_method(&w.language, "Submit", &[user_code_arg(code)]) {
             Ok(_) => {
                 let elapsed = start.elapsed();
-                let (log, listing) = collect_output(&w.language);
+                let (log, listing) = collect_output(&w.language, ev_tx);
                 let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
                 let has_mem_sub = data_mem_collector.is_some();
                 let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
+                finish_debug(&log);
                 let output_files = extract_output_files(&ods_events, &log);
                 if !output_files.is_empty() {
                     let checks = check_rtf_output_pages(&w.workspace, &output_files);
@@ -1508,7 +1573,7 @@ fn clear_startup_output(language: &IDispatch) {
 }
 
 /// 反复读取日志与 Listing 直到为空。FlushLog 偶发在 SAS 内部写日志的瞬间报转换错误，这里做重试。
-fn collect_output(language: &IDispatch) -> (String, String) {
+fn collect_output(language: &IDispatch, ev_tx: &AsyncSender<EngineEvent>) -> (String, String) {
     let mut log = String::new();
     let mut idle = 0;
     for _ in 0..600 {
@@ -1526,7 +1591,9 @@ fn collect_output(language: &IDispatch) -> (String, String) {
             }
             Err(e) => {
                 if log.is_empty() {
-                    log.push_str(&format!("[SASIDE] 读取 SAS 日志失败: {e}\n"));
+                    let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
+                        "[SASIDE] 读取 SAS 日志失败: {e}"
+                    )));
                 }
                 break;
             }
@@ -1589,7 +1656,11 @@ fn metadata_log(language: &IDispatch, body: &str) -> Result<String, String> {
         "data _null_;\nif _n_=1 then putlog '@SI:BEGIN';\n{body}\nrun;\n\
          data _null_; putlog '@SI:END'; run;"
     );
-    let submitted = com::call_method(language, "Submit", &[Var::bstr(&code)]);
+    internal_log(language, &code)
+}
+
+fn internal_log(language: &IDispatch, code: &str) -> Result<String, String> {
+    let submitted = com::call_method(language, "Submit", &[Var::bstr(code)]);
     // Submit 抛出 COM 异常时也可能已经写入了内部日志。
     let log = read_metadata_log(|| call_retry(language, "FlushLog", FLUSH_CHARS));
     submitted?;
@@ -2105,10 +2176,11 @@ pub fn run_engine_cli(code: String) -> i32 {
                 eprintln!("[engine] 连接失败: {error}");
                 return 1;
             }
-            Ok(EngineEvent::RunStarted) => {
+            Ok(EngineEvent::RunStarted { .. }) => {
                 printed_log_header = false;
                 println!("[engine] 提交 SAS 程序...");
             }
+            Ok(EngineEvent::IdeWarning(message)) => eprintln!("{message}"),
             Ok(EngineEvent::LogChunk(chunk)) => {
                 if !printed_log_header {
                     println!("===== SAS LOG =====");
@@ -2259,21 +2331,108 @@ mod tests {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
         });
         assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
-        let code = "filename dbg temp;\nproc printto log=dbg new; run;\n%put SASIDE_DEBUG_MARK;\nproc printto;run;";
-        for (program, visible) in [(code.to_string(), false), (super::debug_code(code), true)] {
-            engine.submit(program);
+        let code = concat!(
+            "filename dbg temp;\nproc printto log=dbg new; run;\n%put SASIDE_DEBUG_MARK;\nproc printto;run;\n",
+            "%put NOTE: CHK_SAMPLE division by zero;\n%put NOTE: CHK_SAMPLE no observations;",
+        );
+        for visible in [false, true] {
+            if visible { engine.submit_debug(code); } else { engine.submit(code.to_string()); }
             let mut log = String::new();
             loop {
                 match events.recv_blocking().unwrap() {
-                    EngineEvent::RunStarted => {}
+                    EngineEvent::RunStarted { debug } => assert_eq!(debug, visible),
                     EngineEvent::LogChunk(chunk) => log.push_str(&chunk),
                     EngineEvent::RunFinished { log: tail, .. } => { log.push_str(&tail); break; }
                     event => panic!("{event:?}"),
                 }
             }
             assert_eq!(log.lines().any(|l| l.trim() == "SASIDE_DEBUG_MARK"), visible, "{log}");
-            assert_eq!(crate::sas::log::parse_log(&log).1.errors, 0, "{log}");
+            let mut parser = crate::sas::log::LogStreamParser::for_run(visible);
+            let mut lines = parser.push_chunk(&log);
+            lines.extend(parser.finish());
+            assert_eq!(parser.summary().errors, 0, "{log}");
+            let hits: Vec<_> = lines.iter().filter(|l| l.text.trim_start().starts_with("NOTE: CHK_SAMPLE"))
+                .map(|l| l.chklog).collect();
+            assert_eq!(hits, [visible, false], "{log}");
         }
+        engine.shutdown();
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_debug_printto_then_normal_writes_and_checks_log() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        use crate::sas::log::parse_log;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.log");
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+        });
+        assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
+        let run = |code: &str, debug: bool| {
+            if debug { engine.submit_debug(code); } else { engine.submit(code.to_string()); }
+            let mut log = String::new();
+            loop {
+                match events.recv_blocking().unwrap() {
+                    EngineEvent::RunStarted { debug: actual } => assert_eq!(actual, debug),
+                    EngineEvent::LogChunk(chunk) => log.push_str(&chunk),
+                    EngineEvent::RunFinished { log: tail, .. } => { log.push_str(&tail); break; }
+                    event => panic!("{event:?}"),
+                }
+            }
+            assert!(!log.contains("@SI:STATE"), "{log}");
+            log
+        };
+        let setup = run(&format!(r#"
+            options obs=120 syntaxcheck;
+            %let logpath={};
+            %macro m_chklog;
+                data work.log;
+                    infile "&logpath" truncover;
+                    input line $char160.;
+                run;
+            %mend;
+        "#, path.display()), false);
+        assert_eq!(parse_log(&setup).1.errors, 0, "{setup}");
+        let program = r#"
+            proc printto log="&logpath" new; run;
+            data _null_; putlog 'RUN_MARK'; run;
+            proc printto; run;
+            %m_chklog;
+        "#;
+        let has_line = |log: &str, text: &str| log.lines().any(|line| line.trim() == text);
+        for (cc, marker) in [(0, "NORMAL_FIRST"), (4, "NORMAL_SECOND")] {
+            let old = std::fs::read(&path).ok();
+            let mut debug = program.replace("RUN_MARK", "DEBUG_ONLY");
+            if cc == 4 {
+                run("%let syscc=4;", false);
+                debug.push_str("data _null_; set work.missing_table; run;");
+            }
+            // 首次检查宏读不到文件；第二次保留旧文件，另造一个真实 DATA 步错误。
+            let log = run(&debug, true);
+            assert!(has_line(&log, "DEBUG_ONLY") && parse_log(&log).1.errors > 0, "{log}");
+            assert_eq!(std::fs::read(&path).ok(), old);
+            let normal = format!(r#"
+                %put START=&syscc|%sysfunc(getoption(obs))|%sysfunc(getoption(syntaxcheck));
+                {}
+                data _null_; set work.log; if strip(line)="{marker}" then putlog 'CHECKED={marker}'; run;
+            "#, program.replace("RUN_MARK", marker));
+            let log = run(&normal, false);
+            let summary = parse_log(&log).1;
+            assert_eq!((summary.errors, summary.warnings), (0, 0), "{log}");
+            assert!(has_line(&log, &format!("START={cc}|120|SYNTAXCHECK")), "{log}");
+            assert!(!has_line(&log, marker) && has_line(&log, &format!("CHECKED={marker}")), "{log}");
+            let bytes = std::fs::read(&path).unwrap();
+            let disk = String::from_utf8_lossy(&bytes);
+            assert!(has_line(&disk, marker) && !disk.contains("DEBUG_ONLY"), "{disk}");
+            if cc == 4 { assert!(!disk.contains("NORMAL_FIRST"), "{disk}"); }
+        }
+        // 用户显式设置的 OBS=0 不是 SAS 自动进入的语法检查状态。
+        run("options obs=0; %let syscc=7;", true);
+        let log = run("%put USER=&syscc|%sysfunc(getoption(obs));", false);
+        assert!(has_line(&log, "USER=7|0"), "{log}");
         engine.shutdown();
     }
 
@@ -2320,7 +2479,7 @@ mod tests {
                 drop idx;
             run;
         "#.into());
-        assert!(matches!(next(), EngineEvent::RunStarted));
+        assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
         let mut streamed_log = String::new();
         loop {
             match next() {
@@ -2384,7 +2543,7 @@ mod tests {
         engine.submit(
             "data _null_; do i=1 to 3; putlog 'STREAM_TICK ' i; rc=sleep(0.4,1); end; run;".into(),
         );
-        assert!(matches!(next(), EngineEvent::RunStarted));
+        assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
         let mut chunk_count = 0usize;
         let mut log = String::new();
         loop {
@@ -2408,7 +2567,7 @@ mod tests {
         engine.submit(
             "data _null_; do i=1 to 30; putlog 'CANCEL_TICK ' i; rc=sleep(0.5,1); end; run;".into(),
         );
-        assert!(matches!(next(), EngineEvent::RunStarted));
+        assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
         let mut cancelled = false;
         loop {
             match next() {
@@ -2444,7 +2603,7 @@ mod tests {
         ];
         for (idx, code) in cases.iter().enumerate() {
             engine.submit((*code).to_string());
-            assert!(matches!(next(), EngineEvent::RunStarted), "case {idx}");
+            assert!(matches!(next(), EngineEvent::RunStarted { debug: false }), "case {idx}");
             let mut finished = false;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
@@ -2535,7 +2694,7 @@ mod tests {
             pdf.display()
         );
         engine.submit(code);
-        assert!(matches!(next(), EngineEvent::RunStarted));
+        assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
         let mut found = Vec::new();
         let mut rtf_checks = Vec::new();
         loop {
@@ -2667,7 +2826,7 @@ mod tests {
 
         let run = |code: String| -> Vec<super::DatasetInfo> {
             engine.submit(code);
-            assert!(matches!(next(), EngineEvent::RunStarted));
+            assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
             loop {
                 match next() {
                     EngineEvent::LogChunk(_) | EngineEvent::OutputFiles(_) => {}
@@ -2691,7 +2850,7 @@ mod tests {
         let run2_out = run(
             "options nonotes;\n\
              data work.out1; set sashelp.class(obs=5); run;\n\
-             data myout.out2; set myout.existing; x=1; run;\n\
+             data myout.out2(label='Output table'); set myout.existing; x=1; run;\n\
              data work.temp_del; a=1; run;\n\
              proc datasets lib=work nolist; delete temp_del; quit;\n\
              options notes;"
@@ -2700,12 +2859,21 @@ mod tests {
         let run2_names: Vec<_> = run2_out.iter().map(|d| format!("{}.{}", d.lib, d.name)).collect();
         assert_eq!(run2_names, vec!["WORK.OUT1", "MYOUT.OUT2"]);
         assert!(run2_out.iter().all(|d| d.updated));
-        assert_eq!(run2_out[0].nobs, 5);
-        assert_eq!(run2_out[1].nobs, 3);
+        assert_eq!((run2_out[0].nobs, run2_out[0].nvar), (5, 5));
+        assert_eq!((run2_out[1].nobs, run2_out[1].nvar), (3, 6));
+        assert_eq!(run2_out[1].label, "Output table");
 
         // 第 3 次运行：只读操作不应返回任何输出数据集。
         let run3_out = run("proc print data=sashelp.class(obs=2); run;".to_string());
         assert!(run3_out.is_empty(), "只读运行不应列出数据集: {run3_out:?}");
+
+        // 空表仍有列；观测数不受预览行数上限影响。
+        let outputs = run(
+            "data work.empty; length a b 8; stop; run;\n\
+             data work.large; do i=1 to 50001; output; end; run;".into(),
+        );
+        let sizes: Vec<_> = outputs.iter().map(|d| (d.name.as_str(), d.nobs, d.nvar)).collect();
+        assert_eq!(sizes, [("EMPTY", 0, 2), ("LARGE", 50001, 1)]);
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));
@@ -2732,7 +2900,7 @@ mod tests {
 
         let run_checks = |code: String| -> Vec<super::RtfPageCheck> {
             engine.submit(code);
-            assert!(matches!(next(), EngineEvent::RunStarted));
+            assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
             let mut checks = Vec::new();
             loop {
                 match next() {
@@ -2832,7 +3000,7 @@ mod tests {
              proc compare base=work.cmp_b compare=work.cmp_c; id id; run;"
                 .to_string(),
         );
-        assert!(matches!(next(), EngineEvent::RunStarted));
+        assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
         let mut detected = Vec::new();
         loop {
             match next() {
@@ -2952,5 +3120,292 @@ mod tests {
         let err = read_metadata_log(|| Ok(chunks.next().unwrap())).unwrap_err();
         assert!(err.contains("32 MiB"));
         assert_eq!(chunks.len(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_executes_check_row_number_consistency_annotation() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let src = concat!(
+            "data work.ann_base;\n",
+            "  set sashelp.class;\n",
+            "run;\n",
+            "** @CheckRowNumberConsistency(with=work.ann_base);\n",
+            "data work.ann_same;\n",
+            "  set sashelp.class;\n",
+            "run;\n",
+            "/* @CheckRowNumberConsistency(with=work.ann_base) */\n",
+            "data work.ann_diff;\n",
+            "  set sashelp.class(obs=10);\n",
+            "run;\n",
+        );
+        let expanded = crate::annotations::expand_annotations(src);
+        assert_eq!(expanded.annotation_count, 2);
+        assert!(expanded.diagnostics.is_empty(), "{:?}", expanded.diagnostics);
+
+        engine.submit(expanded.code);
+        let mut raw_log = String::new();
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } => {}
+                EngineEvent::LogChunk(c) => raw_log.push_str(&c),
+                EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                EngineEvent::RunFinished { log, .. } => {
+                    raw_log.push_str(&log);
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let mut parser = crate::sas::log::LogStreamParser::new();
+        let mut lines = parser.push_chunk(&raw_log);
+        lines.extend(parser.finish());
+        let summary = parser.summary();
+
+        assert!(
+            lines.iter().any(|l| {
+                l.kind == crate::sas::log::LogKind::Note
+                    && l.text.contains("[SASIDE @CheckRowNumberConsistency]")
+                    && l.text.contains("ann_same")
+                    && l.text.contains("19")
+            }),
+            "expected matching NOTE in:\n{raw_log}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.kind == crate::sas::log::LogKind::Warning
+                    && l.text.contains("[SASIDE @CheckRowNumberConsistency]")
+                    && l.text.contains("ann_diff")
+                    && l.text.contains("10")
+                    && l.text.contains("19")
+            }),
+            "expected mismatch WARNING in:\n{raw_log}"
+        );
+        assert_eq!(summary.warnings, 1, "raw_log:\n{raw_log}");
+        assert_eq!(summary.errors, 0, "raw_log:\n{raw_log}");
+        assert!(
+            lines.iter().all(|l| !l.text.contains("%macro _saside_chk_nobs")),
+            "expected internal macro definition to be filtered"
+        );
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_executes_check_iso8601_date_annotation() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let src = concat!(
+            "** @CheckIso8601Date(vars=ok_dtc);\n",
+            "data work.iso_ok;\n",
+            "  length ok_dtc $32;\n",
+            "  ok_dtc = ''; output;\n",
+            "  ok_dtc = '2020'; output;\n",
+            "  ok_dtc = '2020-01'; output;\n",
+            "  ok_dtc = '2020-01-01'; output;\n",
+            "  ok_dtc = '2020-01-01T01'; output;\n",
+            "  ok_dtc = '2020-01-01T01:01'; output;\n",
+            "  ok_dtc = '2020---01'; output;\n",
+            "  ok_dtc = '--01'; output;\n",
+            "  ok_dtc = '2020-01--T01'; output;\n",
+            "  ok_dtc = '2020-01-01T-:01'; output;\n",
+            "  ok_dtc = '2020-02-29'; output;\n",
+            "  ok_dtc = '--02-29'; output;\n",
+            "run;\n",
+            "/* @CheckIso8601Date(vars=bad_dtc num_dt no_such_col) */\n",
+            "data work.iso_bad;\n",
+            "  length bad_dtc $32;\n",
+            "  num_dt = 20200101;\n",
+            "  bad_dtc = '2020--'; output;\n",
+            "  bad_dtc = '2020-01--'; output;\n",
+            "  bad_dtc = '2020----'; output;\n",
+            "  bad_dtc = '2020-1'; output;\n",
+            "  bad_dtc = '2021-02-29'; output;\n",
+            "run;\n",
+        );
+        let expanded = crate::annotations::expand_annotations(src);
+        assert_eq!(expanded.annotation_count, 2);
+        assert!(expanded.diagnostics.is_empty(), "{:?}", expanded.diagnostics);
+
+        engine.submit(expanded.code);
+        let mut raw_log = String::new();
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } => {}
+                EngineEvent::LogChunk(c) => raw_log.push_str(&c),
+                EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                EngineEvent::RunFinished { log, .. } => {
+                    raw_log.push_str(&log);
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let mut parser = crate::sas::log::LogStreamParser::new();
+        let mut lines = parser.push_chunk(&raw_log);
+        lines.extend(parser.finish());
+        let summary = parser.summary();
+
+        assert!(
+            lines.iter().any(|l| {
+                l.kind == crate::sas::log::LogKind::Note
+                    && l.text.contains("[SASIDE @CheckIso8601Date]")
+                    && l.text.contains("ok_dtc")
+            }),
+            "expected NOTE for ok_dtc in:\n{raw_log}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.kind == crate::sas::log::LogKind::Warning
+                    && l.text.contains("[SASIDE @CheckIso8601Date]")
+                    && l.text.contains("bad_dtc")
+                    && l.text.contains("5 条记录")
+            }),
+            "expected 5-record WARNING for bad_dtc in:\n{raw_log}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.kind == crate::sas::log::LogKind::Warning
+                    && l.text.contains("num_dt")
+                    && l.text.contains("不是字符型")
+            }),
+            "expected non-char WARNING for num_dt in:\n{raw_log}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.kind == crate::sas::log::LogKind::Warning
+                    && l.text.contains("no_such_col")
+                    && l.text.contains("不存在变量")
+            }),
+            "expected missing-var WARNING for no_such_col in:\n{raw_log}"
+        );
+        assert_eq!(summary.errors, 0, "raw_log:\n{raw_log}");
+        assert!(
+            lines.iter().all(|l| !l.text.contains("%macro _saside_chk_iso8601")),
+            "expected internal macro definition to be filtered"
+        );
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "requires local SAS 9.4 COM/IOM"]
+    fn iom_executes_regex_enum_and_not_enum_annotations() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let engine = EngineHandle::spawn();
+        let rx = engine.events();
+        let next = || rx.recv_blocking().expect("engine event");
+
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let src = concat!(
+            "** @CheckRegex(vars=ok_id bad_id num_id, pattern='^[A-Z]{2}-[0-9]{1,3}$');\n",
+            "data work.rx_ds;\n",
+            "  length ok_id bad_id $16;\n",
+            "  num_id = 123;\n",
+            "  ok_id = 'AB-12'; bad_id = 'ab-12'; output;\n",
+            "  ok_id = 'XY-009'; bad_id = 'AB-1234'; output;\n",
+            "  ok_id = ''; bad_id = 'CD-5'; output;\n",
+            "run;\n",
+            "** @CheckEnum(vars=sex_ok sex_bad, values='F, M');\n",
+            "/* @CheckEnum(vars=sex_req, values='F, M', allow_missing=false) */\n",
+            "** @CheckEnum(vars=sex_cn, values='男|女');\n",
+            "/* @CheckEnum(vars=sex_num, values='1, 2') */\n",
+            "** @CheckNotEnum(vars=flag_ok flag_bad, values='U, UNKNOWN');\n",
+            "data work.en_ds;\n",
+            "  length sex_ok sex_bad sex_req sex_cn flag_ok flag_bad $16;\n",
+            "  sex_ok='F'; sex_bad='F'; sex_req='F'; sex_cn='男'; sex_num=1; flag_ok='Y'; flag_bad='Y'; output;\n",
+            "  sex_ok='M'; sex_bad='U'; sex_req='M'; sex_cn='女'; sex_num=2; flag_ok='N'; flag_bad='U'; output;\n",
+            "  sex_ok='';  sex_bad='f'; sex_req='';  sex_cn='';  sex_num=.; flag_ok='';  flag_bad='UNKNOWN'; output;\n",
+            "run;\n",
+        );
+        let expanded = crate::annotations::expand_annotations(src);
+        assert_eq!(expanded.annotation_count, 6);
+        assert!(expanded.diagnostics.is_empty(), "{:?}", expanded.diagnostics);
+
+        engine.submit(expanded.code);
+        let mut raw_log = String::new();
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } => {}
+                EngineEvent::LogChunk(c) => raw_log.push_str(&c),
+                EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_)
+                | EngineEvent::ProcCompareDetected(_) => {}
+                EngineEvent::RunFinished { log, .. } => {
+                    raw_log.push_str(&log);
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let mut parser = crate::sas::log::LogStreamParser::new();
+        let mut lines = parser.push_chunk(&raw_log);
+        lines.extend(parser.finish());
+        let summary = parser.summary();
+
+        assert_eq!(summary.errors, 0, "raw_log:\n{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckRegex") && l.text.contains("ok_id")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Warning && l.text.contains("@CheckRegex") && l.text.contains("bad_id") && l.text.contains("2 条记录")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Warning && l.text.contains("@CheckRegex") && l.text.contains("num_id") && l.text.contains("不是字符型")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckEnum") && l.text.contains("sex_ok")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Warning && l.text.contains("@CheckEnum") && l.text.contains("sex_bad") && l.text.contains("2 条记录")), "{raw_log}");
+        let joined_warnings = lines
+            .iter()
+            .filter(|l| l.kind == crate::sas::log::LogKind::Warning)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined_warnings.contains("@CheckEnum") && joined_warnings.contains("sex_req") && joined_warnings.contains("<空值>"), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckEnum") && l.text.contains("sex_cn")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckEnum") && l.text.contains("sex_num")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Note && l.text.contains("@CheckNotEnum") && l.text.contains("flag_ok")), "{raw_log}");
+        assert!(lines.iter().any(|l| l.kind == crate::sas::log::LogKind::Warning && l.text.contains("@CheckNotEnum") && l.text.contains("flag_bad") && l.text.contains("2 条记录")), "{raw_log}");
+        assert!(lines.iter().all(|l| !l.text.contains("%macro _saside_chk_regex") && !l.text.contains("%macro _saside_chk_enum")));
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
     }
 }

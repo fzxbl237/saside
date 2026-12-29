@@ -7,12 +7,16 @@ pub enum LogKind {
     Note,
     Warning,
     Error,
+    // IDE 诊断保留警告/错误颜色，但不属于 SAS 运行结果。
+    IdeWarning,
+    IdeError,
     Separator,
 }
 
 #[derive(Clone, Debug)]
 pub struct LogLine {
     pub kind: LogKind,
+    pub chklog: bool,
     pub text: String,
 }
 
@@ -119,7 +123,10 @@ impl LogContext {
     }
 
     pub fn append(&mut self, row: usize, line: &LogLine) {
-        if line.kind == LogKind::Separator || line.text.starts_with("[SASIDE]") {
+        if matches!(line.kind, LogKind::IdeError | LogKind::IdeWarning) {
+            return;
+        }
+        if line.kind == LogKind::Separator {
             self.end_step();
         }
         if matches!(line.kind, LogKind::Error | LogKind::Warning) {
@@ -161,12 +168,61 @@ impl LogContext {
     }
 }
 
+// m_chklog.sas 对 _INFILE_ 逐行判断。FIND 区分大小写；排除项只影响所在分支。
+fn matches_chklog(line: &str) -> bool {
+    if line.contains("USER WARNING") || (line.contains("ERROR")
+        && !line.contains("set the ERROR detection macro variable")
+        && !line.contains("if _ERROR_ then call symputx('_EFIERR_',1)"))
+    {
+        return true;
+    }
+    let warning = line.contains("WARNING:");
+    let note_or_info = line.contains("NOTE:") || line.contains("INFO:");
+    if !warning && !note_or_info {
+        return false;
+    }
+    let upper = line.to_ascii_uppercase();
+    if warning && ![
+        "WILL BE EXPIRING SOON",
+        "THE BASE PRODUCT PRODUCT WITH WHICH",
+        "COMPRESSION WAS DISABLED FOR DATA SET",
+        "SCHEDULED TO EXPIRE",
+    ].iter().any(|s| upper.contains(s)) {
+        return true;
+    }
+    if !note_or_info {
+        return false;
+    }
+    // INDEXW 未指定分隔符时只按空格分词，不能用正则的单词边界或任意空白。
+    upper.split(' ').any(|word| matches!(word,
+        "WARNING:" | "MERGE" | "INVALID" | "OVERWRITTEN" | "TRUNCATED"
+    )) || [
+        "ERROR",
+        "UNINITIALIZED",
+        "CATALOG IS OPENED FOR READ ONLY",
+        "FORMAT WAS TOO SMALL",
+        "VALUES HAVE BEEN CONVERTED TO",
+        "MISSING VALUES WERE",
+        "IS ALREADY USED OR NOT A VALID SAS NAME",
+        "IS ALREADY ON THE LIBRARY",
+        "DIVISION BY ZERO",
+        "MATHEMATICAL OPERATIONS COULD NOT",
+        "AT LEAST ONE W.D FORMAT",
+        "OUTSIDE THE AXIS",
+        "OBSERVATIONS WERE DELETED",
+        "REPEATS OF BY VALUES",
+    ].iter().any(|s| upper.contains(s))
+}
+
 /// 支持流式分块解析 SAS 日志，逐行输出并维护跨块续行状态与统计信息。
 #[derive(Clone, Debug)]
 pub struct LogStreamParser {
+    debug: bool,
     pending: String,
     prev_kind: LogKind,
     summary: LogSummary,
+    suppress_ann_internal: bool,
+    keep_ann_continuation: bool,
 }
 
 impl Default for LogStreamParser {
@@ -177,10 +233,17 @@ impl Default for LogStreamParser {
 
 impl LogStreamParser {
     pub fn new() -> Self {
+        Self::for_run(false)
+    }
+
+    pub fn for_run(debug: bool) -> Self {
         Self {
+            debug,
             pending: String::new(),
             prev_kind: LogKind::Normal,
             summary: LogSummary::default(),
+            suppress_ann_internal: false,
+            keep_ann_continuation: false,
         }
     }
 
@@ -188,10 +251,45 @@ impl LogStreamParser {
         self.summary
     }
 
-    fn parse_line(&mut self, raw: &str) -> LogLine {
-        let cleaned = raw.trim_end_matches('\r').trim_end();
+    fn parse_line(&mut self, raw: &str) -> Option<LogLine> {
+        let raw = raw.trim_end_matches('\r');
+        let cleaned = raw.trim_end();
+        if cleaned.contains(crate::annotations::LOG_FILTER_BEGIN) {
+            self.suppress_ann_internal = true;
+            self.keep_ann_continuation = false;
+            return None;
+        }
+        if cleaned.contains(crate::annotations::LOG_FILTER_END) {
+            self.suppress_ann_internal = false;
+            self.keep_ann_continuation = false;
+            return None;
+        }
+        let mut ann_continuation = false;
+        if self.suppress_ann_internal {
+            let trimmed = cleaned.trim_start();
+            let upper = trimmed.to_ascii_uppercase();
+            let is_important = upper.starts_with("WARNING:")
+                || upper.starts_with("ERROR:")
+                || upper.starts_with("ERROR ")
+                || upper.starts_with("NOTE: [SASIDE @")
+                || trimmed.starts_with("警告:")
+                || trimmed.starts_with("警告：")
+                || trimmed.starts_with("错误:")
+                || trimmed.starts_with("错误：");
+            let is_source_echo = classify_line(cleaned) == LogKind::Statement;
+            if is_important {
+                self.keep_ann_continuation = true;
+            } else if self.keep_ann_continuation && !trimmed.is_empty() && !is_source_echo {
+                ann_continuation = true;
+            } else {
+                self.keep_ann_continuation = false;
+                return None;
+            }
+        }
         let mut kind = classify_line(cleaned);
-        if kind == LogKind::Normal
+        if ann_continuation && kind == LogKind::Normal {
+            kind = self.prev_kind;
+        } else if kind == LogKind::Normal
             && cleaned.starts_with(char::is_whitespace)
             && matches!(self.prev_kind, LogKind::Note | LogKind::Warning | LogKind::Error)
         {
@@ -205,10 +303,11 @@ impl LogStreamParser {
             _ => {}
         }
         self.prev_kind = kind;
-        LogLine {
+        Some(LogLine {
             kind,
+            chklog: self.debug && matches_chklog(raw),
             text: cleaned.to_string(),
-        }
+        })
     }
 
     /// 推入一块日志文本，返回所有已遇到 `\n` 结尾的完整行，剩余半行留待后续块或 `finish()` 处理。
@@ -219,7 +318,9 @@ impl LogStreamParser {
         while let Some(rel) = self.pending[start..].find('\n') {
             let end = start + rel;
             let raw = self.pending[start..end].to_string();
-            lines.push(self.parse_line(&raw));
+            if let Some(line) = self.parse_line(&raw) {
+                lines.push(line);
+            }
             start = end + 1;
         }
         if start > 0 {
@@ -234,7 +335,7 @@ impl LogStreamParser {
             return Vec::new();
         }
         let raw = std::mem::take(&mut self.pending);
-        vec![self.parse_line(&raw)]
+        self.parse_line(&raw).into_iter().collect()
     }
 }
 
@@ -265,6 +366,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chklog_matches_macro_branches_and_exclusions() {
+        for line in [
+            "ERROR 22-322: syntax", "1 put 'ERROR';", "USER WARNING", "WARNING: issue",
+            "USER WARNING: scheduled to expire", "WARNING: ERROR will be expiring soon",
+            "NOTE: set the ERROR detection macro variable", "NOTE: WARNING: scheduled to expire",
+            "INFO: warning: check", "NOTE: error", "NOTE: Merge", "NOTE: x is uninitialized.",
+            "INFO: Catalog is opened for read only", "NOTE: Format was too small",
+            "NOTE: Character values have been converted to numeric", "NOTE: Missing values were generated",
+            "NOTE: x is already used or not a valid SAS name", "NOTE: x is already on the library",
+            "NOTE: Division by zero", "NOTE: Mathematical operations could not be performed",
+            "INFO: Invalid data", "NOTE: table overwritten by code", "NOTE: At least one W.D format",
+            "NOTE: truncated text", "INFO: Outside the axis", "NOTE: 10 observations were deleted",
+            "NOTE: Repeats of BY values", "NOTE: [SASIDE] MERGE test",
+        ] {
+            assert!(matches_chklog(line), "{line}");
+        }
+        for line in [
+            "set the ERROR detection macro variable", "if _ERROR_ then call symputx('_EFIERR_',1);",
+            "WARNING: will be expiring soon", "WARNING: the base product product with which",
+            "WARNING: Compression was disabled for data set work.x", "WARNING: scheduled to expire",
+            "error: lowercase", "Warning: not uppercase", "note: merge", "info: invalid",
+            "NOTE: No observations", "NOTE: There were 0 observations", "NOTE: merged (invalid)",
+            "NOTE: MERGE.", "NOTE: MERGE\t", "NOTE: truncated.", "NOTE: warning:foo",
+            "uninitialized", "  division by zero", "注意：MERGE", "1 data test; run;",
+        ] {
+            assert!(!matches_chklog(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn chklog_checks_raw_lines_before_display_trimming_without_inheriting_hits() {
+        let log = "NOTE: merge\t\r\nNOTE: merge\r\n  detail\nINFO: invalid";
+        let mut parser = LogStreamParser::for_run(true);
+        let mut lines = Vec::new();
+        for byte in log.as_bytes().chunks(1) {
+            lines.extend(parser.push_chunk(std::str::from_utf8(byte).unwrap()));
+        }
+        lines.extend(parser.finish());
+        assert_eq!(lines.iter().map(|l| l.chklog).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(parser.summary().notes, 3);
+        assert!(parse_log(log).0.iter().all(|l| !l.chklog));
+    }
+
+    #[test]
     fn context_keeps_macro_echo_and_excludes_unrelated_statements() {
         let (lines, _) = parse_log(concat!(
             "ERROR: standalone\n1 options source;\n2 +proc print\n3 +  data  = work.missing;\n",
@@ -284,14 +429,17 @@ mod tests {
     fn export_log_has_utf8_bom_and_crlf() {
         let lines = vec![
             LogLine {
+                chklog: false,
                 kind: LogKind::Note,
                 text: "NOTE: 中文日志".to_string(),
             },
             LogLine {
+                chklog: false,
                 kind: LogKind::Normal,
                 text: String::new(),
             },
             LogLine {
+                chklog: false,
                 kind: LogKind::Error,
                 text: "ERROR: boom".to_string(),
             },
@@ -355,5 +503,41 @@ mod tests {
         assert_eq!(out2.len(), exp_nl.len());
         assert_eq!(out2[0].kind, LogKind::Note);
         assert_eq!(out2[0].text, "NOTE: ok");
+    }
+
+    #[test]
+    fn filters_annotation_internal_lines_but_preserves_warnings_and_notes() {
+        let log = concat!(
+            "1    data work.a; set sashelp.class; run;\n",
+            "2    /* __SASIDE_ANN_BEGIN__ */\n",
+            "3    %macro _saside_chk_nobs(ds=, with=, line=);\n",
+            "WARNING: [SASIDE @CheckRowNumberConsistency] 第 1 行: 数据集 work.a (19 条观测) 与 work.b (10 条观测) 观测数不一致！\n",
+            "4    %mend _saside_chk_nobs;\n",
+            "5    /* __SASIDE_ANN_END__ */\n",
+            "NOTE: [SASIDE @CheckRowNumberConsistency] 第 2 行: 数据集 work.c 与 work.d 观测数一致 (5 条观测)。\n",
+        );
+        let (lines, summary) = parse_log(log);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].text.contains("data work.a"));
+        assert_eq!(lines[1].kind, LogKind::Warning);
+        assert!(lines[1].text.contains("@CheckRowNumberConsistency"));
+        assert_eq!(lines[2].kind, LogKind::Note);
+        assert_eq!(summary.warnings, 1);
+        assert_eq!(summary.notes, 1);
+
+        // SAS 在 80 列处硬折行的续行也应保留并继承 WARNING 类型。
+        let wrapped = concat!(
+            "1 /* __SASIDE_ANN_BEGIN__ */\n",
+            "WARNING: [SASIDE @CheckEnum] 第 10 行: 变量 work.en_ds.sex_req 有 1 条记录不在允许的枚举值中（如第 3 行: \n",
+            "\"<空值>\"）！\n",
+            "2 %symdel _saside_on / nowarn;\n",
+            "3 /* __SASIDE_ANN_END__ */\n",
+        );
+        let (w_lines, w_summary) = parse_log(wrapped);
+        assert_eq!(w_lines.len(), 2);
+        assert_eq!(w_lines[0].kind, LogKind::Warning);
+        assert_eq!(w_lines[1].kind, LogKind::Warning);
+        assert!(w_lines[1].text.contains("<空值>"));
+        assert_eq!(w_summary.warnings, 2);
     }
 }

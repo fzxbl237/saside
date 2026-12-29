@@ -142,7 +142,7 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
             continue;
         }
 
-        // 块注释 /* ... */
+        // 块注释 /* ... */（/* @... */ 支持注解高亮）
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
@@ -150,11 +150,29 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
                 i += 1;
             }
             i = if i + 1 < len { i + 2 } else { len };
+            if let Some(tokens) = crate::annotations::lex_comment_annotation_tokens(text, start..i) {
+                out.extend(tokens);
+            } else {
+                out.push((start..i, "comment"));
+            }
+            continue;
+        }
+
+        // 宏注释 %* ... ;
+        if b == b'%' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b';' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
             out.push((start..i, "comment"));
             continue;
         }
 
-        // 星号注释 * ... ;（仅在语句开头有效）
+        // 星号注释 * ... ;（仅在语句开头有效，** @...; 支持注解高亮）
         if b == b'*' && prev_sig == b';' {
             let start = i;
             i += 1;
@@ -164,7 +182,11 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
             if i < len {
                 i += 1;
             }
-            out.push((start..i, "comment"));
+            if let Some(tokens) = crate::annotations::lex_comment_annotation_tokens(text, start..i) {
+                out.extend(tokens);
+            } else {
+                out.push((start..i, "comment"));
+            }
             prev_sig = b';';
             name_ctx = NameCtx::None;
             continue;
@@ -311,5 +333,32 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_comment_annotations() {
+        for src in [
+            "** @CheckRowNumberConsistency(ds=work.a, with=raw.dm);",
+            "/* @CheckRowNumberConsistency(ds=work.a, with=raw.dm) */",
+        ] {
+            let tokens = lex_sas(src);
+            let pairs: Vec<(&str, &str)> = tokens
+                .iter()
+                .map(|(r, kind)| (&src[r.clone()], *kind))
+                .collect();
+            assert!(pairs.contains(&("@CheckRowNumberConsistency", "preproc")), "{src}");
+            assert!(pairs.contains(&("ds", "variable.special")), "{src}");
+            assert!(pairs.contains(&("with", "variable.special")), "{src}");
+            assert!(pairs.contains(&("work.a", "type")), "{src}");
+            assert!(pairs.contains(&("raw.dm", "type")), "{src}");
+        }
+
+        let plain = "/* 普通注释 */";
+        assert_eq!(lex_sas(plain), vec![(0..plain.len(), "comment")]);
+    }
 }
 
