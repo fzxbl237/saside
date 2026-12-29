@@ -58,7 +58,15 @@ gpui_kit::actions!(
         CommentLines,
         UncommentLines,
         AddSelectionToSnippet,
-        OpenSnippetManager
+        OpenSnippetManager,
+        ExplorerRevealInOS,
+        ExplorerCut,
+        ExplorerCopy,
+        ExplorerPaste,
+        ExplorerCopyPath,
+        ExplorerCopyRelativePath,
+        ExplorerRename,
+        ExplorerDelete
     ]
 );
 
@@ -1822,6 +1830,97 @@ impl LogSelection {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProgramScope {
+    Global,
+    File(String),
+    Untitled(EntityId),
+}
+
+impl ProgramScope {
+    fn file(path: &Path) -> Self {
+        Self::File(path_key(&path.to_string_lossy()))
+    }
+}
+
+struct ProgramOutput {
+    log_lines: Vec<LogLine>,
+    log_index: LogIndex,
+    log_scroll: UniformListScrollHandle,
+    log_selection: LogSelection,
+    log_jump: Option<LogPoint>,
+    log_preview: Option<LogPoint>,
+    log_goto_origin: Point<Pixels>,
+    summary: LogSummary,
+    listing_lines: Vec<String>,
+    output_files: Vec<OutputFileInfo>,
+    datasets: Vec<DatasetInfo>,
+    dataset_selection: DatasetSelection,
+    last_elapsed_ms: Option<u128>,
+}
+
+impl Default for ProgramOutput {
+    fn default() -> Self {
+        Self {
+            log_lines: Vec::new(),
+            log_index: LogIndex::default(),
+            log_scroll: UniformListScrollHandle::new(),
+            log_selection: LogSelection::default(),
+            log_jump: None,
+            log_preview: None,
+            log_goto_origin: Point::default(),
+            summary: LogSummary::default(),
+            listing_lines: Vec::new(),
+            output_files: Vec::new(),
+            datasets: Vec::new(),
+            dataset_selection: DatasetSelection::default(),
+            last_elapsed_ms: None,
+        }
+    }
+}
+
+impl ProgramOutput {
+    fn is_empty(&self) -> bool {
+        self.log_lines.is_empty()
+            && self.listing_lines.is_empty()
+            && self.output_files.is_empty()
+            && self.datasets.is_empty()
+            && self.last_elapsed_ms.is_none()
+    }
+}
+
+fn tab_output_scope(tab: &Tab) -> Option<ProgramScope> {
+    if !tab.is_sas() {
+        return None;
+    }
+    if let Some(path) = &tab.path {
+        Some(ProgramScope::file(path))
+    } else {
+        tab.editor().map(|e| ProgramScope::Untitled(e.entity_id()))
+    }
+}
+
+fn remap_scope_key(key: &str, moves: &[(PathBuf, PathBuf)]) -> Option<String> {
+    let remapped = crate::explorer_ops::remap_path_after_move(Path::new(key), moves)?;
+    Some(path_key(&remapped.to_string_lossy()))
+}
+
+fn remap_program_scope(scope: &ProgramScope, moves: &[(PathBuf, PathBuf)]) -> ProgramScope {
+    match scope {
+        ProgramScope::File(key) => remap_scope_key(key, moves)
+            .map(ProgramScope::File)
+            .unwrap_or_else(|| scope.clone()),
+        other => other.clone(),
+    }
+}
+
+fn scope_key_is_deleted(key: &str, deleted: &[PathBuf]) -> bool {
+    let path = Path::new(key);
+    deleted
+        .iter()
+        .any(|d| crate::explorer_ops::path_is_same_or_descendant(path, d))
+}
+
 pub struct IdeApp {
     engine: EngineHandle,
     status: EngineStatus,
@@ -1840,6 +1939,11 @@ pub struct IdeApp {
     run_load_seq: u64,
     // 引擎按提交顺序返回结果。未命名编辑器也占一位，避免连续 F3 时标错文件。
     submitted_files: VecDeque<Option<PathBuf>>,
+    submitted_scopes: VecDeque<ProgramScope>,
+    active_running_scope: Option<ProgramScope>,
+    active_output_scope: ProgramScope,
+    saved_outputs: HashMap<ProgramScope, ProgramOutput>,
+    in_background_output_scope: bool,
     run_issues: HashMap<PathBuf, RunIssue>,
     groups: Vec<EditorGroup>,
     layout: Option<LayoutNode>,
@@ -1870,6 +1974,7 @@ pub struct IdeApp {
     libraries: Vec<LibraryInfo>,
     library_error: Option<String>,
     refreshing_libraries: bool,
+    resetting_libraries: bool,
     expanded_libs: Vec<String>,
     library_members: HashMap<String, LibMembers>,
     bottom_tab: BottomTab,
@@ -1951,6 +2056,30 @@ pub struct IdeApp {
     snippet_modal: Option<SnippetModalState>,
     file_properties: Option<FilePropertiesModal>,
     file_properties_seq: u64,
+    explorer_focus: FocusHandle,
+    explorer_clipboard: Option<ExplorerClipboard>,
+    explorer_delete_modal: Option<ExplorerDeleteModal>,
+    explorer_rename_seq: u64,
+    explorer_op_seq: u64,
+    #[cfg(test)]
+    last_revealed_paths: Vec<PathBuf>,
+    #[cfg(test)]
+    last_default_opened_paths: Vec<PathBuf>,
+}
+
+struct ExplorerClipboard {
+    paths: Vec<PathBuf>,
+    cut: bool,
+}
+
+struct ExplorerDeleteModal {
+    items: Vec<(PathBuf, bool)>,
+    dirty_count: usize,
+    permanent: bool,
+    error_hint: Option<String>,
+    busy: bool,
+    focus_handle: FocusHandle,
+    previous_focus: Option<FocusHandle>,
 }
 
 struct FilePropertiesInfo {
@@ -2094,6 +2223,10 @@ fn is_sas_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sas"))
 }
 
+fn is_rtf_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rtf"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileKind {
     Folder { expanded: bool },
@@ -2186,10 +2319,20 @@ impl ExplorerCreate {
     }
 }
 
+struct ExplorerRenameState {
+    path: PathBuf,
+    is_folder: bool,
+    input: Entity<InputState>,
+    _sub: Subscription,
+    error: Option<String>,
+    f2_cycle: u8,
+}
+
 struct FileTree {
     rows: Vec<FileRow>,
     focused: Option<PathBuf>,
     creating: Option<ExplorerCreate>,
+    renaming: Option<ExplorerRenameState>,
     collapsed: bool,
     selected: HashSet<PathBuf>,
     anchor: Option<PathBuf>,
@@ -2202,11 +2345,25 @@ impl FileTree {
             rows,
             focused: None,
             creating: None,
+            renaming: None,
             collapsed: false,
             selected: HashSet::new(),
             anchor: None,
             scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    fn extra_rows(&self) -> usize {
+        if let Some(edit) = &self.creating {
+            return edit.extra_rows(&self.rows);
+        }
+        if let Some(edit) = &self.renaming
+            && edit.error.is_some()
+            && self.rows.iter().any(|r| r.path == edit.path)
+        {
+            return 1;
+        }
+        0
     }
 
     // 仅枚举一层，不应用项目扫描或搜索的忽略规则。链接和联接点只展示，不跟随。
@@ -2263,6 +2420,7 @@ impl FileTree {
 
     fn collapse_folders(&mut self) {
         self.creating = None;
+        self.renaming = None;
         self.focused = None;
         self.rows.retain(|row| row.depth == 0);
         for row in &mut self.rows {
@@ -2682,6 +2840,11 @@ impl IdeApp {
             pending_run_load: None,
             run_load_seq: 0,
             submitted_files: VecDeque::new(),
+            submitted_scopes: VecDeque::new(),
+            active_running_scope: None,
+            active_output_scope: ProgramScope::Global,
+            saved_outputs: HashMap::new(),
+            in_background_output_scope: false,
             run_issues: HashMap::new(),
             groups: Vec::new(),
             layout: None,
@@ -2712,6 +2875,7 @@ impl IdeApp {
             libraries: Vec::new(),
             library_error: None,
             refreshing_libraries: false,
+            resetting_libraries: false,
             expanded_libs: Vec::new(),
             library_members: HashMap::new(),
             bottom_tab: BottomTab::Log,
@@ -2795,6 +2959,15 @@ impl IdeApp {
             snippet_modal: None,
             file_properties: None,
             file_properties_seq: 0,
+            explorer_focus: cx.focus_handle(),
+            explorer_clipboard: None,
+            explorer_delete_modal: None,
+            explorer_rename_seq: 0,
+            explorer_op_seq: 0,
+            #[cfg(test)]
+            last_revealed_paths: Vec::new(),
+            #[cfg(test)]
+            last_default_opened_paths: Vec::new(),
         };
         if let Some(e) = iom_config_error {
             this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
@@ -2958,33 +3131,58 @@ impl IdeApp {
                 }
             }
             EngineEvent::RunStarted { debug } => {
-                self.log_index.context.end_step();
+                let scope = self.next_running_scope();
+                self.active_running_scope = Some(scope.clone());
                 self.status = EngineStatus::Running;
                 self.status_detail = "正在执行 SAS 程序...".to_string();
-                self.listing_lines.clear();
-                self.output_files.clear();
                 self.pending_rtf_checks.clear();
-                self.fetching_output_file = None;
-                self.pending_rtf_preview = None;
-                self.converting_rtf_pdf = None;
+                if scope == self.active_output_scope {
+                    self.fetching_output_file = None;
+                    self.pending_rtf_preview = None;
+                    self.converting_rtf_pdf = None;
+                }
                 self.log_stream = LogStreamParser::for_run(debug);
                 self.run_log_lines = 0;
-                self.summary = LogSummary::default();
+                self.with_output_scope(scope, cx, |this, _| {
+                    this.log_index.context.end_step();
+                    this.listing_lines.clear();
+                    this.output_files.clear();
+                    this.summary = LogSummary::default();
+                });
             }
             EngineEvent::IdeWarning(message) => {
-                self.push_log_lines(LogKind::IdeWarning, &message);
+                let scope = self
+                    .active_running_scope
+                    .clone()
+                    .unwrap_or_else(|| self.active_output_scope.clone());
+                self.with_output_scope(scope, cx, |this, _| {
+                    this.push_log_lines(LogKind::IdeWarning, &message);
+                });
             }
             EngineEvent::LogChunk(chunk) => {
+                let scope = self
+                    .active_running_scope
+                    .clone()
+                    .unwrap_or_else(|| self.next_running_scope());
                 let lines = self.log_stream.push_chunk(&chunk);
-                self.summary = self.log_stream.summary();
-                if !lines.is_empty() {
-                    self.run_log_lines += lines.len();
-                    self.log_lines.extend(lines);
-                    self.follow_log();
-                }
+                let summary = self.log_stream.summary();
+                self.with_output_scope(scope, cx, |this, _| {
+                    this.summary = summary;
+                    if !lines.is_empty() {
+                        this.run_log_lines += lines.len();
+                        this.log_lines.extend(lines);
+                        this.follow_log();
+                    }
+                });
             }
             EngineEvent::OutputFiles(files) => {
-                self.output_files = files;
+                let scope = self
+                    .active_running_scope
+                    .clone()
+                    .unwrap_or_else(|| self.next_running_scope());
+                self.with_output_scope(scope, cx, |this, _| {
+                    this.output_files = files;
+                });
             }
             EngineEvent::RtfPageChecks(checks) => {
                 self.pending_rtf_checks = checks;
@@ -3054,141 +3252,159 @@ impl IdeApp {
                 datasets,
                 libraries,
             } => {
-                self.last_elapsed_ms = Some(elapsed.as_millis());
-                if !log.is_empty() {
-                    let lines = self.log_stream.push_chunk(&log);
-                    self.run_log_lines += lines.len();
-                    self.log_lines.extend(lines);
-                }
-                let tail = self.log_stream.finish();
-                self.run_log_lines += tail.len();
-                self.log_lines.extend(tail);
-                let summary = self.log_stream.summary();
-                let mut rtf_mismatch = false;
-                let rtf_checks = std::mem::take(&mut self.pending_rtf_checks);
-                if self.run_log_lines == 0 && rtf_checks.is_empty() {
-                    self.log_lines.push(LogLine {
-                        chklog: false,
-                        kind: LogKind::Normal,
-                        text: "（本次运行没有日志输出）".to_string(),
-                    });
-                }
-                self.follow_log();
-                self.log_index.context.end_step();
-                for check in rtf_checks {
-                    match check.result {
-                        Ok(count) if count.actual == count.planned => {
-                            self.push_log_lines(
-                                LogKind::Note,
-                                &format!(
-                                    "NOTE: [RTF页码] {} — 真实页码: {}，计划页码: {}（一致）",
-                                    check.file_name, count.actual, count.planned
-                                ),
-                            );
-                        }
-                        Ok(count) => {
-                            rtf_mismatch = true;
-                            self.push_log_lines(
-                                LogKind::IdeError,
-                                &format!(
-                                    "ERROR: [RTF页码] {} — 真实页码: {}，计划页码: {}（页码不一致）",
-                                    check.file_name, count.actual, count.planned
-                                ),
-                            );
-                        }
-                        Err(err) => {
-                            self.push_log_lines(
-                                LogKind::IdeWarning,
-                                &format!(
-                                    "WARNING: [RTF页码] {} — 计算失败: {err}",
-                                    check.file_name
-                                ),
-                            );
-                        }
+                let scope = self
+                    .active_running_scope
+                    .take()
+                    .unwrap_or_else(|| self.next_running_scope());
+                let issue = self.with_output_scope(scope, cx, |this, cx| {
+                    this.last_elapsed_ms = Some(elapsed.as_millis());
+                    if !log.is_empty() {
+                        let lines = this.log_stream.push_chunk(&log);
+                        this.run_log_lines += lines.len();
+                        this.log_lines.extend(lines);
                     }
-                }
-                self.summary = summary;
-                self.log_stream = LogStreamParser::new();
-                self.run_log_lines = 0;
-                let prev_libs: HashSet<String> = self
-                    .libraries
-                    .iter()
-                    .map(|l| l.name.to_ascii_uppercase())
-                    .collect();
-                let mut incremental_libs: Vec<String> = vec!["WORK".to_string()];
-                if let Ok(ref list) = libraries {
-                    for lib in list {
-                        let up = lib.name.to_ascii_uppercase();
-                        if !prev_libs.contains(&up) && !incremental_libs.contains(&up) {
-                            incremental_libs.push(up);
-                        }
+                    let tail = this.log_stream.finish();
+                    this.run_log_lines += tail.len();
+                    this.log_lines.extend(tail);
+                    let summary = this.log_stream.summary();
+                    let mut rtf_mismatch = false;
+                    let rtf_checks = std::mem::take(&mut this.pending_rtf_checks);
+                    if this.run_log_lines == 0 && rtf_checks.is_empty() {
+                        this.log_lines.push(LogLine {
+                            chklog: false,
+                            kind: LogKind::Normal,
+                            text: "（本次运行没有日志输出）".to_string(),
+                        });
                     }
-                }
-                self.apply_libraries(libraries, cx);
-                self.dataset_selection = DatasetSelection::default();
-                match datasets {
-                    Ok(datasets) => {
-                        if let Ok(mut cat) = self.dataset_catalog.write() {
-                            for d in &datasets {
-                                cat.invalidate_dataset_columns(&d.lib, &d.name);
-                                let up = d.lib.to_ascii_uppercase();
-                                if !incremental_libs.contains(&up) {
-                                    incremental_libs.push(up);
-                                }
+                    this.follow_log();
+                    this.log_index.context.end_step();
+                    for check in rtf_checks {
+                        match check.result {
+                            Ok(count) if count.actual == count.planned => {
+                                this.push_log_lines(
+                                    LogKind::Note,
+                                    &format!(
+                                        "NOTE: [RTF页码] {} — 真实页码: {}，计划页码: {}（一致）",
+                                        check.file_name, count.actual, count.planned
+                                    ),
+                                );
+                            }
+                            Ok(count) => {
+                                rtf_mismatch = true;
+                                this.push_log_lines(
+                                    LogKind::IdeError,
+                                    &format!(
+                                        "ERROR: [RTF页码] {} — 真实页码: {}，计划页码: {}（页码不一致）",
+                                        check.file_name, count.actual, count.planned
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                this.push_log_lines(
+                                    LogKind::IdeWarning,
+                                    &format!(
+                                        "WARNING: [RTF页码] {} — 计算失败: {err}",
+                                        check.file_name
+                                    ),
+                                );
                             }
                         }
-                        self.datasets = datasets;
-                        self.refresh_open_dataset_tabs();
                     }
-                    Err(e) => {
-                        for d in &mut self.datasets {
-                            d.updated = false;
-                        }
-                        self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] 刷新数据集列表失败：{e}"));
-                    }
-                }
-                if self.auto_preload_catalog {
-                    self.engine.load_completion_catalog(Some(incremental_libs));
-                }
-                if !listing.trim().is_empty() {
-                    self.listing_lines = listing
-                        .lines()
-                        .map(|l| l.trim_end_matches('\r').to_string())
+                    this.summary = summary;
+                    this.log_stream = LogStreamParser::new();
+                    this.run_log_lines = 0;
+                    let prev_libs: HashSet<String> = this
+                        .libraries
+                        .iter()
+                        .map(|l| l.name.to_ascii_uppercase())
                         .collect();
-                }
-                let issue = if summary.errors > 0 {
-                    Some(RunIssue::Error)
-                } else if summary.warnings > 0 {
-                    Some(RunIssue::Warning)
-                } else {
-                    None
-                };
-                self.status_detail = match issue {
-                    Some(RunIssue::Error) => format!(
-                        "运行结束：{} 个错误，{} 个警告，用时 {} ms",
-                        summary.errors, summary.warnings, elapsed.as_millis()
-                    ),
-                    Some(RunIssue::Warning) => format!(
-                        "运行结束：{} 个警告，用时 {} ms", summary.warnings, elapsed.as_millis()
-                    ),
-                    None => format!("运行完成，用时 {} ms", elapsed.as_millis()),
-                };
-                // 页码不一致仍标记对应文件，但不增加 SAS 错误数。
-                if rtf_mismatch {
-                    self.status_detail.push_str("；RTF 页码不一致");
-                }
-                self.finish_run(if rtf_mismatch { Some(RunIssue::Error) } else { issue }, cx);
+                    let mut incremental_libs: Vec<String> = vec!["WORK".to_string()];
+                    if let Ok(ref list) = libraries {
+                        for lib in list {
+                            let up = lib.name.to_ascii_uppercase();
+                            if !prev_libs.contains(&up) && !incremental_libs.contains(&up) {
+                                incremental_libs.push(up);
+                            }
+                        }
+                    }
+                    if !this.resetting_libraries {
+                        this.apply_libraries(libraries, cx);
+                        this.dataset_selection = DatasetSelection::default();
+                        match datasets {
+                            Ok(datasets) => {
+                                if let Ok(mut cat) = this.dataset_catalog.write() {
+                                    for d in &datasets {
+                                        cat.invalidate_dataset_columns(&d.lib, &d.name);
+                                        let up = d.lib.to_ascii_uppercase();
+                                        if !incremental_libs.contains(&up) {
+                                            incremental_libs.push(up);
+                                        }
+                                    }
+                                }
+                                this.datasets = datasets;
+                                this.refresh_open_dataset_tabs();
+                            }
+                            Err(e) => {
+                                for d in &mut this.datasets {
+                                    d.updated = false;
+                                }
+                                this.push_log_lines(
+                                    LogKind::IdeWarning,
+                                    &format!("[SASIDE] 刷新数据集列表失败：{e}"),
+                                );
+                            }
+                        }
+                        if this.auto_preload_catalog {
+                            this.engine.load_completion_catalog(Some(incremental_libs));
+                        }
+                    }
+                    if !listing.trim().is_empty() {
+                        this.listing_lines = listing
+                            .lines()
+                            .map(|l| l.trim_end_matches('\r').to_string())
+                            .collect();
+                    }
+                    let issue = if summary.errors > 0 {
+                        Some(RunIssue::Error)
+                    } else if summary.warnings > 0 {
+                        Some(RunIssue::Warning)
+                    } else {
+                        None
+                    };
+                    this.status_detail = match issue {
+                        Some(RunIssue::Error) => format!(
+                            "运行结束：{} 个错误，{} 个警告，用时 {} ms",
+                            summary.errors, summary.warnings, elapsed.as_millis()
+                        ),
+                        Some(RunIssue::Warning) => format!(
+                            "运行结束：{} 个警告，用时 {} ms", summary.warnings, elapsed.as_millis()
+                        ),
+                        None => format!("运行完成，用时 {} ms", elapsed.as_millis()),
+                    };
+                    // 页码不一致仍标记对应文件，但不增加 SAS 错误数。
+                    if rtf_mismatch {
+                        this.status_detail.push_str("；RTF 页码不一致");
+                    }
+                    if rtf_mismatch { Some(RunIssue::Error) } else { issue }
+                });
+                self.finish_run(issue, cx);
             }
             EngineEvent::RunFailed(e) => {
-                let tail = self.log_stream.finish();
-                if !tail.is_empty() {
-                    self.log_lines.extend(tail);
-                    self.follow_log();
-                }
-                self.log_stream = LogStreamParser::new();
-                self.run_log_lines = 0;
-                self.status_detail = "运行时出错".to_string();
-                self.push_error(e);
+                let scope = self
+                    .active_running_scope
+                    .take()
+                    .unwrap_or_else(|| self.next_running_scope());
+                self.with_output_scope(scope, cx, |this, _| {
+                    let tail = this.log_stream.finish();
+                    if !tail.is_empty() {
+                        this.log_lines.extend(tail);
+                        this.follow_log();
+                    }
+                    this.log_stream = LogStreamParser::new();
+                    this.run_log_lines = 0;
+                    this.status_detail = "运行时出错".to_string();
+                    this.push_error(e);
+                });
                 self.finish_run(Some(RunIssue::Error), cx);
             }
             EngineEvent::DatasetLoaded { lib, name, result } => {
@@ -3245,6 +3461,32 @@ impl IdeApp {
                     if ok && self.auto_preload_catalog {
                         self.engine.load_completion_catalog(None);
                     }
+                }
+            }
+            EngineEvent::LibrariesReset {
+                libraries,
+                notice,
+                ..
+            } => {
+                self.resetting_libraries = false;
+                self.refreshing_libraries = false;
+                self.cached_libs.clear();
+                self.sasfile_pins.clear();
+                self.fast_cache_busy = false;
+                let ok = libraries.is_ok();
+                self.apply_libraries(libraries, cx);
+                match notice {
+                    Ok(msg) => {
+                        self.status_detail = msg.clone();
+                        self.push_log_lines(LogKind::Note, &format!("NOTE: [SASIDE] {msg}"));
+                    }
+                    Err(e) => {
+                        self.status_detail = e.clone();
+                        self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {e}"));
+                    }
+                }
+                if ok && self.auto_preload_catalog {
+                    self.engine.load_completion_catalog(None);
                 }
             }
             EngineEvent::LibraryMembers { lib, result } => {
@@ -3343,6 +3585,8 @@ impl IdeApp {
                 self.status = EngineStatus::Failed("已停止".to_string());
                 self.status_detail = "SAS 引擎已停止".to_string();
                 self.submitted_files.clear();
+                self.submitted_scopes.clear();
+                self.active_running_scope = None;
                 self.pending_runs.clear();
                 self.run_load_seq = self.run_load_seq.wrapping_add(1);
                 self.pending_run_load = None;
@@ -3351,23 +3595,24 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn clear_workspace_data(&mut self, cx: &mut Context<Self>) {
+    fn clear_libraries_and_datasets(&mut self, cx: &mut Context<Self>) {
         self.refreshing_libraries = false;
+        self.resetting_libraries = false;
         self.library_error = None;
         self.libraries.clear();
         self.expanded_libs.clear();
         self.library_members.clear();
         self.datasets.clear();
         self.dataset_selection = DatasetSelection::default();
-        self.output_files.clear();
-        self.pending_rtf_checks.clear();
-        self.fetching_output_file = None;
-        self.pending_rtf_preview = None;
-        self.converting_rtf_pdf = None;
+        for out in self.saved_outputs.values_mut() {
+            out.datasets.clear();
+            out.dataset_selection = DatasetSelection::default();
+        }
+        self.saved_outputs.retain(|_, out| !out.is_empty());
         self.cached_libs.clear();
         self.sasfile_pins.clear();
         self.fast_cache_busy = false;
-        // 同名库（特别是 WORK）在新会话中可能完全不同。只移除数据集，保留编辑器、对比与 RTF 预览。
+        // 同名库（特别是 WORK）在新会话或重置后可能完全不同。只移除数据集，保留编辑器、对比与 RTF 预览。
         let mut empty_groups = Vec::new();
         for group in &mut self.groups {
             if !group.tabs.iter().any(Tab::is_dataset) {
@@ -3384,6 +3629,42 @@ impl IdeApp {
             self.remove_group(id);
         }
         self.reset_diff_tabs_for_workspace(cx);
+        self.sync_output_scope_to_active_tab();
+    }
+
+    fn reset_libraries(&mut self, from_project_switch: bool, cx: &mut Context<Self>) {
+        self.clear_libraries_and_datasets(cx);
+        if matches!(self.status, EngineStatus::Ready | EngineStatus::Running) {
+            match self.engine.reset_libraries() {
+                Ok(()) => {
+                    self.resetting_libraries = true;
+                    if !from_project_switch {
+                        self.status_detail = "正在重置逻辑库…".into();
+                    }
+                }
+                Err(e) => {
+                    if !from_project_switch {
+                        self.apply_libraries(Err(e), cx);
+                    }
+                }
+            }
+        } else if !from_project_switch {
+            self.library_error = Some("SAS 工作区尚未连接".into());
+        }
+        cx.notify();
+    }
+
+    fn clear_workspace_data(&mut self, cx: &mut Context<Self>) {
+        self.clear_libraries_and_datasets(cx);
+        self.output_files.clear();
+        for out in self.saved_outputs.values_mut() {
+            out.output_files.clear();
+        }
+        self.saved_outputs.retain(|_, out| !out.is_empty());
+        self.pending_rtf_checks.clear();
+        self.fetching_output_file = None;
+        self.pending_rtf_preview = None;
+        self.converting_rtf_pdf = None;
     }
 
     fn apply_libraries(&mut self, result: Result<Vec<LibraryInfo>, String>, cx: &mut Context<Self>) {
@@ -3553,6 +3834,136 @@ impl IdeApp {
         }
     }
 
+    fn take_live_output(&mut self) -> ProgramOutput {
+        ProgramOutput {
+            log_lines: std::mem::take(&mut self.log_lines),
+            log_index: std::mem::take(&mut self.log_index),
+            log_scroll: std::mem::replace(&mut self.log_scroll, UniformListScrollHandle::new()),
+            log_selection: std::mem::take(&mut self.log_selection),
+            log_jump: self.log_jump.take(),
+            log_preview: self.log_preview.take(),
+            log_goto_origin: std::mem::take(&mut self.log_goto_origin),
+            summary: std::mem::take(&mut self.summary),
+            listing_lines: std::mem::take(&mut self.listing_lines),
+            output_files: std::mem::take(&mut self.output_files),
+            datasets: std::mem::take(&mut self.datasets),
+            dataset_selection: std::mem::take(&mut self.dataset_selection),
+            last_elapsed_ms: self.last_elapsed_ms.take(),
+        }
+    }
+
+    fn install_live_output(&mut self, out: ProgramOutput) {
+        self.log_lines = out.log_lines;
+        self.log_index = out.log_index;
+        self.log_scroll = out.log_scroll;
+        self.log_selection = out.log_selection;
+        self.log_jump = out.log_jump;
+        self.log_preview = out.log_preview;
+        self.log_goto_origin = out.log_goto_origin;
+        self.summary = out.summary;
+        self.listing_lines = out.listing_lines;
+        self.output_files = out.output_files;
+        self.datasets = out.datasets;
+        self.dataset_selection = out.dataset_selection;
+        self.last_elapsed_ms = out.last_elapsed_ms;
+    }
+
+    fn swap_output_scope_raw(&mut self, target: ProgramScope) {
+        if self.active_output_scope == target {
+            return;
+        }
+        let outgoing_scope = std::mem::replace(&mut self.active_output_scope, target.clone());
+        let outgoing = self.take_live_output();
+        if !outgoing.is_empty() {
+            self.saved_outputs.insert(outgoing_scope, outgoing);
+        } else {
+            self.saved_outputs.remove(&outgoing_scope);
+        }
+        let incoming = self.saved_outputs.remove(&target).unwrap_or_default();
+        self.install_live_output(incoming);
+    }
+
+    fn switch_output_scope(&mut self, target: ProgramScope) {
+        if self.active_output_scope == target {
+            return;
+        }
+        self.log_selection.stop_drag();
+        if self.goto_target == Some(FindTarget::Log) {
+            self.cancel_goto();
+        }
+        self.swap_output_scope_raw(target);
+        if self.find.target == Some(FindTarget::Log) {
+            self.find.results = FindResults::compile(&self.find.query);
+            self.find.results.append_log(&self.log_lines, &self.log_index);
+        }
+    }
+
+    fn sync_output_scope_to_active_tab(&mut self) {
+        if let Some(scope) = self.active_tab().and_then(tab_output_scope) {
+            self.switch_output_scope(scope);
+        } else if self.active_tab().is_none() {
+            self.switch_output_scope(ProgramScope::Global);
+        }
+    }
+
+    fn with_output_scope<R>(
+        &mut self,
+        target: ProgramScope,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>) -> R,
+    ) -> R {
+        if self.active_output_scope == target {
+            return f(self, cx);
+        }
+        let saved_view = self.active_output_scope.clone();
+        let prev_bg = self.in_background_output_scope;
+        self.in_background_output_scope = true;
+        self.swap_output_scope_raw(target);
+        let res = f(self, cx);
+        self.swap_output_scope_raw(saved_view);
+        self.in_background_output_scope = prev_bg;
+        res
+    }
+
+    fn next_running_scope(&self) -> ProgramScope {
+        self.submitted_scopes
+            .front()
+            .cloned()
+            .or_else(|| {
+                self.submitted_files
+                    .front()
+                    .and_then(|o| o.as_ref())
+                    .map(|p| ProgramScope::file(p))
+            })
+            .unwrap_or_else(|| self.active_output_scope.clone())
+    }
+
+    fn has_untitled_tab(&self, id: EntityId) -> bool {
+        self.groups.iter().flat_map(|g| g.tabs.iter()).any(|t| {
+            t.path.is_none() && t.editor().is_some_and(|e| e.entity_id() == id)
+        })
+    }
+
+    fn migrate_output_scope(&mut self, old: &ProgramScope, new: &ProgramScope) {
+        if old == new {
+            return;
+        }
+        if self.active_output_scope == *old {
+            self.saved_outputs.remove(new);
+            self.active_output_scope = new.clone();
+        } else if let Some(saved) = self.saved_outputs.remove(old) {
+            self.saved_outputs.insert(new.clone(), saved);
+        }
+        if self.active_running_scope.as_ref() == Some(old) {
+            self.active_running_scope = Some(new.clone());
+        }
+        for s in &mut self.submitted_scopes {
+            if s == old {
+                *s = new.clone();
+            }
+        }
+    }
+
     fn activate_tab(
         &mut self,
         group_id: u64,
@@ -3568,6 +3979,7 @@ impl IdeApp {
         }
         self.groups[gi].active_tab = tab_index;
         self.active_group_id = group_id;
+        self.sync_output_scope_to_active_tab();
         self.focus_tab_editor(group_id, tab_index, window, cx);
         cx.notify();
     }
@@ -3693,6 +4105,7 @@ impl IdeApp {
                 self.focus_active_editor(window, cx);
             }
         }
+        self.sync_output_scope_to_active_tab();
     }
 
     fn split_with_tab(&mut self, group_id: u64, side: DropSide, tab: Tab) {
@@ -3920,6 +4333,7 @@ impl IdeApp {
             group.active_tab = index.unwrap_or(end).min(end);
             group.tabs.insert(group.active_tab, tab);
         }
+        self.sync_output_scope_to_active_tab();
         editor.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
@@ -3931,7 +4345,7 @@ impl IdeApp {
     fn accepts_file_drop(&self) -> bool {
         self.theme_picker.is_none() && !self.search.replacing && !self.iom_open
             && !self.picker_open && !self.save_project_open && self.snippet_modal.is_none()
-            && self.file_properties.is_none()
+            && self.file_properties.is_none() && self.explorer_delete_modal.is_none()
     }
 
     // GPUI 0.3 的 FileDrop 不会切换键盘输入模式。此时窗口内松开也会被判为
@@ -4269,12 +4683,14 @@ impl IdeApp {
                 let (path, normalized, write) = result;
                 match write {
                     Ok(()) => {
+                        let mut migrated = None;
                         if let Some(tab) = this
                             .groups
                             .iter_mut()
                             .find(|g| g.id == gid)
                             .and_then(|g| g.tabs.get_mut(idx))
                         {
+                            let old_scope = tab_output_scope(tab);
                             // 保存期间继续输入时保留脏标记，不把新内容误标为已保存。
                             let unchanged = tab
                                 .editor()
@@ -4282,6 +4698,13 @@ impl IdeApp {
                             tab.dirty = !unchanged;
                             tab.path = Some(normalized);
                             tab.title = file_title(&path);
+                            let new_scope = tab_output_scope(tab);
+                            if let (Some(old), Some(new)) = (old_scope, new_scope) {
+                                migrated = Some((old, new));
+                            }
+                        }
+                        if let Some((old, new)) = migrated {
+                            this.migrate_output_scope(&old, &new);
                         }
                         if is_new_tab {
                             this.refresh_files(cx);
@@ -4312,6 +4735,7 @@ impl IdeApp {
         if self.search.replacing || idx >= self.groups[gi].tabs.len() {
             return;
         }
+        let closed_scope = tab_output_scope(&self.groups[gi].tabs[idx]);
         self.groups[gi].tabs.remove(idx);
         {
             let g = &mut self.groups[gi];
@@ -4325,6 +4749,20 @@ impl IdeApp {
         if self.groups[gi].tabs.is_empty() {
             self.remove_group(group_id);
         }
+        if let Some(ProgramScope::Untitled(eid)) = closed_scope {
+            let scope = ProgramScope::Untitled(eid);
+            let in_flight = self.active_running_scope.as_ref() == Some(&scope)
+                || self.submitted_scopes.contains(&scope);
+            if !in_flight {
+                if self.active_output_scope == scope {
+                    let _ = self.take_live_output();
+                    self.active_output_scope = ProgramScope::Global;
+                } else {
+                    self.saved_outputs.remove(&scope);
+                }
+            }
+        }
+        self.sync_output_scope_to_active_tab();
         self.focus_active_editor(window, cx);
         cx.notify();
     }
@@ -4339,6 +4777,7 @@ impl IdeApp {
 
     fn refresh_files(&mut self, cx: &mut Context<Self>) {
         self.explorer.creating = None;
+        self.explorer.renaming = None;
         let root = self.workspace_dir.clone();
         let expanded: HashSet<PathBuf> = self
             .explorer
@@ -4410,6 +4849,9 @@ impl IdeApp {
     }
 
     fn start_explorer_create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explorer.renaming.is_some() {
+            self.finish_explorer_rename(true, window, cx);
+        }
         self.explorer_create_seq = self.explorer_create_seq.wrapping_add(1);
         let parent = {
             let tree = &mut self.explorer;
@@ -4579,6 +5021,27 @@ impl IdeApp {
         .detach();
     }
 
+    fn open_explorer_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.last_default_opened_paths.push(path.to_path_buf());
+            self.status_detail = format!("已使用默认应用打开：{}", path.display());
+            cx.notify();
+        }
+        #[cfg(not(test))]
+        {
+            match crate::sas::com::open_with_default_app(path) {
+                Ok(()) => {
+                    self.status_detail = format!("已使用默认应用打开：{}", path.display());
+                }
+                Err(e) => {
+                    self.push_error(format!("无法打开文件 {}: {e}", path.display()));
+                }
+            }
+            cx.notify();
+        }
+    }
+
     fn on_explorer_click(
         &mut self,
         index: usize,
@@ -4589,8 +5052,13 @@ impl IdeApp {
         let Some(row) = self.explorer.rows.get(index) else { return };
         let path = row.path.clone();
         // 提交名称会刷新并重排树，仍按点击时的路径操作。
-        let index = if self.explorer.creating.is_some() {
-            self.finish_explorer_create(true, window, cx);
+        let index = if self.explorer.creating.is_some() || self.explorer.renaming.is_some() {
+            if self.explorer.creating.is_some() {
+                self.finish_explorer_create(true, window, cx);
+            }
+            if self.explorer.renaming.is_some() {
+                self.finish_explorer_rename(true, window, cx);
+            }
             let Some(i) = self.explorer.rows.iter().position(|r| r.path == path) else { return };
             i
         } else {
@@ -4598,6 +5066,7 @@ impl IdeApp {
         };
         if matches!(self.explorer.rows[index].kind, FileKind::Folder { .. }) {
             self.explorer.focused = Some(path.clone());
+            self.explorer_focus.focus(window, cx);
             let expanded = matches!(self.explorer.rows[index].kind, FileKind::Folder { expanded: true });
             if expanded {
                 self.explorer.toggle(index);
@@ -4619,15 +5088,22 @@ impl IdeApp {
             tree.selected = tree.rows[anchor.min(index)..=anchor.max(index)]
                 .iter().filter_map(FileRow::file).cloned().collect();
             tree.anchor = Some(tree.rows[anchor].path.clone());
+            self.explorer_focus.focus(window, cx);
         } else if mods.control {
             if !tree.selected.remove(&path) {
                 tree.selected.insert(path.clone());
             }
             tree.anchor = Some(path);
+            self.explorer_focus.focus(window, cx);
         } else {
             tree.selected = [path.clone()].into();
             tree.anchor = Some(path.clone());
-            self.open_path(path, window, cx);
+            if is_rtf_path(&path) {
+                self.explorer_focus.focus(window, cx);
+                self.open_explorer_with_default_app(&path, cx);
+            } else {
+                self.open_path(path, window, cx);
+            }
         }
         cx.notify();
     }
@@ -4644,6 +5120,1042 @@ impl IdeApp {
     fn on_explorer_focus_row(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.explorer.focused = Some(path.to_owned());
         cx.notify();
+    }
+
+    fn explorer_file_menu_targets(&self, target: &Path) -> Vec<PathBuf> {
+        if self.explorer.selected.contains(target) && self.explorer.selected.len() > 1 {
+            self.explorer
+                .rows
+                .iter()
+                .filter_map(FileRow::file)
+                .filter(|p| self.explorer.selected.contains(*p))
+                .cloned()
+                .collect()
+        } else {
+            vec![target.to_path_buf()]
+        }
+    }
+
+    fn explorer_keyboard_targets(&self, allow_root: bool, allow_special: bool) -> Vec<PathBuf> {
+        if let Some(focused) = &self.explorer.focused
+            && let Some(row) = self.explorer.rows.iter().find(|r| &r.path == focused)
+        {
+            match row.kind {
+                FileKind::File
+                    if self.explorer.selected.contains(focused)
+                        && self.explorer.selected.len() > 1 =>
+                {
+                    return self
+                        .explorer
+                        .rows
+                        .iter()
+                        .filter_map(FileRow::file)
+                        .filter(|p| self.explorer.selected.contains(*p))
+                        .cloned()
+                        .collect();
+                }
+                FileKind::File | FileKind::Folder { .. } => return vec![focused.clone()],
+                FileKind::Special if allow_special => return vec![focused.clone()],
+                _ => {}
+            }
+        }
+        if !self.explorer.selected.is_empty() {
+            let selected: Vec<PathBuf> = self
+                .explorer
+                .rows
+                .iter()
+                .filter_map(FileRow::file)
+                .filter(|p| self.explorer.selected.contains(*p))
+                .cloned()
+                .collect();
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+        if allow_root {
+            vec![self.workspace_dir.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn explorer_paste_destination_for_keyboard(&self) -> PathBuf {
+        if let Some(focused) = &self.explorer.focused
+            && let Some(row) = self.explorer.rows.iter().find(|r| &r.path == focused)
+        {
+            return match row.kind {
+                FileKind::Folder { .. } => focused.clone(),
+                FileKind::File => focused
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.workspace_dir.clone()),
+                _ => self.workspace_dir.clone(),
+            };
+        }
+        self.workspace_dir.clone()
+    }
+
+    fn is_explorer_cut(&self, path: &Path) -> bool {
+        self.explorer_clipboard.as_ref().is_some_and(|clip| {
+            clip.cut
+                && clip
+                    .paths
+                    .iter()
+                    .any(|p| crate::explorer_ops::path_is_same_or_descendant(path, p))
+        })
+    }
+
+    fn has_explorer_clipboard(&self) -> bool {
+        self.explorer_clipboard
+            .as_ref()
+            .is_some_and(|c| !c.paths.is_empty())
+    }
+
+    fn reveal_explorer_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.last_revealed_paths.extend(paths.iter().cloned());
+            self.status_detail = format!("已在文件资源管理器中显示 {} 项", paths.len());
+            cx.notify();
+        }
+        #[cfg(not(test))]
+        {
+            let mut last_err = None;
+            for path in &paths {
+                if let Err(err) = crate::explorer_ops::reveal_in_os_explorer(path) {
+                    last_err = Some(err);
+                }
+            }
+            if let Some(err) = last_err {
+                self.status_detail = err;
+            } else {
+                self.status_detail = "已在文件资源管理器中显示".into();
+            }
+            cx.notify();
+        }
+    }
+
+    fn copy_explorer_paths(&mut self, paths: &[PathBuf], relative: bool, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let text =
+            crate::explorer_ops::format_clipboard_paths(&self.workspace_dir, paths, relative);
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        let kind = if relative { "相对路径" } else { "路径" };
+        self.status_detail = if paths.len() == 1 {
+            format!("已复制{kind}：{text}")
+        } else {
+            format!("已复制 {} 个条目的{kind}", paths.len())
+        };
+        cx.notify();
+    }
+
+    fn set_explorer_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool, cx: &mut Context<Self>) {
+        let root_key = path_key(&self.workspace_dir.to_string_lossy());
+        let filtered: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| path_key(&p.to_string_lossy()) != root_key)
+            .collect();
+        let deduped = crate::explorer_ops::distinct_parents(filtered);
+        if deduped.is_empty() {
+            return;
+        }
+        let count = deduped.len();
+        self.explorer_clipboard = Some(ExplorerClipboard {
+            paths: deduped,
+            cut,
+        });
+        let verb = if cut { "已剪切" } else { "已复制" };
+        self.status_detail = format!("{verb} {count} 项");
+        cx.notify();
+    }
+
+    fn rewrite_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        if moves.is_empty() {
+            return;
+        }
+        for group in &mut self.groups {
+            for tab in &mut group.tabs {
+                if let Some(old_path) = tab.path.as_ref()
+                    && let Some(new_path) =
+                        crate::explorer_ops::remap_path_after_move(old_path, moves)
+                {
+                    tab.title = file_title(&new_path);
+                    tab.path = Some(new_path);
+                }
+            }
+        }
+        let old_issues = std::mem::take(&mut self.run_issues);
+        for (p, issue) in old_issues {
+            let key = crate::explorer_ops::remap_path_after_move(&p, moves).unwrap_or(p);
+            self.run_issues.insert(key, issue);
+        }
+        for p in &mut self.pending_runs {
+            if let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves) {
+                *p = new_p;
+            }
+        }
+        for item in &mut self.submitted_files {
+            if let Some(p) = item.as_mut()
+                && let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves)
+            {
+                *p = new_p;
+            }
+        }
+        self.active_output_scope = remap_program_scope(&self.active_output_scope, moves);
+        if let Some(scope) = self.active_running_scope.take() {
+            self.active_running_scope = Some(remap_program_scope(&scope, moves));
+        }
+        for scope in &mut self.submitted_scopes {
+            *scope = remap_program_scope(scope, moves);
+        }
+        let old_outputs = std::mem::take(&mut self.saved_outputs);
+        for (scope, out) in old_outputs {
+            let next_scope = remap_program_scope(&scope, moves);
+            self.saved_outputs.insert(next_scope, out);
+        }
+        if let Some(p) = self.pending_run_load.as_mut()
+            && let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves)
+        {
+            *p = new_p;
+        }
+        for row in &mut self.explorer.rows {
+            if let Some(new_p) = crate::explorer_ops::remap_path_after_move(&row.path, moves) {
+                row.path = new_p;
+            }
+        }
+        if let Some(p) = self.explorer.focused.as_mut()
+            && let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves)
+        {
+            *p = new_p;
+        }
+        if let Some(p) = self.explorer.anchor.as_mut()
+            && let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves)
+        {
+            *p = new_p;
+        }
+        let old_selected = std::mem::take(&mut self.explorer.selected);
+        for p in old_selected {
+            let next = crate::explorer_ops::remap_path_after_move(&p, moves).unwrap_or(p);
+            self.explorer.selected.insert(next);
+        }
+        if let Some(clip) = self.explorer_clipboard.as_mut() {
+            for p in &mut clip.paths {
+                if let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves) {
+                    *p = new_p;
+                }
+            }
+        }
+        if let Some(only) = self.search.only.as_mut() {
+            let old_only = std::mem::take(only);
+            for p in old_only {
+                let next = crate::explorer_ops::remap_path_after_move(&p, moves).unwrap_or(p);
+                only.insert(next);
+            }
+        }
+    }
+
+    fn paste_explorer_into(
+        &mut self,
+        dest_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.replacing {
+            self.status_detail = "正在替换，请稍后粘贴".into();
+            cx.notify();
+            return;
+        }
+        let Some(clip) = self.explorer_clipboard.as_ref() else {
+            return;
+        };
+        if clip.paths.is_empty() {
+            return;
+        }
+        let sources = clip.paths.clone();
+        let cut = clip.cut;
+        let root = self.workspace_dir.clone();
+        self.explorer_op_seq = self.explorer_op_seq.wrapping_add(1);
+        let op_seq = self.explorer_op_seq;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let op_root = root.clone();
+            let op_dest = dest_dir.clone();
+            let result = executor
+                .spawn(async move {
+                    crate::explorer_ops::paste_entries(&op_root, &sources, &op_dest, cut)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.explorer_op_seq != op_seq || this.workspace_dir != root {
+                    return;
+                }
+                match result {
+                    Err(err) => {
+                        this.status_detail = format!("粘贴失败：{err}");
+                        this.push_error(format!("粘贴失败：{err}"));
+                        cx.notify();
+                    }
+                    Ok(moves) => {
+                        if moves.is_empty() {
+                            if cut {
+                                this.explorer_clipboard = None;
+                            }
+                            this.status_detail = "目标位置与源位置相同，未移动".into();
+                            cx.notify();
+                            return;
+                        }
+                        if cut {
+                            this.explorer_clipboard = None;
+                            this.rewrite_moved_paths(&moves);
+                        }
+                        let mut expanded: HashSet<PathBuf> = this
+                            .explorer
+                            .rows
+                            .iter()
+                            .filter(|row| matches!(row.kind, FileKind::Folder { expanded: true }))
+                            .map(|row| row.path.clone())
+                            .collect();
+                        if dest_dir != root {
+                            expanded.insert(dest_dir.clone());
+                        }
+                        let first_target = moves[0].1.clone();
+                        let count = moves.len();
+                        this.explorer.collapsed = false;
+                        this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
+                        let refresh_seq = this.explorer_refresh_seq;
+                        let bg = cx.background_executor().clone();
+                        let load_root = root.clone();
+                        let reveal = first_target.clone();
+                        cx.spawn_in(window, async move |this, cx| {
+                            let rows = bg
+                                .spawn(async move {
+                                    FileTree::collect(&load_root, &expanded, Some(&reveal))
+                                })
+                                .await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.explorer_refresh_seq != refresh_seq
+                                    || this.workspace_dir != root
+                                {
+                                    return;
+                                }
+                                this.explorer.rows = rows;
+                                this.explorer.retain_visible_selection();
+                                this.explorer.focused = Some(first_target.clone());
+                                if let Some(row) =
+                                    this.explorer.rows.iter().find(|r| r.path == first_target)
+                                {
+                                    if row.kind == FileKind::File {
+                                        this.explorer.selected = [first_target.clone()].into();
+                                        this.explorer.anchor = Some(first_target.clone());
+                                    }
+                                    if let Some(i) = this
+                                        .explorer
+                                        .rows
+                                        .iter()
+                                        .position(|r| r.path == first_target)
+                                    {
+                                        this.explorer
+                                            .scroll
+                                            .scroll_to_item(i, ScrollStrategy::Center);
+                                    }
+                                }
+                                this.persist_explorer_state();
+                                this.status_detail = if cut {
+                                    format!("已移动 {count} 项")
+                                } else {
+                                    format!("已粘贴 {count} 项")
+                                };
+                                this.explorer_focus.focus(window, cx);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_explorer_rename(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.replacing {
+            self.status_detail = "正在替换，请稍后重命名".into();
+            cx.notify();
+            return;
+        }
+        if path_key(&path.to_string_lossy()) == path_key(&self.workspace_dir.to_string_lossy()) {
+            return;
+        }
+        if self.explorer.creating.is_some() {
+            self.cancel_explorer_create(window, cx);
+        }
+        if self.explorer.renaming.is_some() {
+            self.cancel_explorer_rename(window, cx);
+        }
+        let Some((row_index, is_folder)) = self
+            .explorer
+            .rows
+            .iter()
+            .position(|r| r.path == path)
+            .and_then(|i| match self.explorer.rows[i].kind {
+                FileKind::Folder { .. } => Some((i, true)),
+                FileKind::File => Some((i, false)),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let name = file_title(&path);
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let sel = crate::explorer_ops::rename_selection_range(&name, is_folder, 0);
+        input.update(cx, |state, cx| {
+            state.set_value(name.clone(), window, cx);
+            state.set_selected_range(sel, cx);
+            state.focus(window, cx);
+        });
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+            let Some(edit) = &mut this.explorer.renaming else {
+                return;
+            };
+            if edit.input != *input {
+                return;
+            }
+            match event {
+                InputEvent::Change => {
+                    if edit.error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => this.finish_explorer_rename(false, window, cx),
+                InputEvent::Blur if !input.read(cx).focus_handle(cx).is_focused(window) => {
+                    this.finish_explorer_rename(true, window, cx);
+                }
+                _ => {}
+            }
+        });
+        self.explorer_rename_seq = self.explorer_rename_seq.wrapping_add(1);
+        self.explorer.focused = Some(path.clone());
+        self.explorer.renaming = Some(ExplorerRenameState {
+            path,
+            is_folder,
+            input,
+            _sub: sub,
+            error: None,
+            f2_cycle: 0,
+        });
+        self.explorer
+            .scroll
+            .scroll_to_item(row_index, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn cycle_explorer_rename_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.explorer.renaming.as_mut() else {
+            return;
+        };
+        edit.f2_cycle = (edit.f2_cycle + 1) % 3;
+        let is_folder = edit.is_folder;
+        let cycle = edit.f2_cycle;
+        edit.input.update(cx, |state, cx| {
+            let val = state.value().to_string();
+            let range = crate::explorer_ops::rename_selection_range(&val, is_folder, cycle);
+            state.set_selected_range(range, cx);
+        });
+    }
+
+    fn cancel_explorer_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_rename_seq = self.explorer_rename_seq.wrapping_add(1);
+        if let Some(edit) = self.explorer.renaming.take() {
+            if edit.input.read(cx).focus_handle(cx).is_focused(window) {
+                self.explorer_focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn finish_explorer_rename(&mut self, blur: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.explorer.renaming.take() else {
+            return;
+        };
+        cx.notify();
+        let new_name = edit.input.read(cx).value().to_string();
+        let old_name = file_title(&edit.path);
+        if new_name == old_name {
+            if !blur {
+                self.explorer_focus.focus(window, cx);
+            }
+            return;
+        }
+        if blur && (new_name.trim().is_empty() || edit.error.is_some()) {
+            return;
+        }
+        let root = self.workspace_dir.clone();
+        let old_path = edit.path.clone();
+        self.explorer_rename_seq = self.explorer_rename_seq.wrapping_add(1);
+        let seq = self.explorer_rename_seq;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let rename_root = root.clone();
+            let src = old_path.clone();
+            let target_name = new_name.clone();
+            let result = executor
+                .spawn(async move {
+                    crate::explorer_ops::rename_entry(&rename_root, &src, &target_name)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.workspace_dir != root {
+                    return;
+                }
+                match result {
+                    Ok(new_path) => {
+                        let fresh = !blur && this.explorer_rename_seq == seq;
+                        let is_folder = edit.is_folder;
+                        this.rewrite_moved_paths(&[(old_path.clone(), new_path.clone())]);
+                        let expanded: HashSet<PathBuf> = this
+                            .explorer
+                            .rows
+                            .iter()
+                            .filter(|row| matches!(row.kind, FileKind::Folder { expanded: true }))
+                            .map(|row| row.path.clone())
+                            .collect();
+                        this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
+                        let refresh_seq = this.explorer_refresh_seq;
+                        let bg = cx.background_executor().clone();
+                        let load_root = root.clone();
+                        let reveal = new_path.clone();
+                        cx.spawn_in(window, async move |this, cx| {
+                            let rows = bg
+                                .spawn(async move {
+                                    FileTree::collect(&load_root, &expanded, Some(&reveal))
+                                })
+                                .await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.explorer_refresh_seq != refresh_seq
+                                    || this.workspace_dir != root
+                                {
+                                    return;
+                                }
+                                this.explorer.rows = rows;
+                                this.explorer.retain_visible_selection();
+                                this.persist_explorer_state();
+                                this.explorer.focused = Some(new_path.clone());
+                                if !is_folder {
+                                    this.explorer.selected = [new_path.clone()].into();
+                                    this.explorer.anchor = Some(new_path.clone());
+                                }
+                                if let Some(i) =
+                                    this.explorer.rows.iter().position(|r| r.path == new_path)
+                                {
+                                    this.explorer
+                                        .scroll
+                                        .scroll_to_item(i, ScrollStrategy::Center);
+                                }
+                                this.status_detail =
+                                    format!("已重命名为 {}", file_title(&new_path));
+                                if fresh {
+                                    this.explorer_focus.focus(window, cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Err(err) if this.explorer_rename_seq != seq => {
+                        let _ = err;
+                    }
+                    Err(err) => {
+                        if blur {
+                            this.status_detail = format!("未重命名：{err}");
+                        } else {
+                            edit.error = Some(err);
+                            let input = edit.input.clone();
+                            this.explorer.renaming = Some(edit);
+                            input.update(cx, |state, cx| state.focus(window, cx));
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn request_explorer_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.replacing {
+            self.status_detail = "正在替换，请稍后删除".into();
+            cx.notify();
+            return;
+        }
+        let root_key = path_key(&self.workspace_dir.to_string_lossy());
+        let filtered: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| path_key(&p.to_string_lossy()) != root_key)
+            .collect();
+        let deduped = crate::explorer_ops::distinct_parents(filtered);
+        let items: Vec<(PathBuf, bool)> = deduped
+            .into_iter()
+            .filter_map(|p| {
+                let is_folder = self
+                    .explorer
+                    .rows
+                    .iter()
+                    .find(|r| r.path == p)
+                    .map(|r| matches!(r.kind, FileKind::Folder { .. }))
+                    .or_else(|| {
+                        std::fs::symlink_metadata(&p)
+                            .ok()
+                            .map(|m| m.is_dir() && !crate::explorer_ops::is_reparse_or_link(&m))
+                    })?;
+                Some((p, is_folder))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let dirty_count = self
+            .groups
+            .iter()
+            .flat_map(|g| g.tabs.iter())
+            .filter(|tab| {
+                tab.dirty
+                    && tab.path.as_ref().is_some_and(|tp| {
+                        items
+                            .iter()
+                            .any(|(target, _)| crate::explorer_ops::path_is_same_or_descendant(tp, target))
+                    })
+            })
+            .count();
+        let previous_focus = if let Some(modal) = &self.explorer_delete_modal {
+            modal.previous_focus.clone()
+        } else {
+            window.focused(cx)
+        };
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        self.explorer_delete_modal = Some(ExplorerDeleteModal {
+            items,
+            dirty_count,
+            permanent: false,
+            error_hint: None,
+            busy: false,
+            focus_handle,
+            previous_focus,
+        });
+        cx.notify();
+    }
+
+    fn close_explorer_delete_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.explorer_delete_modal.take() else {
+            return;
+        };
+        if let Some(focus) = modal.previous_focus {
+            focus.focus(window, cx);
+        } else {
+            self.explorer_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_explorer_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.explorer_delete_modal.as_mut() else {
+            return;
+        };
+        if modal.busy {
+            return;
+        }
+        let items = modal.items.clone();
+        let use_trash = !modal.permanent;
+        modal.busy = true;
+        modal.error_hint = None;
+        let root = self.workspace_dir.clone();
+        self.explorer_op_seq = self.explorer_op_seq.wrapping_add(1);
+        let op_seq = self.explorer_op_seq;
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let del_root = root.clone();
+            let (deleted, failed) = executor
+                .spawn(async move {
+                    let mut deleted = Vec::new();
+                    let mut remaining = Vec::new();
+                    let mut first_err = None;
+                    for (idx, (path, is_folder)) in items.iter().enumerate() {
+                        if first_err.is_some() {
+                            remaining.push((path.clone(), *is_folder));
+                            continue;
+                        }
+                        match crate::explorer_ops::delete_entry(&del_root, path, use_trash) {
+                            Ok(()) => deleted.push(path.clone()),
+                            Err(err) => {
+                                first_err = Some(err);
+                                remaining.extend(items[idx..].iter().cloned());
+                                break;
+                            }
+                        }
+                    }
+                    (deleted, first_err.map(|e| (e, remaining)))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.explorer_op_seq != op_seq || this.workspace_dir != root {
+                    return;
+                }
+                if !deleted.is_empty() {
+                    let to_close: Vec<(u64, Vec<usize>)> = this
+                        .groups
+                        .iter()
+                        .map(|g| {
+                            let idxs: Vec<usize> = g
+                                .tabs
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, tab)| {
+                                    let tp = tab.path.as_ref()?;
+                                    deleted
+                                        .iter()
+                                        .any(|d| crate::explorer_ops::path_is_same_or_descendant(tp, d))
+                                        .then_some(i)
+                                })
+                                .collect();
+                            (g.id, idxs)
+                        })
+                        .filter(|(_, idxs)| !idxs.is_empty())
+                        .collect();
+                    for (gid, mut idxs) in to_close {
+                        idxs.sort_unstable_by(|a, b| b.cmp(a));
+                        for idx in idxs {
+                            this.close_tab(gid, idx, window, cx);
+                        }
+                    }
+                    this.run_issues.retain(|p, _| {
+                        !deleted
+                            .iter()
+                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                    });
+                    this.saved_outputs.retain(|scope, _| {
+                        !matches!(scope, ProgramScope::File(key) if scope_key_is_deleted(key, &deleted))
+                    });
+                    if matches!(&this.active_output_scope, ProgramScope::File(key) if scope_key_is_deleted(key, &deleted)) {
+                        let _ = this.take_live_output();
+                        this.active_output_scope = ProgramScope::Global;
+                    }
+                    this.pending_runs.retain(|p| {
+                        !deleted
+                            .iter()
+                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                    });
+                    this.explorer.selected.retain(|p| {
+                        !deleted
+                            .iter()
+                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                    });
+                    if this.explorer.focused.as_ref().is_some_and(|p| {
+                        deleted
+                            .iter()
+                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                    }) {
+                        this.explorer.focused = None;
+                    }
+                    if this.explorer.anchor.as_ref().is_some_and(|p| {
+                        deleted
+                            .iter()
+                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                    }) {
+                        this.explorer.anchor = None;
+                    }
+                    if let Some(clip) = this.explorer_clipboard.as_mut() {
+                        clip.paths.retain(|p| {
+                            !deleted
+                                .iter()
+                                .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                        });
+                        if clip.paths.is_empty() {
+                            this.explorer_clipboard = None;
+                        }
+                    }
+                    if let Some(only) = this.search.only.as_mut() {
+                        only.retain(|p| {
+                            !deleted
+                                .iter()
+                                .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
+                        });
+                    }
+                    this.refresh_files(cx);
+                }
+                match failed {
+                    None => {
+                        let count = deleted.len();
+                        this.explorer_delete_modal = None;
+                        this.status_detail = format!("已删除 {count} 项");
+                        this.explorer_focus.focus(window, cx);
+                        cx.notify();
+                    }
+                    Some((err, remaining)) => {
+                        if let Some(modal) = this.explorer_delete_modal.as_mut() {
+                            modal.items = remaining;
+                            modal.busy = false;
+                            if use_trash {
+                                modal.permanent = true;
+                                modal.error_hint =
+                                    Some(format!("移至回收站失败（{err}）。是否永久删除？"));
+                            } else {
+                                modal.error_hint = Some(err.clone());
+                                this.status_detail = err;
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_explorer_delete_modal(
+        &self,
+        modal: &ExplorerDeleteModal,
+        entity: &Entity<IdeApp>,
+        cx: &Context<IdeApp>,
+    ) -> AnyElement {
+        let cancel_bg = entity.clone();
+        let cancel_x = entity.clone();
+        let cancel_btn = entity.clone();
+        let confirm_btn = entity.clone();
+        let count = modal.items.len();
+        let title = if modal.permanent {
+            "确认永久删除"
+        } else {
+            "确认删除"
+        };
+        let message = if count == 1 {
+            let (path, is_folder) = &modal.items[0];
+            let name = file_title(path);
+            match (modal.permanent, *is_folder) {
+                (true, true) => format!("确定要永久删除文件夹“{name}”及其所有内容吗？此操作无法撤销。"),
+                (true, false) => format!("确定要永久删除文件“{name}”吗？此操作无法撤销。"),
+                (false, true) => format!("确定要将文件夹“{name}”及其所有内容移至回收站吗？"),
+                (false, false) => format!("确定要将文件“{name}”移至回收站吗？"),
+            }
+        } else if modal.permanent {
+            format!("确定要永久删除选中的 {count} 项吗？此操作无法撤销。")
+        } else {
+            format!("确定要将选中的 {count} 项移至回收站吗？")
+        };
+        let preview_names: Vec<String> = modal
+            .items
+            .iter()
+            .take(8)
+            .map(|(p, is_dir)| {
+                let name = file_title(p);
+                if *is_dir {
+                    format!("{name}\\")
+                } else {
+                    name
+                }
+            })
+            .collect();
+        let more = count.saturating_sub(preview_names.len());
+        let confirm_label = if modal.permanent {
+            "永久删除"
+        } else {
+            "移至回收站"
+        };
+
+        div()
+            .id("explorer-delete-backdrop")
+            .test_support()
+            .key_context("ExplorerDeleteModal")
+            .track_focus(&modal.focus_handle)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, window, cx| {
+                cancel_bg.update(cx, |this, cx| this.close_explorer_delete_modal(window, cx));
+            })
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                cx.stop_propagation();
+                this.close_explorer_delete_modal(window, cx);
+            }))
+            .on_action(|_: &RunSelection, _, _| {})
+            .on_action(|_: &SaveFile, _, _| {})
+            .on_action(|_: &CommentLines, _, _| {})
+            .on_action(|_: &UncommentLines, _, _| {})
+            .on_action(|_: &NewFile, _, _| {})
+            .on_action(|_: &OpenFile, _, _| {})
+            .on_action(|_: &GoToLine, _, _| {})
+            .on_action(|_: &EditorFind, _, _| {})
+            .on_action(|_: &EditorReplace, _, _| {})
+            .on_action(|_: &WorkspaceFind, _, _| {})
+            .on_action(|_: &WorkspaceReplace, _, _| {})
+            .on_action(|_: &SelectColorTheme, _, _| {})
+            .on_action(|_: &AddSelectionToSnippet, _, _| {})
+            .on_action(|_: &OpenSnippetManager, _, _| {})
+            .child(
+                v_flex()
+                    .id("explorer-delete-modal")
+                    .test_support()
+                    .w(px(460.))
+                    .max_w(relative(0.92))
+                    .p(px(16.))
+                    .gap_3()
+                    .rounded(px(8.))
+                    .bg(hsla(SURFACE))
+                    .border_1()
+                    .border_color(hsla(STRONG_BORDER))
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(FG_BRIGHT))
+                                    .child(title),
+                            )
+                            .child(
+                                icon_action(
+                                    "explorer-delete-close",
+                                    svg_icon(ICON_CLOSE, 14., hsla(MUTED)),
+                                    24.,
+                                    14.,
+                                    hsla(MUTED),
+                                    hsla(HOVER_BG),
+                                    move |_, window, cx| {
+                                        cancel_x.update(cx, |this, cx| {
+                                            this.close_explorer_delete_modal(window, cx)
+                                        });
+                                    },
+                                )
+                                .test_support(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(hsla(FG))
+                            .child(message),
+                    )
+                    .when(count > 1, |s| {
+                        s.child(
+                            v_flex()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .gap_0p5()
+                                .rounded(px(5.))
+                                .bg(hsla(EDITOR_BG))
+                                .border_1()
+                                .border_color(hsla(BORDER))
+                                .text_size(px(12.))
+                                .text_color(hsla(FG))
+                                .children(preview_names.into_iter().map(|n| div().truncate().child(n)))
+                                .when(more > 0, |s| {
+                                    s.child(
+                                        div()
+                                            .text_color(hsla(MUTED))
+                                            .child(format!("…还有 {more} 项")),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(modal.dirty_count > 0, |s| {
+                        s.child(
+                            div()
+                                .id("explorer-delete-dirty-warning")
+                                .test_support()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .bg(hsla(WARNING_BG))
+                                .text_size(px(12.))
+                                .text_color(hsla(WARNING_FG))
+                                .child(format!(
+                                    "注意：其中包含 {} 个有未保存修改的打开文件，删除后未保存内容将丢失。",
+                                    modal.dirty_count
+                                )),
+                        )
+                    })
+                    .when_some(modal.error_hint.clone(), |s, err| {
+                        s.child(
+                            div()
+                                .id("explorer-delete-error")
+                                .test_support()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .bg(hsla(ERROR_BG))
+                                .text_size(px(12.))
+                                .text_color(hsla(ERROR_FG))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("explorer-delete-cancel")
+                                    .ghost()
+                                    .label("取消")
+                                    .h(px(28.))
+                                    .px_3()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.5))
+                                    .disabled(modal.busy)
+                                    .on_click(move |_, window, cx| {
+                                        cancel_btn.update(cx, |this, cx| {
+                                            this.close_explorer_delete_modal(window, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("explorer-delete-confirm")
+                                    .danger()
+                                    .label(confirm_label)
+                                    .h(px(28.))
+                                    .px_3()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.5))
+                                    .loading(modal.busy)
+                                    .disabled(modal.busy)
+                                    .on_click(move |_, window, cx| {
+                                        confirm_btn.update(cx, |this, cx| {
+                                            this.confirm_explorer_delete(window, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn open_file_properties(
@@ -5102,6 +6614,15 @@ impl IdeApp {
                 self.run_issues.remove(&path);
             }
         }
+        if let Some(ProgramScope::Untitled(eid)) = self.submitted_scopes.pop_front() {
+            let scope = ProgramScope::Untitled(eid);
+            if !self.has_untitled_tab(eid)
+                && self.active_output_scope != scope
+                && !self.submitted_scopes.contains(&scope)
+            {
+                self.saved_outputs.remove(&scope);
+            }
+        }
         if self.submitted_files.is_empty() {
             self.status = EngineStatus::Ready;
             self.start_next_pending_run(cx);
@@ -5139,13 +6660,15 @@ impl IdeApp {
                         if this.status == EngineStatus::Running || !this.submitted_files.is_empty() {
                             this.pending_runs.push_front(path);
                         } else {
-                            if std::mem::take(&mut this.pending_run_clear_log) {
+                            let _ = std::mem::take(&mut this.pending_run_clear_log);
+                            let scope = ProgramScope::file(&path);
+                            this.with_output_scope(scope, cx, |this, cx| {
                                 this.clear_log(cx);
-                            }
-                            this.push_log_lines(
-                                LogKind::Separator,
-                                &format!("──── 运行 {} ────", file_title(&path)),
-                            );
+                                this.push_log_lines(
+                                    LogKind::Separator,
+                                    &format!("──── 运行 {} ────", file_title(&path)),
+                                );
+                            });
                             this.submit_code(code, Some(path), false, false, cx);
                         }
                     }
@@ -5189,7 +6712,9 @@ impl IdeApp {
     fn follow_log(&mut self) {
         let previous = self.log_index.len();
         self.log_index.append(&self.log_lines);
-        if self.log_index.len() == previous { return; }
+        if self.in_background_output_scope || self.log_index.len() == previous {
+            return;
+        }
         if self.find.target == Some(FindTarget::Log) {
             let results = &mut self.find.results;
             let first = results.hits.is_empty();
@@ -5207,8 +6732,10 @@ impl IdeApp {
     fn push_error(&mut self, message: String) {
         let text = format!("[SASIDE] {message}");
         self.push_log_lines(LogKind::IdeError, &text);
-        self.bottom_tab = BottomTab::Log;
-        self.panel_visible = true;
+        if !self.in_background_output_scope {
+            self.bottom_tab = BottomTab::Log;
+            self.panel_visible = true;
+        }
     }
 
     fn focus_active_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5560,11 +7087,20 @@ impl IdeApp {
                     return;
                 }
                 this.reset_editors();
+                this.reset_libraries(true, cx);
+                this.saved_outputs.clear();
+                this.submitted_scopes.clear();
+                this.active_running_scope = None;
+                this.clear_output(cx);
+                this.active_output_scope = ProgramScope::Global;
                 this.search = WorkspaceSearch::new(window, cx);
                 this.workspace_dir = workspace_dir;
                 this.explorer = FileTree::from_rows(rows);
                 this.explorer.collapsed = collapsed;
+                this.explorer_delete_modal = None;
                 this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
+                this.explorer_rename_seq = this.explorer_rename_seq.wrapping_add(1);
+                this.explorer_op_seq = this.explorer_op_seq.wrapping_add(1);
                 this.persist_explorer_state();
 
                 let now = now_unix();
@@ -6327,7 +7863,9 @@ impl IdeApp {
     }
 
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_properties.is_some() {
+        if self.explorer_delete_modal.is_some() {
+            self.close_explorer_delete_modal(window, cx);
+        } else if self.file_properties.is_some() {
             self.close_file_properties(window, cx);
         } else if self.snippet_modal.is_some() {
             self.close_snippet_manager(window, cx);
@@ -6348,6 +7886,15 @@ impl IdeApp {
             self.close_find(window, cx);
         } else if self.log_focus.is_focused(window) {
             self.log_jump = None;
+            cx.notify();
+        } else if self.explorer_focus.is_focused(window)
+            && self
+                .explorer_clipboard
+                .as_ref()
+                .is_some_and(|c| c.cut)
+        {
+            self.explorer_clipboard = None;
+            self.status_detail = "已取消剪切".into();
             cx.notify();
         }
     }
@@ -6500,6 +8047,7 @@ impl IdeApp {
             || self.search.replacing
             || self.snippet_modal.is_some()
             || self.file_properties.is_some()
+            || self.explorer_delete_modal.is_some()
         {
             return;
         }
@@ -6571,6 +8119,7 @@ impl IdeApp {
     ) -> bool {
         if self.snippet_modal.is_some()
             || self.file_properties.is_some()
+            || self.explorer_delete_modal.is_some()
             || self.theme_picker.is_some()
             || self.iom_open
             || self.picker_open
@@ -8155,30 +9704,40 @@ impl IdeApp {
         if code.trim().is_empty() {
             return;
         }
-        if clear_log_first {
-            self.clear_log(cx);
-        }
+        let scope = match running_file.as_ref() {
+            Some(path) => ProgramScope::file(path),
+            None => self
+                .active_tab()
+                .and_then(|t| t.editor().map(|e| ProgramScope::Untitled(e.entity_id())))
+                .unwrap_or_else(|| self.active_output_scope.clone()),
+        };
         self.submitted_files.push_back(running_file);
+        self.submitted_scopes.push_back(scope.clone());
         self.status = EngineStatus::Running;
         self.status_detail = "正在执行 SAS 程序...".to_string();
         if debug || self.bottom_tab != BottomTab::Datasets {
             self.bottom_tab = BottomTab::Log;
         }
         self.panel_visible = true;
-        self.summary = LogSummary::default();
-        self.last_elapsed_ms = None;
         let line_count = code.lines().count();
-        self.push_log_lines(
-            LogKind::Separator,
-            &format!("──── 提交 {line_count} 行 SAS 代码 ────"),
-        );
         let expanded = crate::annotations::expand_annotations(&code);
-        for d in &expanded.diagnostics {
-            self.push_log_lines(
-                LogKind::IdeWarning,
-                &format!("[SASIDE 注解] 第 {} 行: {}", d.line, d.message),
+        self.with_output_scope(scope, cx, |this, cx| {
+            if clear_log_first {
+                this.clear_log(cx);
+            }
+            this.summary = LogSummary::default();
+            this.last_elapsed_ms = None;
+            this.push_log_lines(
+                LogKind::Separator,
+                &format!("──── 提交 {line_count} 行 SAS 代码 ────"),
             );
-        }
+            for d in &expanded.diagnostics {
+                this.push_log_lines(
+                    LogKind::IdeWarning,
+                    &format!("[SASIDE 注解] 第 {} 行: {}", d.line, d.message),
+                );
+            }
+        });
         let code_to_submit = if self.fast_ods_staging {
             crate::sas::fast_io::stage_ods_outputs(&expanded.code).code
         } else {
@@ -8288,6 +9847,7 @@ impl IdeApp {
             self.pending_runs.clear();
             self.pending_run_clear_log = false;
             self.submitted_files.truncate(1);
+            self.submitted_scopes.truncate(1);
             self.run_load_seq = self.run_load_seq.wrapping_add(1);
             self.pending_run_load = None;
             self.engine.cancel();
@@ -8427,7 +9987,7 @@ impl IdeApp {
         self.log_preview = None;
         self.log_goto_origin = Point::default();
         self.log_scroll = UniformListScrollHandle::new();
-        if self.find.target == Some(FindTarget::Log) {
+        if !self.in_background_output_scope && self.find.target == Some(FindTarget::Log) {
             self.find.results = FindResults::compile(&self.find.query);
         }
         cx.notify();
@@ -8938,6 +10498,9 @@ impl IdeApp {
         let slow_disk_accel = self.iom_slow_disk_accel;
         let fast_ods_staging = self.fast_ods_staging;
         let has_fast_cache = !self.cached_libs.is_empty() || !self.sasfile_pins.is_empty();
+        let can_reset_libraries = self.status == EngineStatus::Ready
+            && !self.refreshing_libraries
+            && !self.resetting_libraries;
         let run_menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             menu.item(
                 menu_item(&e, "运行全部 SAS 程序", |this, w, cx| {
@@ -8991,6 +10554,12 @@ impl IdeApp {
                     cx.notify();
                 })
                 .disabled(!has_fast_cache),
+            )
+            .item(
+                menu_item(&e, "重置逻辑库（清除自定义库与 WORK）", |this, _, cx| {
+                    this.reset_libraries(false, cx)
+                })
+                .disabled(!can_reset_libraries),
             )
             .separator()
             .item(
@@ -9257,6 +10826,8 @@ impl IdeApp {
         if self.libraries.is_empty() {
             let msg = if self.status == EngineStatus::Connecting {
                 "正在连接 SAS 工作区...".to_string()
+            } else if self.resetting_libraries {
+                "正在重置逻辑库...".to_string()
             } else if self.refreshing_libraries {
                 "正在刷新逻辑库...".to_string()
             } else if let Some(error) = &self.library_error {
@@ -9766,10 +11337,12 @@ impl IdeApp {
             }))
             .child(action("explorer-refresh", ICON_REFRESH, "刷新文件树", |app, w, cx| {
                 app.cancel_explorer_create(w, cx);
+                app.cancel_explorer_rename(w, cx);
                 app.refresh_files(cx);
             }))
             .child(action("explorer-collapse", ICON_COLLAPSE_ALL, "全部折叠", |app, w, cx| {
                 app.cancel_explorer_create(w, cx);
+                app.cancel_explorer_rename(w, cx);
                 app.explorer.collapse_folders();
                 app.persist_explorer_state();
                 app.explorer_refresh_seq = app.explorer_refresh_seq.wrapping_add(1);
@@ -9810,8 +11383,104 @@ impl IdeApp {
             }
             i -= edit.extra_rows(&self.explorer.rows);
         }
+        if let Some(edit) = &self.explorer.renaming
+            && let Some(ri) = self.explorer.rows.iter().position(|r| r.path == edit.path)
+        {
+            if i == ri {
+                let row = &self.explorer.rows[ri];
+                let indent = (10. + row.depth as f32 * 14.).min(self.sidebar_width - 100.);
+                let icon_el: AnyElement = if edit.is_folder {
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(svg_icon(
+                            if matches!(row.kind, FileKind::Folder { expanded: true }) {
+                                ICON_CHEVRON_DOWN
+                            } else {
+                                ICON_CHEVRON_RIGHT
+                            },
+                            16.,
+                            hsla(MUTED),
+                        ))
+                        .child(svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)))
+                        .into_any_element()
+                } else {
+                    file_icon(15.).into_any_element()
+                };
+                return h_flex()
+                    .id("explorer-rename")
+                    .test_support()
+                    .w_full()
+                    .h(px(23.))
+                    .items_center()
+                    .gap_1()
+                    .pl(px(if edit.is_folder { indent } else { indent + 20. }))
+                    .pr(px(10.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        cx.stop_propagation();
+                        this.cancel_explorer_rename(window, cx);
+                        cx.notify();
+                    }))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                        let ks = &event.keystroke;
+                        if ks.key == "f2"
+                            && !ks.modifiers.control
+                            && !ks.modifiers.alt
+                            && !ks.modifiers.shift
+                            && !ks.modifiers.platform
+                        {
+                            cx.stop_propagation();
+                            this.cycle_explorer_rename_selection(cx);
+                        }
+                    }))
+                    .on_action(|_: &RunSelection, _, _| {})
+                    .on_action(|_: &SaveFile, _, _| {})
+                    .on_action(|_: &CommentLines, _, _| {})
+                    .on_action(|_: &UncommentLines, _, _| {})
+                    .on_action(|_: &AddSelectionToSnippet, _, _| {})
+                    .on_action(|_: &OpenSnippetManager, _, _| {})
+                    .child(icon_el)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(22.))
+                            .bg(hsla(INPUT_BG))
+                            .border_1()
+                            .border_color(hsla(if edit.error.is_some() { ERROR_FG } else { ACCENT }))
+                            .child(Input::new(&edit.input).xsmall().appearance(false).w_full().h_full()),
+                    )
+                    .into_any_element();
+            }
+            if edit.error.is_some() && i == ri + 1 {
+                let message = edit.error.clone().unwrap_or_default();
+                let tooltip = message.clone();
+                return div()
+                    .id("explorer-rename-error")
+                    .test_support()
+                    .w_full()
+                    .h(px(23.))
+                    .px_2()
+                    .bg(hsla(ERROR_BG))
+                    .text_color(hsla(ERROR_FG))
+                    .text_size(px(12.))
+                    .truncate()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+                    })
+                    .child(message)
+                    .into_any_element();
+            }
+            if edit.error.is_some() && i > ri + 1 {
+                i -= 1;
+            }
+        }
         let row = &self.explorer.rows[i];
         let path = &row.path;
+        let is_cut = self.is_explorer_cut(path);
         let indent = (10. + row.depth as f32 * 14.).min(self.sidebar_width - 100.);
         let base = h_flex().w_full().h(px(23.)).pl(px(indent)).pr(px(8.))
             .items_center().gap_1().text_size(px(13.)).text_color(hsla(FG));
@@ -9822,6 +11491,7 @@ impl IdeApp {
             FileKind::Special => {
                 let app = cx.entity();
                 let target = path.clone();
+                let explorer_focus = self.explorer_focus.clone();
                 base.id(("special-row", i)).test_support()
                     .pl(px(indent + 20.)).text_color(hsla(MUTED))
                     .when(self.explorer.focused.as_ref() == Some(path), |s| s.bg(hsla(SELECTED_BG)))
@@ -9830,34 +11500,126 @@ impl IdeApp {
                     .context_menu(move |menu, window, cx| {
                         app.update(cx, |this, cx| {
                             this.finish_explorer_create(true, window, cx);
+                            this.finish_explorer_rename(true, window, cx);
                             this.on_explorer_focus_row(&target, cx);
                         });
-                        let prop_path = target.clone();
-                        menu.item(menu_item(&app, "属性", move |this, w, cx| {
-                            this.open_file_properties(prop_path.clone(), false, w, cx);
-                        }))
+                        let reveal_p = target.clone();
+                        let abs_p = target.clone();
+                        let rel_p = target.clone();
+                        let prop_p = target.clone();
+                        menu.action_context(explorer_focus.clone())
+                            .item(
+                                menu_item(&app, "在文件资源管理器中显示", move |this, _, cx| {
+                                    this.reveal_explorer_paths(vec![reveal_p.clone()], cx);
+                                })
+                                .action(Box::new(ExplorerRevealInOS)),
+                            )
+                            .separator()
+                            .item(
+                                menu_item(&app, "复制路径", move |this, _, cx| {
+                                    this.copy_explorer_paths(std::slice::from_ref(&abs_p), false, cx);
+                                })
+                                .action(Box::new(ExplorerCopyPath)),
+                            )
+                            .item(
+                                menu_item(&app, "复制相对路径", move |this, _, cx| {
+                                    this.copy_explorer_paths(std::slice::from_ref(&rel_p), true, cx);
+                                })
+                                .action(Box::new(ExplorerCopyRelativePath)),
+                            )
+                            .separator()
+                            .item(menu_item(&app, "属性", move |this, w, cx| {
+                                this.open_file_properties(prop_p.clone(), false, w, cx);
+                            }))
                     })
                     .into_any_element()
             }
             FileKind::Folder { expanded } => {
                 let app = cx.entity();
                 let target = path.clone();
+                let explorer_focus = self.explorer_focus.clone();
                 base.id(("folder-row", i)).test_support()
                     .cursor_pointer().hover(|s| s.bg(hsla(HOVER_BG)))
                     .when(self.explorer.focused.as_ref() == Some(path), |s| s.bg(hsla(SELECTED_BG)))
+                    .when(is_cut, |s| s.opacity(0.55))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.on_explorer_click(i, event.modifiers(), window, cx);
                     }))
                     .context_menu(move |menu, window, cx| {
-                        app.update(cx, |this, cx| {
+                        let has_clipboard = app.update(cx, |this, cx| {
                             this.finish_explorer_create(true, window, cx);
+                            this.finish_explorer_rename(true, window, cx);
                             this.on_explorer_focus_row(&target, cx);
+                            this.has_explorer_clipboard()
                         });
-                        let prop_path = target.clone();
-                        menu.item(menu_item(&app, "属性", move |this, w, cx| {
-                            this.open_file_properties(prop_path.clone(), true, w, cx);
-                        }))
+                        let reveal_p = target.clone();
+                        let cut_p = target.clone();
+                        let copy_p = target.clone();
+                        let paste_p = target.clone();
+                        let abs_p = target.clone();
+                        let rel_p = target.clone();
+                        let rename_p = target.clone();
+                        let del_p = target.clone();
+                        let prop_p = target.clone();
+                        menu.action_context(explorer_focus.clone())
+                            .item(
+                                menu_item(&app, "在文件资源管理器中显示", move |this, _, cx| {
+                                    this.reveal_explorer_paths(vec![reveal_p.clone()], cx);
+                                })
+                                .action(Box::new(ExplorerRevealInOS)),
+                            )
+                            .separator()
+                            .item(
+                                menu_item(&app, "剪切", move |this, _, cx| {
+                                    this.set_explorer_clipboard(vec![cut_p.clone()], true, cx);
+                                })
+                                .action(Box::new(ExplorerCut)),
+                            )
+                            .item(
+                                menu_item(&app, "复制", move |this, _, cx| {
+                                    this.set_explorer_clipboard(vec![copy_p.clone()], false, cx);
+                                })
+                                .action(Box::new(ExplorerCopy)),
+                            )
+                            .item(
+                                menu_item(&app, "粘贴", move |this, w, cx| {
+                                    this.paste_explorer_into(paste_p.clone(), w, cx);
+                                })
+                                .action(Box::new(ExplorerPaste))
+                                .disabled(!has_clipboard),
+                            )
+                            .separator()
+                            .item(
+                                menu_item(&app, "复制路径", move |this, _, cx| {
+                                    this.copy_explorer_paths(std::slice::from_ref(&abs_p), false, cx);
+                                })
+                                .action(Box::new(ExplorerCopyPath)),
+                            )
+                            .item(
+                                menu_item(&app, "复制相对路径", move |this, _, cx| {
+                                    this.copy_explorer_paths(std::slice::from_ref(&rel_p), true, cx);
+                                })
+                                .action(Box::new(ExplorerCopyRelativePath)),
+                            )
+                            .separator()
+                            .item(
+                                menu_item(&app, "重命名...", move |this, w, cx| {
+                                    this.start_explorer_rename(rename_p.clone(), w, cx);
+                                })
+                                .action(Box::new(ExplorerRename)),
+                            )
+                            .item(
+                                menu_item(&app, "删除", move |this, w, cx| {
+                                    this.request_explorer_delete(vec![del_p.clone()], w, cx);
+                                })
+                                .action(Box::new(ExplorerDelete))
+                                .danger(),
+                            )
+                            .separator()
+                            .item(menu_item(&app, "属性", move |this, w, cx| {
+                                this.open_file_properties(prop_p.clone(), true, w, cx);
+                            }))
                     })
                     .child(svg_icon(if expanded { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }, 16., hsla(MUTED)))
                     .child(svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)))
@@ -9871,6 +11633,7 @@ impl IdeApp {
                 let selected = self.explorer.selected.contains(path);
                 let app = cx.entity();
                 let target = path.clone();
+                let explorer_focus = self.explorer_focus.clone();
                 // 窄侧栏下为图标、文件名和完整的 WARNING 标记留出空间。
                 let padding = (indent + 20.).min(self.sidebar_width - if issue.is_some() { 122. } else { 80. });
                 base.id(("file-row", i)).test_support().pl(px(padding))
@@ -9878,6 +11641,7 @@ impl IdeApp {
                     .when(selected || (active && self.explorer.selected.is_empty() && self.explorer.focused.is_none()), |s| s.bg(hsla(SELECTED_BG)))
                     .when(!selected, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
                     .when(active || selected, |s| s.text_color(hsla(FG_BRIGHT)))
+                    .when(is_cut, |s| s.opacity(0.55))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.on_explorer_click(i, event.modifiers(), window, cx)
@@ -9895,15 +11659,23 @@ impl IdeApp {
                     })
                     .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(INFO_FG))))
                     .context_menu(move |menu, window, cx| {
-                        let (count, programs) = app.update(cx, |this, cx| {
+                        let (count, programs, targets) = app.update(cx, |this, cx| {
                             this.finish_explorer_create(true, window, cx);
+                            this.finish_explorer_rename(true, window, cx);
                             this.on_explorer_right_click(&target, cx);
+                            let targets = this.explorer_file_menu_targets(&target);
                             let selected = &this.explorer.selected;
-                            (selected.len(), selected.iter().filter(|p| is_sas_path(p)).count())
+                            (
+                                selected.len(),
+                                selected.iter().filter(|p| is_sas_path(p)).count(),
+                                targets,
+                            )
                         });
-                        let menu = if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rtf")) {
+                        let menu = menu.action_context(explorer_focus.clone());
+                        let menu = if is_rtf_path(&target) {
                             let path = target.clone();
                             let preview_path = target.clone();
+                            let default_path = target.clone();
                             menu.item(menu_item(&app, "打开源码", move |this, w, cx| {
                                 this.open_path(path.clone(), w, cx);
                             }))
@@ -9915,6 +11687,9 @@ impl IdeApp {
                                     cx,
                                 );
                             }))
+                            .item(menu_item(&app, "使用默认应用打开", move |this, _, cx| {
+                                this.open_explorer_with_default_app(&default_path, cx);
+                            }))
                         } else {
                             menu
                         };
@@ -9924,6 +11699,13 @@ impl IdeApp {
                         } else {
                             menu
                         };
+                        let reveal_targets = targets.clone();
+                        let cut_targets = targets.clone();
+                        let copy_targets = targets.clone();
+                        let abs_targets = targets.clone();
+                        let rel_targets = targets.clone();
+                        let rename_target = target.clone();
+                        let del_targets = targets;
                         let prop_path = target.clone();
                         menu.item(menu_item(&app, &format!("在选中文件中查找和替换 ({count})"), |this, w, cx| {
                             if !this.search.replacing {
@@ -9932,6 +11714,53 @@ impl IdeApp {
                                 this.open_workspace_search(true, w, cx);
                             }
                         }))
+                        .separator()
+                        .item(
+                            menu_item(&app, "在文件资源管理器中显示", move |this, _, cx| {
+                                this.reveal_explorer_paths(reveal_targets.clone(), cx);
+                            })
+                            .action(Box::new(ExplorerRevealInOS)),
+                        )
+                        .separator()
+                        .item(
+                            menu_item(&app, "剪切", move |this, _, cx| {
+                                this.set_explorer_clipboard(cut_targets.clone(), true, cx);
+                            })
+                            .action(Box::new(ExplorerCut)),
+                        )
+                        .item(
+                            menu_item(&app, "复制", move |this, _, cx| {
+                                this.set_explorer_clipboard(copy_targets.clone(), false, cx);
+                            })
+                            .action(Box::new(ExplorerCopy)),
+                        )
+                        .separator()
+                        .item(
+                            menu_item(&app, "复制路径", move |this, _, cx| {
+                                this.copy_explorer_paths(&abs_targets, false, cx);
+                            })
+                            .action(Box::new(ExplorerCopyPath)),
+                        )
+                        .item(
+                            menu_item(&app, "复制相对路径", move |this, _, cx| {
+                                this.copy_explorer_paths(&rel_targets, true, cx);
+                            })
+                            .action(Box::new(ExplorerCopyRelativePath)),
+                        )
+                        .separator()
+                        .item(
+                            menu_item(&app, "重命名...", move |this, w, cx| {
+                                this.start_explorer_rename(rename_target.clone(), w, cx);
+                            })
+                            .action(Box::new(ExplorerRename)),
+                        )
+                        .item(
+                            menu_item(&app, "删除", move |this, w, cx| {
+                                this.request_explorer_delete(del_targets.clone(), w, cx);
+                            })
+                            .action(Box::new(ExplorerDelete))
+                            .danger(),
+                        )
                         .separator()
                         .item(menu_item(&app, "属性", move |this, w, cx| {
                             this.open_file_properties(prop_path.clone(), false, w, cx);
@@ -10023,23 +11852,61 @@ impl IdeApp {
                     .child({
                         let root_menu_app = entity.clone();
                         let root_path = self.workspace_dir.clone();
+                        let explorer_focus = self.explorer_focus.clone();
                         h_flex().id("explorer-root").test_support().flex_1().min_w_0().h_full()
                             .pl_2().pr_1().gap_1().items_center().cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_explorer_create(window, cx);
+                                this.cancel_explorer_rename(window, cx);
                                 this.explorer.focused = None;
                                 this.explorer.collapsed = !this.explorer.collapsed;
+                                this.explorer_focus.focus(window, cx);
                                 this.persist_explorer_state();
                                 cx.notify();
                             }))
                             .context_menu(move |menu, window, cx| {
-                                root_menu_app.update(cx, |this, cx| {
+                                let has_clipboard = root_menu_app.update(cx, |this, cx| {
                                     this.finish_explorer_create(true, window, cx);
+                                    this.finish_explorer_rename(true, window, cx);
+                                    this.has_explorer_clipboard()
                                 });
-                                let prop_path = root_path.clone();
-                                menu.item(menu_item(&root_menu_app, "属性", move |this, w, cx| {
-                                    this.open_file_properties(prop_path.clone(), true, w, cx);
-                                }))
+                                let reveal_p = root_path.clone();
+                                let paste_p = root_path.clone();
+                                let abs_p = root_path.clone();
+                                let rel_p = root_path.clone();
+                                let prop_p = root_path.clone();
+                                menu.action_context(explorer_focus.clone())
+                                    .item(
+                                        menu_item(&root_menu_app, "在文件资源管理器中显示", move |this, _, cx| {
+                                            this.reveal_explorer_paths(vec![reveal_p.clone()], cx);
+                                        })
+                                        .action(Box::new(ExplorerRevealInOS)),
+                                    )
+                                    .separator()
+                                    .item(
+                                        menu_item(&root_menu_app, "粘贴", move |this, w, cx| {
+                                            this.paste_explorer_into(paste_p.clone(), w, cx);
+                                        })
+                                        .action(Box::new(ExplorerPaste))
+                                        .disabled(!has_clipboard),
+                                    )
+                                    .separator()
+                                    .item(
+                                        menu_item(&root_menu_app, "复制路径", move |this, _, cx| {
+                                            this.copy_explorer_paths(std::slice::from_ref(&abs_p), false, cx);
+                                        })
+                                        .action(Box::new(ExplorerCopyPath)),
+                                    )
+                                    .item(
+                                        menu_item(&root_menu_app, "复制相对路径", move |this, _, cx| {
+                                            this.copy_explorer_paths(std::slice::from_ref(&rel_p), true, cx);
+                                        })
+                                        .action(Box::new(ExplorerCopyRelativePath)),
+                                    )
+                                    .separator()
+                                    .item(menu_item(&root_menu_app, "属性", move |this, w, cx| {
+                                        this.open_file_properties(prop_p.clone(), true, w, cx);
+                                    }))
                             })
                             .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 16., hsla(FG)))
                             .child(div().min_w_0().truncate().text_size(px(12.5))
@@ -10049,20 +11916,53 @@ impl IdeApp {
                 .when(!collapsed, |tree| {
                     let list = uniform_list(
                         "explorer-tree",
-                        self.explorer.rows.len() + self.explorer.creating.as_ref()
-                            .map_or(0, |edit| edit.extra_rows(&self.explorer.rows)),
+                        self.explorer.rows.len() + self.explorer.extra_rows(),
                         cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                             range.map(|i| this.render_file_row(i, cx)).collect::<Vec<_>>()
                         }),
                     ).track_scroll(&self.explorer.scroll).h_full();
+                    let body_menu_app = entity.clone();
+                    let body_root = self.workspace_dir.clone();
+                    let body_focus = self.explorer_focus.clone();
                     tree.child(div().id("explorer-body").test_support().relative().flex_1().min_h_0().overflow_hidden()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.finish_explorer_create(true, window, cx);
+                            this.finish_explorer_rename(true, window, cx);
                             this.explorer.focused = None;
                             this.explorer.selected.clear();
                             this.explorer.anchor = None;
+                            this.explorer_focus.focus(window, cx);
                             cx.notify();
                         }))
+                        .context_menu(move |menu, window, cx| {
+                            let has_clipboard = body_menu_app.update(cx, |this, cx| {
+                                this.finish_explorer_create(true, window, cx);
+                                this.finish_explorer_rename(true, window, cx);
+                                this.has_explorer_clipboard()
+                            });
+                            let reveal_p = body_root.clone();
+                            let paste_p = body_root.clone();
+                            let prop_p = body_root.clone();
+                            menu.action_context(body_focus.clone())
+                                .item(
+                                    menu_item(&body_menu_app, "在文件资源管理器中显示", move |this, _, cx| {
+                                        this.reveal_explorer_paths(vec![reveal_p.clone()], cx);
+                                    })
+                                    .action(Box::new(ExplorerRevealInOS)),
+                                )
+                                .separator()
+                                .item(
+                                    menu_item(&body_menu_app, "粘贴", move |this, w, cx| {
+                                        this.paste_explorer_into(paste_p.clone(), w, cx);
+                                    })
+                                    .action(Box::new(ExplorerPaste))
+                                    .disabled(!has_clipboard),
+                                )
+                                .separator()
+                                .item(menu_item(&body_menu_app, "属性", move |this, w, cx| {
+                                    this.open_file_properties(prop_p.clone(), true, w, cx);
+                                }))
+                        })
                         .child(list)
                         .child(div().absolute().top_0().right_0().bottom_0().w(Scrollbar::width())
                             .child(Scrollbar::vertical(&self.explorer.scroll).viewport_from_layout())))
@@ -10082,16 +11982,21 @@ impl IdeApp {
                         .items_center()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hsla(FG))
                                 .child("库 (Libraries)"),
                         )
                         .child(div().flex_1())
-                        .when(self.refreshing_libraries && !self.libraries.is_empty(), |s| {
+                        .when(self.resetting_libraries && !self.libraries.is_empty(), |s| {
+                            s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("重置中"))
+                        })
+                        .when(!self.resetting_libraries && self.refreshing_libraries && !self.libraries.is_empty(), |s| {
                             s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("刷新中"))
                         })
-                        .when(!self.refreshing_libraries && self.library_error.is_some() && !self.libraries.is_empty(), |s| {
+                        .when(!self.resetting_libraries && !self.refreshing_libraries && self.library_error.is_some() && !self.libraries.is_empty(), |s| {
                             s.child(div().text_size(px(11.)).text_color(hsla(WARNING_FG)).child("未更新"))
                         })
                         .child(
@@ -10104,10 +12009,29 @@ impl IdeApp {
                                     this.open_diff_tab(None, window, cx);
                                 })),
                         )
+                        .child(
+                            Button::new("libraries-reset")
+                                .xsmall()
+                                .ghost()
+                                .label("重置")
+                                .tooltip("清除自定义逻辑库并清空 WORK")
+                                .disabled(
+                                    self.refreshing_libraries
+                                        || self.resetting_libraries
+                                        || self.status != EngineStatus::Ready,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_libraries(false, cx);
+                                })),
+                        )
                         .child(Button::new("libraries-refresh").xsmall().ghost()
                             .icon(svg_icon(ICON_REFRESH, 15., hsla(FG)))
                             .tooltip(self.library_error.clone().unwrap_or_else(|| "刷新逻辑库".into()))
-                            .disabled(self.refreshing_libraries || self.status != EngineStatus::Ready)
+                            .disabled(
+                                self.refreshing_libraries
+                                    || self.resetting_libraries
+                                    || self.status != EngineStatus::Ready,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 match this.engine.refresh_libraries() {
                                     Ok(()) => this.refreshing_libraries = true,
@@ -10142,6 +12066,41 @@ impl IdeApp {
                 .child(
                     div()
                         .id("explorer-section").test_support()
+                        .key_context("Explorer")
+                        .track_focus(&self.explorer_focus)
+                        .on_action(cx.listener(|this, _: &ExplorerRevealInOS, _, cx| {
+                            let targets = this.explorer_keyboard_targets(true, true);
+                            this.reveal_explorer_paths(targets, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerCut, _, cx| {
+                            let targets = this.explorer_keyboard_targets(false, false);
+                            this.set_explorer_clipboard(targets, true, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerCopy, _, cx| {
+                            let targets = this.explorer_keyboard_targets(false, false);
+                            this.set_explorer_clipboard(targets, false, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerPaste, window, cx| {
+                            let dest = this.explorer_paste_destination_for_keyboard();
+                            this.paste_explorer_into(dest, window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerCopyPath, _, cx| {
+                            let targets = this.explorer_keyboard_targets(true, true);
+                            this.copy_explorer_paths(&targets, false, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerCopyRelativePath, _, cx| {
+                            let targets = this.explorer_keyboard_targets(true, true);
+                            this.copy_explorer_paths(&targets, true, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerRename, window, cx| {
+                            if let Some(target) = this.explorer_keyboard_targets(false, false).into_iter().next() {
+                                this.start_explorer_rename(target, window, cx);
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &ExplorerDelete, window, cx| {
+                            let targets = this.explorer_keyboard_targets(false, true);
+                            this.request_explorer_delete(targets, window, cx);
+                        }))
                         .flex_1()
                         .min_h(px(SIDEBAR_SECTION_MIN_HEIGHT))
                         .overflow_hidden()
@@ -12091,6 +14050,7 @@ impl IdeApp {
                 cx.listener(move |this: &mut IdeApp, _event: &MouseDownEvent, _window, cx| {
                     if this.active_group_id != gid && this.group_index(gid).is_some() {
                         this.active_group_id = gid;
+                        this.sync_output_scope_to_active_tab();
                         cx.notify();
                     }
                 }),
@@ -14516,6 +16476,9 @@ impl Render for IdeApp {
         if let Some(modal) = &self.file_properties {
             root = root.child(self.render_file_properties_modal(modal, &entity, cx));
         }
+        if let Some(modal) = &self.explorer_delete_modal {
+            root = root.child(self.render_explorer_delete_modal(modal, &entity, cx));
+        }
         if self.search.replacing {
             root = root.child(div().absolute().top_0().left_0().size_full().occlude());
         }
@@ -16829,7 +18792,8 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(0usize, cx);
+            // 根目录菜单：0 显示，1 sep，2 粘贴，3 sep，4 复制路径，5 复制相对路径，6 sep，7 属性
+            w.within("popup-menu").click(7usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -16851,7 +18815,8 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(0usize, cx);
+            // 文件夹菜单：0 显示，1 sep，2 剪切，3 复制，4 粘贴，5 sep，6 复制路径，7 复制相对路径，8 sep，9 重命名，10 删除，11 sep，12 属性
+            w.within("popup-menu").click(12usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -16873,8 +18838,8 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            // 文件菜单：0 运行，1 查找和替换，2 分隔线，3 属性
-            w.within("popup-menu").click(3usize, cx);
+            // 文件菜单：0 运行，1 查找和替换，2 sep，3 显示，4 sep，5 剪切，6 复制，7 sep，8 复制路径，9 复制相对路径，10 sep，11 重命名，12 删除，13 sep，14 属性
+            w.within("popup-menu").click(14usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -16923,7 +18888,8 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(0usize, cx);
+            // 链接菜单：0 显示，1 sep，2 复制路径，3 复制相对路径，4 sep，5 属性
+            w.within("popup-menu").click(5usize, cx);
         });
         cx.run_until_parked();
         let corner = cx.update(|w, cx| {
@@ -16941,6 +18907,393 @@ mod search_tests {
         cx.simulate_click(corner, Modifiers::default());
         cx.run_until_parked();
         cx.update(|_, cx| assert!(view.read(cx).file_properties.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn explorer_context_menu_reveal_and_copy_paths(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let sub = root.join("sub");
+        let a = sub.join("a.sas");
+        let b = sub.join("b.sas");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&a, "run;").unwrap();
+        fs::write(&b, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, &root);
+
+        // 展开 sub
+        cx.update(|w, cx| w.click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+
+        // 文件夹：在文件资源管理器中显示 (0)
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(0usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).last_revealed_paths, vec![sub.clone()]);
+        });
+
+        // 文件夹：复制路径 (6) / 复制相对路径 (7)
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(6usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()),
+                Some(crate::projects::clean_windows_path(&sub.to_string_lossy()))
+            );
+        });
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(7usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()),
+                Some("sub".to_string())
+            );
+        });
+
+        // 文件：显示 (3)、多选复制路径 (8) 与复制相对路径 (9)
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(3usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).last_revealed_paths, vec![sub.clone(), a.clone()]);
+        });
+
+        cx.update(|w, cx| {
+            let ctrl = Modifiers { control: true, ..Default::default() };
+            w.click(("file-row", 1usize), cx);
+            w.click_with_modifiers(("file-row", 2usize), ctrl, cx);
+            w.right_click(("file-row", 2usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(8usize, cx);
+        });
+        cx.run_until_parked();
+        let sep = if cfg!(windows) { "\r\n" } else { "\n" };
+        cx.update(|_, cx| {
+            let expected = format!(
+                "{}{sep}{}",
+                crate::projects::clean_windows_path(&a.to_string_lossy()),
+                crate::projects::clean_windows_path(&b.to_string_lossy())
+            );
+            assert_eq!(cx.read_from_clipboard().and_then(|i| i.text()), Some(expected));
+        });
+        cx.update(|w, cx| w.right_click(("file-row", 2usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(9usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let expected = format!(
+                "sub{}a.sas{sep}sub{}b.sas",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            );
+            assert_eq!(cx.read_from_clipboard().and_then(|i| i.text()), Some(expected));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_context_menu_cut_copy_paste_file_and_folder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let file = src.join("hello.sas");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(&file, "data x; run;").unwrap();
+
+        let (view, cx) = open_workspace(cx, &root);
+
+        // 展开 src (index 1) 并打开文件
+        cx.update(|w, cx| w.click(("folder-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.click(("file-row", 2usize), cx));
+        cx.run_until_parked();
+
+        // 复制文件 (6) -> 粘贴到 dst (folder-row 0 -> item 4)
+        cx.update(|w, cx| w.right_click(("file-row", 2usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(6usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(4usize, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(dst.join("hello.sas")).unwrap(), "data x; run;");
+
+        // 再次粘贴到 dst -> 自动递增 hello copy.sas
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(4usize, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(dst.join("hello copy.sas")).unwrap(), "data x; run;");
+
+        // 剪切 src 文件夹 -> Escape 取消剪切
+        let src_row = cx.update(|_, cx| {
+            view.read(cx).explorer.rows.iter().position(|r| r.path == src).unwrap()
+        });
+        cx.update(|w, cx| w.right_click(("folder-row", src_row), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(2usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert!(view.read(cx).is_explorer_cut(&src));
+            assert!(view.read(cx).is_explorer_cut(&file));
+            let focus = view.read(cx).explorer_focus.clone();
+            focus.focus(w, cx);
+        });
+        press(cx, "escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).explorer_clipboard.is_none());
+            assert!(!view.read(cx).is_explorer_cut(&src));
+        });
+
+        // 重新剪切 src -> 粘贴到 dst -> 打开的标签路径同步更新，剪贴板清空
+        cx.update(|w, cx| w.right_click(("folder-row", src_row), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(2usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(4usize, cx);
+        });
+        cx.run_until_parked();
+        assert!(!src.exists());
+        assert!(dst.join("src/hello.sas").exists());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer_clipboard.is_none());
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&dst.join("src/hello.sas")));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_context_menu_rename_inline_and_updates_open_tab(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let folder = root.join("mod_a");
+        let a = folder.join("adae.sas");
+        let b = folder.join("adsl.sas");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&a, "data adae; run;").unwrap();
+        fs::write(&b, "data adsl; run;").unwrap();
+
+        let (view, cx) = open_workspace(cx, &root);
+
+        cx.update(|w, cx| w.click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| w.click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+
+        // 右键重命名 (11)：初始选中主名 adae，按 F2 切换选区
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(11usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("explorer-rename").is_some());
+            let edit = view.read(cx).explorer.renaming.as_ref().unwrap();
+            assert_eq!(edit.input.read(cx).selected_range(), 0..4);
+        });
+        press(cx, "f2");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let edit = view.read(cx).explorer.renaming.as_ref().unwrap();
+            assert_eq!(edit.input.read(cx).selected_range(), 0..8);
+        });
+        press(cx, "f2");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let edit = view.read(cx).explorer.renaming.as_ref().unwrap();
+            assert_eq!(edit.input.read(cx).selected_range(), 5..8);
+        });
+        // 输入同名冲突 adsl.sas 并回车 -> 显示错误
+        press(cx, "f2");
+        cx.update(|w, cx| w.input("adsl", cx));
+        press(cx, "enter");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("explorer-rename-error").is_some());
+        });
+        // 改为合法名 adae_v2.sas 并回车 -> 重命名并更新打开的标签
+        press(cx, "ctrl-a");
+        cx.update(|w, cx| w.input("adae_v2.sas", cx));
+        press(cx, "enter");
+        cx.run_until_parked();
+        let renamed_file = folder.join("adae_v2.sas");
+        assert!(!a.exists());
+        assert!(renamed_file.exists());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer.renaming.is_none());
+            let tab = app.active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&renamed_file));
+            assert_eq!(tab.title, "adae_v2.sas");
+        });
+
+        // 键盘 F2 重命名文件夹 -> 更新内部打开标签路径
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.explorer.focused = Some(folder.clone());
+                app.explorer_focus.focus(w, cx);
+                cx.notify();
+            });
+        });
+        press(cx, "f2");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("explorer-rename").is_some());
+            w.input("mod_b", cx);
+        });
+        press(cx, "enter");
+        cx.run_until_parked();
+        assert!(!folder.exists());
+        let renamed_inside = root.join("mod_b/adae_v2.sas");
+        assert!(renamed_inside.exists());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&renamed_inside));
+        });
+
+        // F2 开始重命名后 Escape 取消
+        press(cx, "f2");
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("explorer-rename").is_some());
+        });
+        press(cx, "escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).explorer.renaming.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn explorer_context_menu_delete_confirms_and_closes_tabs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let folder = root.join("to_del");
+        let nested = folder.join("inner.sas");
+        let file = root.join("single.sas");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&nested, "run;").unwrap();
+        fs::write(&file, "data a; run;").unwrap();
+
+        let (view, cx) = open_workspace(cx, &root);
+
+        // 打开 single.sas 并产生未保存修改
+        cx.update(|w, cx| w.click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.input("/* dirty */", cx);
+        });
+        cx.run_until_parked();
+
+        // 右键删除 (12) -> 弹出确认框并显示脏文件警告 -> Escape 取消不删除
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(12usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("explorer-delete-modal").is_some());
+            assert!(w.try_find("explorer-delete-dirty-warning").is_some());
+            assert_eq!(view.read(cx).explorer_delete_modal.as_ref().unwrap().dirty_count, 1);
+        });
+        press(cx, "escape");
+        cx.run_until_parked();
+        assert!(file.exists());
+        cx.update(|_, cx| assert!(view.read(cx).explorer_delete_modal.is_none()));
+
+        // 再次右键删除 -> 点击确认 -> 文件删除且标签关闭
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(12usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("explorer-delete-confirm", cx);
+        });
+        cx.run_until_parked();
+        assert!(!file.exists());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer_delete_modal.is_none());
+            assert!(
+                app.groups
+                    .iter()
+                    .flat_map(|g| g.tabs.iter())
+                    .all(|t| t.path.as_ref() != Some(&file))
+            );
+        });
+
+        // 文件夹右键删除 (10) -> 确认递归删除
+        cx.update(|w, cx| w.right_click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(10usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("explorer-delete-confirm", cx);
+        });
+        cx.run_until_parked();
+        assert!(!folder.exists());
     }
 
     #[gpui_kit::test]
@@ -17483,6 +19836,175 @@ mod search_tests {
             w.click("libraries-refresh", cx);
             assert_eq!(view.read(cx).library_error.as_deref(), Some("SAS 引擎已停止"));
             assert!(!view.read(cx).refreshing_libraries);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn libraries_reset_automatically_on_project_switch(cx: &mut TestAppContext) {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        fs::write(dir_a.path().join("a.sas"), "run;").unwrap();
+        fs::write(dir_b.path().join("b.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir_a.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock IOM".into(),
+                libraries: Ok(libs(&["RAWDATA1", "SASHELP", "WORK"])),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |app, _| {
+                app.cached_libs.insert(
+                    "RAWDATA1".into(),
+                    crate::sas::engine::CachedLibState {
+                        lib: "RAWDATA1".into(),
+                        cached_tables: 2,
+                        full_cached: true,
+                    },
+                );
+            });
+            w.render_frame(cx);
+            w.click(("library-row", 0usize), cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "RAWDATA1"));
+        });
+        events
+            .try_send(EngineEvent::LibraryMembers {
+                lib: "RAWDATA1".into(),
+                result: Ok(vec![DatasetInfo {
+                    lib: "RAWDATA1".into(),
+                    name: "AE".into(),
+                    ..Default::default()
+                }]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // 切换到项目 B：应立即清空库状态并发送 ResetLibraries
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_project_path(&dir_b.path().to_string_lossy(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.resetting_libraries);
+            assert!(app.libraries.is_empty());
+            assert!(app.library_members.is_empty());
+            assert!(app.cached_libs.is_empty());
+            assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        });
+
+        // 模拟引擎重置完成
+        events
+            .try_send(EngineEvent::LibrariesReset {
+                libraries: Ok(libs(&["SASHELP", "WORK"])),
+                cleared_libs: 1,
+                notice: Ok("已重置逻辑库：清除 1 个自定义库并清空 WORK".into()),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.resetting_libraries);
+            let names: Vec<&str> = app.libraries.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(names, vec!["SASHELP", "WORK"]);
+            assert!(app.status_detail.contains("已重置逻辑库"));
+        });
+
+        // 重新打开同一个项目 B：不应再次触发 ResetLibraries
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_project_path(&dir_b.path().to_string_lossy(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(!view.read(cx).resetting_libraries);
+            assert!(commands.try_recv().is_err());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn libraries_manual_reset_button_clears_state_and_closes_dataset_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.sas"), "saved").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let ds = DatasetInfo {
+            lib: "RAWDATA1".into(),
+            name: "AE".into(),
+            updated: true,
+            ..Default::default()
+        };
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock IOM".into(),
+                libraries: Ok(libs(&["RAWDATA1", "WORK"])),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.press("ctrl-a", cx);
+            w.input("draft", cx);
+            w.click(("library-row", 0usize), cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "RAWDATA1"));
+        });
+        events
+            .try_send(EngineEvent::LibraryMembers {
+                lib: "RAWDATA1".into(),
+                result: Ok(vec![ds.clone()]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |app, _| {
+                app.datasets = vec![ds];
+                app.cached_libs.insert(
+                    "RAWDATA1".into(),
+                    crate::sas::engine::CachedLibState {
+                        lib: "RAWDATA1".into(),
+                        cached_tables: 1,
+                        full_cached: true,
+                    },
+                );
+            });
+            w.render_frame(cx);
+            w.click(("library-dataset-row", 1usize), cx);
+            assert!(view.read(cx).active_tab().unwrap().is_dataset());
+            // Drain LoadDataset triggered by opening the dataset tab.
+            assert!(matches!(commands.try_recv(), Ok(Command::LoadDataset { .. })));
+            w.click("libraries-reset", cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+            let app = view.read(cx);
+            assert!(app.resetting_libraries);
+            assert!(app.libraries.is_empty());
+            assert!(app.library_members.is_empty());
+            assert!(app.datasets.is_empty());
+            assert!(app.cached_libs.is_empty());
+            assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty);
+            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), "draft");
+        });
+        events
+            .try_send(EngineEvent::LibrariesReset {
+                libraries: Ok(libs(&["SASHELP", "WORK"])),
+                cleared_libs: 1,
+                notice: Ok("已重置逻辑库：清除 1 个自定义库并清空 WORK".into()),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.resetting_libraries);
+            let names: Vec<&str> = app.libraries.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(names, vec!["SASHELP", "WORK"]);
         });
     }
 
@@ -19241,6 +21763,345 @@ mod search_tests {
                 pv.current_page_num(),
                 2,
                 "expected live page indicator to advance to page 2 after scrolling"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn program_outputs_are_isolated_across_tab_switches_and_reopen(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t1 = dir.path().join("T1.sas");
+        let t2 = dir.path().join("T2.sas");
+        fs::write(&t1, "data t1_ds; run;").unwrap();
+        fs::write(&t2, "data t2_ds; run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        let rtf1 = dir.path().join("T1.rtf").to_string_lossy().into_owned();
+        let rtf2 = dir.path().join("T2.rtf").to_string_lossy().into_owned();
+        let send_run = |rtf: &str, note: &str, listing: &str, ds: &str| {
+            events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+            events.try_send(EngineEvent::LogChunk(format!("{note}\n"))).unwrap();
+            events.try_send(EngineEvent::OutputFiles(vec![super::OutputFileInfo {
+                path: rtf.to_string(),
+                kind: "RTF".into(),
+            }])).unwrap();
+            events.try_send(EngineEvent::RunFinished {
+                log: String::new(),
+                listing: listing.to_string(),
+                elapsed: std::time::Duration::from_millis(10),
+                datasets: Ok(vec![DatasetInfo {
+                    lib: "WORK".into(),
+                    name: ds.into(),
+                    updated: true,
+                    ..Default::default()
+                }]),
+                libraries: Ok(vec![]),
+            }).unwrap();
+        };
+
+        // 1. 运行 T1.sas
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        send_run(&rtf1, "NOTE: T1", "T1 LIST", "T1_DS");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T1"));
+            assert_eq!(app.listing_lines, vec!["T1 LIST"]);
+            assert_eq!(app.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["T1_DS"]);
+        });
+
+        // 2. 打开 T2.sas，底部面板应为空（不串显示 T1.rtf）
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(t2.clone(), w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.output_files.is_empty());
+            assert!(app.log_lines.is_empty());
+            assert!(app.listing_lines.is_empty());
+            assert!(app.datasets.is_empty());
+        });
+
+        // 3. 运行 T2.sas
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        send_run(&rtf2, "NOTE: T2", "T2 LIST", "T2_DS");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T2.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T2"));
+            assert!(!app.log_lines.iter().any(|l| l.text == "NOTE: T1"));
+            assert_eq!(app.listing_lines, vec!["T2 LIST"]);
+            assert_eq!(app.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["T2_DS"]);
+        });
+
+        // 4. 切回 T1.sas：应显示 T1.rtf、T1 日志/Listing/数据集
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let gid = app.active_group_id;
+                app.activate_tab(gid, 0, w, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T1"));
+            assert!(!app.log_lines.iter().any(|l| l.text == "NOTE: T2"));
+            assert_eq!(app.listing_lines, vec!["T1 LIST"]);
+            assert_eq!(app.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["T1_DS"]);
+        });
+
+        // 5. 关闭 T1.sas（切到 T2.sas），再重新打开 T1.sas：仍应恢复 T1 的输出
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.close_active_tab(w, cx));
+        });
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T2.rtf"]);
+        });
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(t1.clone(), w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T1"));
+            assert_eq!(app.listing_lines, vec!["T1 LIST"]);
+            assert_eq!(app.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["T1_DS"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn background_run_events_and_preview_tabs_preserve_isolation(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t1 = dir.path().join("T1.sas");
+        let t2 = dir.path().join("T2.sas");
+        let rtf1_path = dir.path().join("T1.rtf");
+        fs::write(&t1, "data t1_ds; run;").unwrap();
+        fs::write(&t2, "data t2_ds; run;").unwrap();
+        fs::write(&rtf1_path, r"{\rtf1\ansi{\b T1}\par}").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        let rtf1 = rtf1_path.to_string_lossy().into_owned();
+        let rtf2 = dir.path().join("T2.rtf").to_string_lossy().into_owned();
+
+        // 运行 T1.sas 完成
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::LogChunk("NOTE: T1 fg\n".into())).unwrap();
+        events.try_send(EngineEvent::OutputFiles(vec![super::OutputFileInfo {
+            path: rtf1.clone(),
+            kind: "RTF".into(),
+        }])).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(),
+            listing: String::new(),
+            elapsed: std::time::Duration::from_millis(5),
+            datasets: Ok(vec![]),
+            libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+
+        // 打开 T2.sas 并提交，但在返回事件前切回 T1.sas
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(t2.clone(), w, cx));
+        });
+        cx.run_until_parked();
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let gid = app.active_group_id;
+                app.activate_tab(gid, 0, w, cx);
+            });
+        });
+
+        // 后台完成 T2.sas
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::LogChunk("NOTE: T2 bg\n".into())).unwrap();
+        events.try_send(EngineEvent::OutputFiles(vec![super::OutputFileInfo {
+            path: rtf2.clone(),
+            kind: "RTF".into(),
+        }])).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(),
+            listing: String::new(),
+            elapsed: std::time::Duration::from_millis(5),
+            datasets: Ok(vec![]),
+            libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+
+        // 当前在 T1.sas：仍应显示 T1.rtf 和 T1 日志
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T1 fg"));
+            assert!(!app.log_lines.iter().any(|l| l.text == "NOTE: T2 bg"));
+        });
+
+        // 打开 RTF 预览标签页：底部面板仍保留 T1.rtf
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_rtf_preview_file(rtf1.clone(), w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.active_tab().unwrap().is_rtf_preview());
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
+        });
+
+        // 切到 T2.sas 应显示 T2.rtf，并验证清空 T2 不影响 T1
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let gid = app.active_group_id;
+                app.activate_tab(gid, 1, w, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T2.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T2 bg"));
+        });
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.clear_output(cx);
+                let gid = app.active_group_id;
+                app.activate_tab(gid, 0, w, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T1 fg"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn program_output_scope_migrates_on_save_and_rename(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved_u1.sas");
+        let renamed = dir.path().join("renamed_u1.sas");
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let u1_rtf = dir.path().join("U1.rtf").to_string_lossy().into_owned();
+
+        // 在未命名标签中运行
+        cx.simulate_input("data u1; run;");
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::LogChunk("NOTE: U1\n".into())).unwrap();
+        events.try_send(EngineEvent::OutputFiles(vec![super::OutputFileInfo {
+            path: u1_rtf.clone(),
+            kind: "RTF".into(),
+        }])).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(),
+            listing: String::new(),
+            elapsed: std::time::Duration::from_millis(5),
+            datasets: Ok(vec![]),
+            libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+
+        // 保存为 saved_u1.sas，然后切到新标签再切回
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                let gid = app.active_group_id;
+                app.finish_save(saved.clone(), "data u1; run;".into(), gid, 0, cx);
+            });
+        });
+        cx.run_until_parked();
+        press(cx, "ctrl-n");
+        cx.update(|_, cx| {
+            assert!(view.read(cx).output_files.is_empty());
+        });
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let gid = app.active_group_id;
+                app.activate_tab(gid, 0, w, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["U1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: U1"));
+        });
+
+        // 重命名 saved_u1.sas -> renamed_u1.sas，切走再切回仍保留 U1.rtf
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.rewrite_moved_paths(&[(saved.clone(), renamed.clone())]);
+                let gid = app.active_group_id;
+                app.activate_tab(gid, 1, w, cx);
+                assert!(app.output_files.is_empty());
+                app.activate_tab(gid, 0, w, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["U1.rtf"]);
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: U1"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_clicking_rtf_opens_with_windows_default_app_instead_of_source(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let sas_path = dir.path().join("a.sas");
+        let rtf_path = dir.path().join("report.RtF");
+        fs::write(&sas_path, "run;").unwrap();
+        fs::write(&rtf_path, r"{\rtf1\ansi{\b Report}\par}").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        // 左键点击 .rtf：调用 Windows 默认应用打开，不打开源码标签页。
+        cx.update(|w, cx| w.click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.last_default_opened_paths, vec![rtf_path.clone()]);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&sas_path));
+            assert!(app.explorer.selected.contains(&rtf_path));
+        });
+
+        // 右键“打开源码”(0) 仍可在编辑器中打开 RTF 源码。
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(0usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 2);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&rtf_path));
+        });
+
+        // 右键“使用默认应用打开”(2) 再次触发默认应用打开。
+        cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(2usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).last_default_opened_paths,
+                vec![rtf_path.clone(), rtf_path]
             );
         });
     }

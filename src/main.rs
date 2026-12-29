@@ -5,6 +5,7 @@ mod components;
 mod annotations;
 mod completion;
 mod diff;
+mod explorer_ops;
 mod explorer_state;
 mod iom_config;
 mod projects;
@@ -41,6 +42,16 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", input::Cut, None),
         KeyBinding::new("ctrl-v", input::Paste, None),
         KeyBinding::new("ctrl-a", input::SelectAll, None),
+        KeyBinding::new("escape", input::Escape, Some("ExplorerDeleteModal")),
+        KeyBinding::new("escape", input::Escape, Some("Explorer && !Input")),
+        KeyBinding::new("shift-alt-r", ui::ExplorerRevealInOS, Some("Explorer && !Input")),
+        KeyBinding::new("ctrl-x", ui::ExplorerCut, Some("Explorer && !Input")),
+        KeyBinding::new("ctrl-c", ui::ExplorerCopy, Some("Explorer && !Input")),
+        KeyBinding::new("ctrl-v", ui::ExplorerPaste, Some("Explorer && !Input")),
+        KeyBinding::new("shift-alt-c", ui::ExplorerCopyPath, Some("Explorer && !Input")),
+        KeyBinding::new("ctrl-k ctrl-shift-c", ui::ExplorerCopyRelativePath, Some("Explorer && !Input")),
+        KeyBinding::new("f2", ui::ExplorerRename, Some("Explorer && !Input")),
+        KeyBinding::new("delete", ui::ExplorerDelete, Some("Explorer && !Input")),
     ]);
 }
 

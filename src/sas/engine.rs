@@ -105,6 +105,12 @@ impl ConnectionConfig {
 pub enum EngineEvent {
     WorkspaceReady { info: String, libraries: Result<Vec<LibraryInfo>, String> },
     LibrariesRefreshed(Result<Vec<LibraryInfo>, String>),
+    LibrariesReset {
+        libraries: Result<Vec<LibraryInfo>, String>,
+        #[allow(dead_code)]
+        cleared_libs: usize,
+        notice: Result<String, String>,
+    },
     WorkspaceFailed(String),
     ConnectFailed { error: String, still_connected: Option<String> },
     RunStarted { debug: bool },
@@ -164,6 +170,7 @@ pub(crate) enum Command {
     FetchOutputFile { path: String },
     ConvertRtfToPdf { path: String },
     RefreshLibraries,
+    ResetLibraries,
     LoadLibrary { lib: String },
     LoadCompletionCatalog { libs: Option<Vec<String>> },
     LoadDatasetColumns { lib: String, name: String },
@@ -250,6 +257,10 @@ impl EngineHandle {
 
     pub fn refresh_libraries(&self) -> Result<(), String> {
         self.tx.send(Command::RefreshLibraries).map_err(|_| "SAS 引擎已停止".to_string())
+    }
+
+    pub fn reset_libraries(&self) -> Result<(), String> {
+        self.tx.send(Command::ResetLibraries).map_err(|_| "SAS 引擎已停止".to_string())
     }
 
     pub fn command_sender(&self) -> CommandSender {
@@ -353,6 +364,8 @@ struct Workspace {
     data_mem_sub: Option<com::DataMemberSubscription>,
     cached_libs: HashMap<String, CachedLibRecord>,
     sasfile_pins: HashSet<(String, String)>,
+    baseline_libs: HashSet<String>,
+    user_set_listing_gpath: bool,
 }
 
 impl Workspace {
@@ -465,9 +478,11 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
             match cmd {
                 Command::Start => match ensure_workspace(&mut ws, &config) {
                     Ok(()) => {
+                        let libraries = query_libraries(ws.as_ref());
+                        capture_baseline_libs(&mut ws, &libraries);
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                             info: workspace_info(&config),
-                            libraries: query_libraries(ws.as_ref()),
+                            libraries,
                         });
                     }
                     Err(e) => {
@@ -477,15 +492,17 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                 Command::Connect { config: new_config } => {
                     match create_workspace(&new_config) {
                         Ok(created) => {
-                            clear_startup_output(&created.language);
+                            prepare_workspace(&created.language);
                             if let Some(old) = ws.take() {
                                 old.close();
                             }
                             ws = Some(created);
                             config = new_config;
+                            let libraries = query_libraries(ws.as_ref());
+                            capture_baseline_libs(&mut ws, &libraries);
                             let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                                 info: workspace_info(&config),
-                                libraries: query_libraries(ws.as_ref()),
+                                libraries,
                             });
                         }
                         Err(error) => {
@@ -506,9 +523,11 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             )));
                             continue;
                         }
+                        let libraries = query_libraries(ws.as_ref());
+                        capture_baseline_libs(&mut ws, &libraries);
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                             info: workspace_info(&config),
-                            libraries: query_libraries(ws.as_ref()),
+                            libraries,
                         });
                     }
                     let Some(w) = ws.as_mut() else { continue };
@@ -598,6 +617,21 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                 Command::RefreshLibraries => {
                     let result = query_libraries(ws.as_ref());
                     let _ = ev_tx.send_blocking(EngineEvent::LibrariesRefreshed(result));
+                }
+                Command::ResetLibraries => {
+                    let (libraries, cleared_libs, notice) = match ws.as_mut() {
+                        Some(w) => reset_libraries(w),
+                        None => (
+                            Err("SAS 工作区尚未连接".into()),
+                            0,
+                            Err("SAS 工作区尚未连接".into()),
+                        ),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::LibrariesReset {
+                        libraries,
+                        cleared_libs,
+                        notice,
+                    });
                 }
                 Command::LoadLibrary { lib } => {
                     let result = match ws.as_ref() {
@@ -716,7 +750,7 @@ fn ensure_workspace(ws: &mut Option<Workspace>, config: &ConnectionConfig) -> Re
         return Ok(());
     }
     let created = create_workspace(config)?;
-    clear_startup_output(&created.language);
+    prepare_workspace(&created.language);
     *ws = Some(created);
     Ok(())
 }
@@ -787,6 +821,8 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
         data_mem_sub,
         cached_libs: HashMap::new(),
         sasfile_pins: HashSet::new(),
+        baseline_libs: HashSet::new(),
+        user_set_listing_gpath: false,
     })
 }
 
@@ -1211,50 +1247,416 @@ impl Drop for SubmitGuard<'_> {
     }
 }
 
-struct DebugState {
-    obs: u64,
-    syscc: i32,
-    internal_stop: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObsSetting {
+    Max,
+    Count(u64),
 }
 
-impl DebugState {
-    fn read(language: &IDispatch, prefix: &str) -> Result<Self, String> {
-        // OBS=0 时 DATA 步不会执行，用 %PUT 区分 SAS 自动停机和用户显式指定的 OBS=0。
-        let code = format!("{prefix}%put @SI:STATE|%sysfunc(getoption(obs))|&syscc|%sysfunc(getoption(obs,howset));");
-        let log = internal_log(language, &code)?;
-        log.lines().find_map(|line| {
-            let mut fields = line.trim().strip_prefix("@SI:STATE|")?.split('|');
-            let obs = fields.next()?.parse().ok()?;
-            let syscc = fields.next()?.parse().ok()?;
-            let internal_stop = obs == 0 && fields.next()?.eq_ignore_ascii_case("Internal");
-            Some(Self { obs, syscc, internal_stop })
-        }).ok_or_else(|| "无法读取 SAS 的 OBS 和 SYSCC".to_string())
+impl ObsSetting {
+    fn parse(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("MAX") {
+            Some(Self::Max)
+        } else {
+            t.parse::<u64>().ok().map(Self::Count)
+        }
     }
 
-    fn restore(&self, language: &IDispatch, log: &str) -> Result<(), String> {
-        if self.internal_stop {
-            return Ok(());
+    fn as_sas_option(&self) -> String {
+        match self {
+            Self::Max => "max".to_string(),
+            Self::Count(n) => n.to_string(),
         }
-        let after = Self::read(language, "")?;
-        let mut prefix = String::new();
-        let mut obs = after.obs;
-        if after.internal_stop {
+    }
+
+    fn is_zero(&self) -> bool {
+        matches!(self, Self::Count(0))
+    }
+
+    fn matches(&self, actual: &Self) -> bool {
+        match self {
+            Self::Max => matches!(
+                actual,
+                Self::Max | Self::Count(9_223_372_036_854_775_807) | Self::Count(2_147_483_647)
+            ),
+            Self::Count(n) => matches!(actual, Self::Count(m) if m == n),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplaceSetting {
+    Replace,
+    NoReplace,
+}
+
+impl ReplaceSetting {
+    fn parse(raw: &str) -> Option<Self> {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("REPLACE") {
+            Some(Self::Replace)
+        } else if t.eq_ignore_ascii_case("NOREPLACE") {
+            Some(Self::NoReplace)
+        } else {
+            None
+        }
+    }
+
+    fn as_sas_option(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::NoReplace => "noreplace",
+        }
+    }
+}
+
+fn is_internal_howset(raw: &str) -> bool {
+    let t = raw.trim();
+    t.eq_ignore_ascii_case("Internal") || t == "内部"
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionState {
+    obs: ObsSetting,
+    syscc: i32,
+    replace: ReplaceSetting,
+    internal_stop: bool,
+    internal_noreplace: bool,
+}
+
+impl SessionState {
+    fn is_poisoned(&self) -> bool {
+        self.internal_stop || self.internal_noreplace
+    }
+
+    fn read_code(prefix: &str) -> String {
+        // 拆成两条短 %PUT 行，避免在 LS=64 下折行，且 OBS=0 时 %PUT 仍可执行。
+        format!(
+            "{prefix}%put @SI:OBS|%sysfunc(getoption(obs))|%sysfunc(getoption(obs,howset));\n\
+             %put @SI:SYS|&syscc|%sysfunc(getoption(replace))|%sysfunc(getoption(replace,howset));"
+        )
+    }
+
+    fn parse(log: &str) -> Result<Self, String> {
+        let mut obs_entry: Option<(ObsSetting, bool)> = None;
+        let mut sys_entry: Option<(i32, ReplaceSetting, bool)> = None;
+        for line in log.lines().rev() {
+            let trimmed = line.trim();
+            if obs_entry.is_none()
+                && let Some(rest) = trimmed.strip_prefix("@SI:OBS|")
+            {
+                let mut fields = rest.splitn(2, '|');
+                if let (Some(obs_s), Some(howset)) = (fields.next(), fields.next())
+                    && let Some(obs) = ObsSetting::parse(obs_s)
+                {
+                    let internal_stop = obs.is_zero() && is_internal_howset(howset);
+                    obs_entry = Some((obs, internal_stop));
+                }
+            } else if sys_entry.is_none()
+                && let Some(rest) = trimmed.strip_prefix("@SI:SYS|")
+            {
+                let mut fields = rest.splitn(3, '|');
+                if let (Some(syscc_s), Some(rep_s), Some(howset)) =
+                    (fields.next(), fields.next(), fields.next())
+                    && let (Ok(syscc), Some(replace)) =
+                        (syscc_s.trim().parse::<i32>(), ReplaceSetting::parse(rep_s))
+                {
+                    let internal_noreplace =
+                        replace == ReplaceSetting::NoReplace && is_internal_howset(howset);
+                    sys_entry = Some((syscc, replace, internal_noreplace));
+                }
+            }
+            if obs_entry.is_some() && sys_entry.is_some() {
+                break;
+            }
+        }
+        let (Some((obs, internal_stop)), Some((syscc, replace, internal_noreplace))) =
+            (obs_entry, sys_entry)
+        else {
+            return Err("无法读取 SAS 的 OBS 和 SYSCC".to_string());
+        };
+        Ok(Self {
+            obs,
+            syscc,
+            replace,
+            internal_stop,
+            internal_noreplace,
+        })
+    }
+
+    fn build_recovery_prefix(
+        obs: &ObsSetting,
+        replace: ReplaceSetting,
+        restore_syscc: Option<i32>,
+    ) -> String {
+        let mut prefix = format!("options obs={} {};\n", obs.as_sas_option(), replace.as_sas_option());
+        if let Some(syscc) = restore_syscc {
+            prefix.push_str(&format!("%let syscc={syscc};\n"));
+        }
+        prefix
+    }
+
+    fn read(language: &IDispatch, prefix: &str) -> Result<Self, String> {
+        let code = Self::read_code(prefix);
+        let log = internal_log(language, &code)?;
+        Self::parse(&log)
+    }
+
+    fn recover_to_default(language: &IDispatch) -> Result<Self, String> {
+        com::call_method(language, "Reset", &[])?;
+        let prefix = Self::build_recovery_prefix(&ObsSetting::Max, ReplaceSetting::Replace, None);
+        Self::read(language, &prefix)
+    }
+
+    fn prepare_before_run(language: &IDispatch) -> Result<Self, String> {
+        let state = Self::read(language, "")?;
+        if state.is_poisoned() {
+            Self::recover_to_default(language)
+        } else {
+            Ok(state)
+        }
+    }
+
+    fn restore_after_run(
+        &self,
+        language: &IDispatch,
+        log: &str,
+        debug: bool,
+        cancelled: bool,
+    ) -> Result<(), String> {
+        let after = if cancelled {
+            match Self::read(language, "") {
+                Ok(st) => st,
+                Err(_) => {
+                    let _ = com::call_method(language, "Reset", &[]);
+                    Self::read(language, "")?
+                }
+            }
+        } else {
+            Self::read(language, "")?
+        };
+        if after.is_poisoned() {
             // 只改 OBS 会在下一步再次变成 0。Reset 清除语言服务的错误状态，不重建工作区。
             com::call_method(language, "Reset", &[])?;
-            obs = self.obs;
-            prefix = format!("options obs={obs};\n");
-        } else if after.syscc <= self.syscc || !log.lines().any(|line| {
-            super::log::classify_line(line) == super::log::LogKind::Error
-        }) {
+            let target_obs = if !self.internal_stop {
+                self.obs.clone()
+            } else {
+                ObsSetting::Max
+            };
+            let target_replace = if !self.internal_noreplace {
+                self.replace
+            } else {
+                ReplaceSetting::Replace
+            };
+            let restore_syscc = debug.then_some(self.syscc);
+            let prefix = Self::build_recovery_prefix(&target_obs, target_replace, restore_syscc);
+            let restored = Self::read(language, &prefix)?;
+            if restored.is_poisoned()
+                || !target_obs.matches(&restored.obs)
+                || restored.replace != target_replace
+                || (debug && restored.syscc != self.syscc)
+            {
+                return Err("SAS 未恢复原有的 OBS、REPLACE 和 SYSCC".into());
+            }
             return Ok(());
         }
-        // DATA _NULL_ 等步骤报错可能只提高 SYSCC，不进入语法检查。保留原始错误日志。
-        prefix.push_str(&format!("%let syscc={};\n", self.syscc));
-        let restored = Self::read(language, &prefix)?;
-        if restored.internal_stop || restored.obs != obs || restored.syscc != self.syscc {
-            return Err("SAS 未恢复原有的 OBS 和 SYSCC".into());
+        if debug
+            && !self.internal_stop
+            && after.syscc > self.syscc
+            && log
+                .lines()
+                .any(|line| super::log::classify_line(line) == super::log::LogKind::Error)
+        {
+            // DATA _NULL_ 等步骤报错可能只提高 SYSCC，不进入语法检查。保留原始错误日志。
+            let prefix = format!("%let syscc={};\n", self.syscc);
+            let restored = Self::read(language, &prefix)?;
+            if restored.is_poisoned()
+                || !after.obs.matches(&restored.obs)
+                || restored.syscc != self.syscc
+            {
+                return Err("SAS 未恢复原有的 OBS、REPLACE 和 SYSCC".into());
+            }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListingGpathEffect {
+    Unchanged,
+    UserCustom,
+    ResetToDefault,
+}
+
+fn scan_sas_code_tokens<'a>(code: &'a str, mut on_stmt: impl FnMut(&[&'a str])) {
+    use std::sync::LazyLock;
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)/\*.*?(?:\*/|\z)|%\*[^;]*;|'(?:''|[^'])*'|"(?:""|[^"])*"|\s+|\w+|."#)
+            .unwrap()
+    });
+    let mut stmt: Vec<&'a str> = Vec::new();
+    let mut pos = 0usize;
+    let mut start = true;
+    let mut data_end: Option<&str> = None;
+    while let Some(token) = TOKEN.find_at(code, pos) {
+        let t = token.as_str();
+        pos = token.end();
+        if t.starts_with(char::is_whitespace)
+            || t == "\u{feff}"
+            || t.starts_with("/*")
+            || t.starts_with("%*")
+        {
+            continue;
+        }
+        if start && t == "*" {
+            let Some(end) = code[pos..].find(';') else {
+                break;
+            };
+            pos += end + 1;
+            continue;
+        }
+        if t == ";" {
+            if !stmt.is_empty() {
+                on_stmt(&stmt);
+                stmt.clear();
+            }
+            if let Some(end) = data_end.take() {
+                for line in code[pos..].split_inclusive('\n') {
+                    pos += line.len();
+                    if line.trim_start().starts_with(end) {
+                        break;
+                    }
+                }
+            }
+            start = true;
+            continue;
+        }
+        data_end = if start {
+            match t.to_ascii_lowercase().as_str() {
+                "datalines" | "cards" | "lines" | "parmcards" => Some(";"),
+                "datalines4" | "cards4" | "lines4" | "parmcards4" => Some(";;;;"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if !t.starts_with('\'') && !t.starts_with('"') {
+            stmt.push(t);
+        }
+        start = t.eq_ignore_ascii_case("then") || t.eq_ignore_ascii_case("else");
+    }
+    if !stmt.is_empty() {
+        on_stmt(&stmt);
+    }
+}
+
+fn analyze_listing_gpath_effect(code: &str) -> ListingGpathEffect {
+    let mut effect = ListingGpathEffect::Unchanged;
+    scan_sas_code_tokens(code, |stmt| {
+        if stmt.len() >= 2
+            && stmt[0].eq_ignore_ascii_case("ods")
+            && stmt[1].eq_ignore_ascii_case("listing")
+        {
+            let has_gpath = stmt[2..].windows(2).any(|w| {
+                w[0].eq_ignore_ascii_case("gpath") && w[1] == "="
+            });
+            effect = if has_gpath {
+                ListingGpathEffect::UserCustom
+            } else {
+                ListingGpathEffect::ResetToDefault
+            };
+        }
+    });
+    effect
+}
+
+fn code_may_reopen_listing(code: &str, ods_events: &[com::OdsFileEvent]) -> bool {
+    if !ods_events.is_empty() {
+        return true;
+    }
+    let mut found = false;
+    scan_sas_code_tokens(code, |stmt| {
+        if !found && stmt.iter().any(|t| t.eq_ignore_ascii_case("ods")) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn build_init_workspace_session_code() -> &'static str {
+    concat!(
+        "%let _si_n=%sysfunc(getoption(notes));\n",
+        "options nonotes nosyntaxcheck;\n",
+        "data _null_;\n",
+        "    set sashelp.vdest(obs=max keep=destination);\n",
+        "    if upcase(strip(destination))='LISTING' then do;\n",
+        "        call execute('ods listing gpath=' || quote(strip(pathname('work')), \"'\") || ';');\n",
+        "        stop;\n",
+        "    end;\n",
+        "run;\n",
+        "options &_si_n;\n",
+        "%symdel _si_n / nowarn;"
+    )
+}
+
+fn build_ensure_listing_gpath_code() -> &'static str {
+    concat!(
+        "%let _si_n=%sysfunc(getoption(notes));\n",
+        "options nonotes;\n",
+        "data _null_;\n",
+        "    set sashelp.vdest(obs=max keep=destination);\n",
+        "    if upcase(strip(destination))='LISTING' then do;\n",
+        "        call execute('ods listing gpath=' || quote(strip(pathname('work')), \"'\") || ';');\n",
+        "        stop;\n",
+        "    end;\n",
+        "run;\n",
+        "options &_si_n;\n",
+        "%symdel _si_n / nowarn;"
+    )
+}
+
+fn finish_session_after_run(
+    w: &mut Workspace,
+    before: Result<SessionState, String>,
+    code: &str,
+    log: &str,
+    ods_events: &[com::OdsFileEvent],
+    debug: bool,
+    cancelled: bool,
+    ev_tx: &AsyncSender<EngineEvent>,
+) {
+    let restore_res = match before {
+        Ok(state) => state.restore_after_run(&w.language, log, debug, cancelled),
+        Err(e) => {
+            if !debug {
+                if let Ok(st) = SessionState::read(&w.language, "")
+                    && st.is_poisoned()
+                {
+                    let _ = SessionState::recover_to_default(&w.language);
+                }
+            }
+            Err(e)
+        }
+    };
+    if debug
+        && let Err(e) = restore_res
+    {
+        let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
+            "WARNING: [SASIDE] 无法确认调试后 SAS 会话状态已恢复：{e}"
+        )));
+    }
+    let effect = analyze_listing_gpath_effect(code);
+    match effect {
+        ListingGpathEffect::UserCustom => w.user_set_listing_gpath = true,
+        ListingGpathEffect::ResetToDefault => w.user_set_listing_gpath = false,
+        ListingGpathEffect::Unchanged => {}
+    }
+    if !w.user_set_listing_gpath
+        && (matches!(effect, ListingGpathEffect::ResetToDefault)
+            || code_may_reopen_listing(code, ods_events))
+    {
+        let _ = internal_log(&w.language, build_ensure_listing_gpath_code());
     }
 }
 
@@ -1270,16 +1672,7 @@ fn run_submit(
     ev_tx: &AsyncSender<EngineEvent>,
 ) -> bool {
     let start = Instant::now();
-    let before = debug.then(|| DebugState::read(&w.language, ""));
-    let finish_debug = |log: &str| {
-        if let Some(state) = before {
-            if let Err(e) = state.and_then(|state| state.restore(&w.language, log)) {
-                let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
-                    "WARNING: [SASIDE] 无法确认调试后 SAS 会话状态已恢复：{e}"
-                )));
-            }
-        }
-    };
+    let before = SessionState::prepare_before_run(&w.language);
     let ods_collector = w.ods_sub.as_ref().map(|sub| sub.collector().clone());
     if let Some(collector) = &ods_collector {
         collector.begin_run();
@@ -1405,6 +1798,8 @@ fn run_submit(
         }
 
         let elapsed = start.elapsed();
+        let cancelled = cancel_at.is_some();
+        let submit_done = sub.signal().is_done();
         drop(submit_guard);
         com::pump_messages();
 
@@ -1448,7 +1843,10 @@ fn run_submit(
         if shutdown_requested {
             return true;
         }
-        finish_debug(&run_log);
+        if cancelled && !submit_done {
+            let _ = com::call_method(&w.language, "Reset", &[]);
+        }
+        finish_session_after_run(w, before, code, &run_log, &ods_events, debug, cancelled, ev_tx);
         let fast_mappings = super::fast_io::parse_fast_flush_mappings(&run_log);
         let (output_files, fast_path_map) =
             remap_staged_outputs(extract_output_files(&ods_events, &run_log), &fast_mappings);
@@ -1483,7 +1881,7 @@ fn run_submit(
                 let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
                 let has_mem_sub = data_mem_collector.is_some();
                 let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
-                finish_debug(&log);
+                finish_session_after_run(w, before, code, &log, &ods_events, debug, false, ev_tx);
                 let fast_mappings = super::fast_io::parse_fast_flush_mappings(&log);
                 let (output_files, fast_path_map) =
                     remap_staged_outputs(extract_output_files(&ods_events, &log), &fast_mappings);
@@ -1790,6 +2188,12 @@ fn check_rtf_output_pages(
     checks
 }
 
+/// 启动时 SAS 会自动写入版权与初始化日志，先清空并按类似 SAS EG 的安全默认值初始化会话。
+fn prepare_workspace(language: &IDispatch) {
+    clear_startup_output(language);
+    let _ = internal_log(language, build_init_workspace_session_code());
+}
+
 /// 启动时 SAS 会自动写入版权与初始化日志，先清空避免污染首次运行输出。
 fn clear_startup_output(language: &IDispatch) {
     for _ in 0..6 {
@@ -1884,6 +2288,19 @@ fn parse_uint(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("无法解析数据集统计值：{s}"))
 }
 
+fn metadata_log_needs_syntaxcheck_recovery(log: &str) -> bool {
+    let mut has_end = false;
+    for line in log.split(['\r', '\n']) {
+        let line = line.trim_start().trim_end_matches(' ');
+        if line == "@SI:END" {
+            has_end = true;
+        } else if super::log::classify_line(line) == super::log::LogKind::Error {
+            return false;
+        }
+    }
+    !has_end
+}
+
 /// IOM 工作区可能在另一台机器上。只通过同一会话的 LanguageService 回传元数据，
 /// 不把客户端临时路径交给 SAS，也不将内部查询输出并入用户日志。
 fn metadata_log(language: &IDispatch, body: &str) -> Result<String, String> {
@@ -1892,7 +2309,15 @@ fn metadata_log(language: &IDispatch, body: &str) -> Result<String, String> {
         "data _null_;\nif _n_=1 then putlog '@SI:BEGIN';\n{body}\nrun;\n\
          data _null_; putlog '@SI:END'; run;"
     );
-    internal_log(language, &code)
+    let log = internal_log(language, &code)?;
+    if metadata_log_needs_syntaxcheck_recovery(&log)
+        && let Ok(state) = SessionState::read(language, "")
+        && state.is_poisoned()
+        && SessionState::recover_to_default(language).is_ok()
+    {
+        return internal_log(language, &code);
+    }
+    Ok(log)
 }
 
 fn internal_log(language: &IDispatch, code: &str) -> Result<String, String> {
@@ -1955,7 +2380,7 @@ fn query_libraries(ws: Option<&Workspace>) -> Result<Vec<LibraryInfo>, String> {
     let ws = ws.ok_or("SAS 工作区尚未连接")?;
     let log = metadata_log(
         &ws.language,
-        "set sashelp.vlibnam(keep=libname);\nputlog '@SI:L|' libname;",
+        "set sashelp.vlibnam(obs=max keep=libname);\nputlog '@SI:L|' libname;",
     )?;
     parse_libraries(&log)
 }
@@ -1982,7 +2407,7 @@ fn parse_libraries(log: &str) -> Result<Vec<LibraryInfo>, String> {
 fn query_datasets_where(language: &IDispatch, filter: &str) -> Result<Vec<DatasetMeta>, String> {
     let body = format!(r#"
         length _si_part $48;
-        set sashelp.vtable(keep=libname memname memtype nobs nvar modate memlabel);
+        set sashelp.vtable(obs=max keep=libname memname memtype nobs nvar modate memlabel);
         where memtype='DATA' and ({filter});
         putlog '@SI:D|' libname '|' memname;
         if missing(nobs) then nobs=0;
@@ -2083,7 +2508,7 @@ fn query_completion_catalog(
     };
     let body = format!(
         r#"
-        set sashelp.vmember(keep=libname memname memtype);
+        set sashelp.vmember(obs=max keep=libname memname memtype);
         where {where_clause};
         if _n_ > 5000 then stop;
         putlog '@SI:M|' libname '|' memname;"#
@@ -2160,7 +2585,7 @@ fn cache_library(
     if !w.cached_libs.contains_key(&lib_up) {
         let meta_body = format!(
             r#"
-            set sashelp.vlibnam(keep=libname engine level path);
+            set sashelp.vlibnam(obs=max keep=libname engine level path);
             where upcase(libname)='{lib_up}';
             putlog '@SI:P|' engine '|' level :best32. '|' path;"#
         );
@@ -2249,7 +2674,7 @@ fn cache_library(
          run;\n\
          %put @SI:BEGIN;\n\
          data _null_;\n\
-           set sashelp.vtable(keep=libname memname memtype);\n\
+           set sashelp.vtable(obs=max keep=libname memname memtype);\n\
            where libname='_SI_FAST' and memtype='DATA';\n\
            putlog '@SI:T|' memname;\n\
          run;\n\
@@ -2379,6 +2804,125 @@ fn clear_all_fast_cache(w: &mut Workspace) -> Result<String, String> {
     })
 }
 
+fn capture_baseline_libs(ws: &mut Option<Workspace>, libs: &Result<Vec<LibraryInfo>, String>) {
+    let Some(w) = ws.as_mut() else {
+        return;
+    };
+    if !w.baseline_libs.is_empty() {
+        return;
+    }
+    if let Ok(list) = libs {
+        for lib in list {
+            let up = lib.name.trim().to_ascii_uppercase();
+            if valid_sas_name(&up) {
+                w.baseline_libs.insert(up);
+            }
+        }
+    }
+}
+
+fn is_protected_lib(name: &str, baseline: &HashSet<String>) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    matches!(up.as_str(), "WORK" | "SASHELP" | "SASUSER")
+        || up.starts_with("MAPS")
+        || baseline.contains(&up)
+}
+
+fn select_user_libs_to_clear(current: &[LibraryInfo], baseline: &HashSet<String>) -> Vec<String> {
+    let mut libs: Vec<String> = current
+        .iter()
+        .map(|l| l.name.trim().to_ascii_uppercase())
+        .filter(|up| valid_sas_name(up) && !is_protected_lib(up, baseline))
+        .collect();
+    libs.sort();
+    libs.dedup();
+    libs
+}
+
+fn build_reset_libraries_code(
+    pins: &[(String, String)],
+    user_libs: &[String],
+    restore_baseline: &[(String, Vec<String>)],
+) -> String {
+    let mut code = String::from(
+        "%let _si_n=%sysfunc(getoption(notes));\n\
+         options nonotes;\n",
+    );
+    for (lib, name) in pins {
+        if valid_sas_name(lib) && valid_sas_name(name) {
+            code.push_str(&format!("sasfile {lib}.{name} close;\n"));
+        }
+    }
+    for (lib, orig_paths) in restore_baseline {
+        if valid_sas_name(lib) && !orig_paths.is_empty() {
+            let orig_list = orig_paths
+                .iter()
+                .map(|p| sas_quote_str(p))
+                .collect::<Vec<_>>()
+                .join(" ");
+            code.push_str(&format!("libname {lib} ({orig_list});\n"));
+        }
+    }
+    for lib in user_libs {
+        if valid_sas_name(lib) {
+            code.push_str(&format!("libname {lib} clear;\n"));
+        }
+    }
+    code.push_str(
+        "proc datasets library=work kill nolist; quit;\n\
+         options &_si_n;\n\
+         %symdel _si_n / nowarn;",
+    );
+    code
+}
+
+fn reset_libraries(
+    w: &mut Workspace,
+) -> (Result<Vec<LibraryInfo>, String>, usize, Result<String, String>) {
+    let mut pins: Vec<(String, String)> = w.sasfile_pins.drain().collect();
+    pins.sort();
+    let drained_cache: Vec<(String, CachedLibRecord)> = w.cached_libs.drain().collect();
+    let mut restore_baseline: Vec<(String, Vec<String>)> = drained_cache
+        .into_iter()
+        .filter(|(lib, _)| is_protected_lib(lib, &w.baseline_libs))
+        .map(|(lib, rec)| (lib, rec.orig_paths))
+        .collect();
+    restore_baseline.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let current = match query_libraries(Some(w)) {
+        Ok(list) => list,
+        Err(e) => {
+            return (
+                Err(e.clone()),
+                0,
+                Err(format!("重置逻辑库前查询失败：{e}")),
+            );
+        }
+    };
+    let user_libs = select_user_libs_to_clear(&current, &w.baseline_libs);
+    let cleared_libs = user_libs.len();
+    let code = build_reset_libraries_code(&pins, &user_libs, &restore_baseline);
+    w.user_set_listing_gpath = false;
+    let sas_err = match internal_log(&w.language, &code) {
+        Ok(log) => log
+            .lines()
+            .find(|l| super::log::classify_line(l) == super::log::LogKind::Error)
+            .map(|l| format!("重置逻辑库时发生错误：{}", l.trim())),
+        Err(e) => Some(format!("重置逻辑库失败：{e}")),
+    };
+    let libraries = query_libraries(Some(w));
+    let notice = if let Some(err) = sas_err {
+        Err(err)
+    } else if let Err(ref e) = libraries {
+        Err(format!("逻辑库已重置，但重新查询失败：{e}"))
+    } else if cleared_libs > 0 {
+        Ok(format!("已重置逻辑库：清除 {cleared_libs} 个自定义库并清空 WORK"))
+    } else {
+        Ok("已重置逻辑库：已清空 WORK".to_string())
+    };
+    (libraries, cleared_libs, notice)
+}
+
 fn parse_completion_catalog(log: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
@@ -2416,7 +2960,7 @@ fn query_dataset_columns(
     let name_up = name.to_ascii_uppercase();
     let body = format!(
         r#"
-        set sashelp.vcolumn(keep=libname memname name type length format);
+        set sashelp.vcolumn(obs=max keep=libname memname name type length format);
         where upcase(libname)='{lib_up}' and upcase(memname)='{name_up}';
         putlog '@SI:C|' name '|' type '|' length :best32. '|' format;"#
     );
@@ -2577,7 +3121,7 @@ fn read_diff_metadata(
     let name_u = name.to_ascii_uppercase();
     let tbl_body = format!(
         r#"
-        set sashelp.vtable(keep=libname memname memtype memlabel nobs nvar obslen compress crdate modate);
+        set sashelp.vtable(obs=max keep=libname memname memtype memlabel nobs nvar obslen compress crdate modate);
         where memtype='DATA' and upcase(libname)='{lib_u}' and upcase(memname)='{name_u}';
         putlog '@SI:M|' nobs :best32. '|' nvar :best32. '|' obslen :best32. '|' compress;
         putlog '@SI:T|' crdate datetime20. '|' modate datetime20.;
@@ -2609,7 +3153,7 @@ fn read_diff_metadata(
 
     let col_body = format!(
         r#"
-        set sashelp.vcolumn(keep=libname memname memtype varnum name type length format label);
+        set sashelp.vcolumn(obs=max keep=libname memname memtype varnum name type length format label);
         where memtype='DATA' and upcase(libname)='{lib_u}' and upcase(memname)='{name_u}';
         putlog '@SI:C|' varnum :best32. '|' name '|' type '|' length :best32. '|' format '|' label;"#
     );
@@ -2897,6 +3441,7 @@ pub fn run_engine_cli(code: String) -> i32 {
             Ok(EngineEvent::DatasetLoaded { .. }) => {}
             Ok(
                 EngineEvent::LibrariesRefreshed(_)
+                | EngineEvent::LibrariesReset { .. }
                 | EngineEvent::LibraryMembers { .. }
                 | EngineEvent::CompletionCatalogLoaded(_)
                 | EngineEvent::DatasetColumnsLoaded { .. }
@@ -4506,5 +5051,168 @@ mod tests {
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    fn select_user_libs_protects_system_and_baseline_libs() {
+        use super::LibraryInfo;
+        let baseline: std::collections::HashSet<String> = ["SASHELP", "WORK", "SASUSER", "STDLIB"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let current = vec![
+            LibraryInfo { name: "WORK".into() },
+            LibraryInfo { name: "SASHELP".into() },
+            LibraryInfo { name: "SASUSER".into() },
+            LibraryInfo { name: "MAPSGFK".into() },
+            LibraryInfo { name: "STDLIB".into() },
+            LibraryInfo { name: "rawdata".into() },
+            LibraryInfo { name: "SDTM".into() },
+            LibraryInfo { name: "RAWDATA".into() },
+            LibraryInfo { name: "ADAM".into() },
+        ];
+        let to_clear = super::select_user_libs_to_clear(&current, &baseline);
+        assert_eq!(to_clear, vec!["ADAM", "RAWDATA", "SDTM"]);
+    }
+
+    #[test]
+    fn build_reset_libraries_code_closes_pins_clears_user_libs_and_kills_work() {
+        let code = super::build_reset_libraries_code(
+            &[("RAWDATA".into(), "AE".into())],
+            &["ADAM".into(), "RAWDATA".into()],
+            &[("STDLIB".into(), vec![r"C:\std\lib".into()])],
+        );
+        assert!(code.contains("sasfile RAWDATA.AE close;"), "{code}");
+        assert!(code.contains("libname STDLIB ('C:\\std\\lib');"), "{code}");
+        assert!(code.contains("libname ADAM clear;"), "{code}");
+        assert!(code.contains("libname RAWDATA clear;"), "{code}");
+        assert!(code.contains("proc datasets library=work kill nolist; quit;"), "{code}");
+        assert!(code.contains("options &_si_n;"), "{code}");
+    }
+
+    #[test]
+    fn session_state_parses_english_chinese_max_and_ignores_echoes() {
+        use super::{ObsSetting, ReplaceSetting, SessionState};
+
+        let code = SessionState::read_code("");
+        assert!(code.lines().all(|l| l.len() <= 85), "{code}");
+        let sample_obs = "@SI:OBS|9223372036854775807|Shipped Default";
+        let sample_sys = "@SI:SYS|0|NOREPLACE|Internal";
+        assert!(sample_obs.len() < 64 && sample_sys.len() < 64);
+
+        let log_en = concat!(
+            "1 %put @SI:OBS|%sysfunc(getoption(obs))|%sysfunc(getoption(obs,howset));\n",
+            "2 %put @SI:SYS|&syscc|%sysfunc(getoption(replace))|%sysfunc(getoption(replace,howset));\n",
+            "@SI:OBS|9223372036854775807|Shipped Default\n",
+            "@SI:SYS|4|REPLACE|Shipped Default\n",
+        );
+        let st = SessionState::parse(log_en).unwrap();
+        assert_eq!(st.obs, ObsSetting::Count(9_223_372_036_854_775_807));
+        assert!(ObsSetting::Max.matches(&st.obs));
+        assert_eq!(st.syscc, 4);
+        assert_eq!(st.replace, ReplaceSetting::Replace);
+        assert!(!st.is_poisoned());
+
+        let log_max_poison_en = "@SI:OBS|MAX|Config\n@SI:SYS|0|REPLACE|Config\n";
+        let st_max = SessionState::parse(log_max_poison_en).unwrap();
+        assert_eq!(st_max.obs, ObsSetting::Max);
+        assert!(!st_max.is_poisoned());
+
+        let st_en_poison = SessionState::parse(
+            "@SI:OBS|0|Internal\n@SI:SYS|1012|NOREPLACE|Internal\n",
+        )
+        .unwrap();
+        assert!(st_en_poison.internal_stop && st_en_poison.internal_noreplace);
+        assert!(st_en_poison.is_poisoned());
+
+        let st_zh_poison = SessionState::parse(
+            "@SI:OBS|0|内部\n@SI:SYS|1012|NOREPLACE|内部\n",
+        )
+        .unwrap();
+        assert!(st_zh_poison.internal_stop && st_zh_poison.internal_noreplace);
+        assert!(st_zh_poison.is_poisoned());
+
+        let st_user = SessionState::parse(
+            "@SI:OBS|0|Options Statement\n@SI:SYS|7|NOREPLACE|Options Statement\n",
+        )
+        .unwrap();
+        assert!(!st_user.internal_stop && !st_user.internal_noreplace);
+        assert!(!st_user.is_poisoned());
+    }
+
+    #[test]
+    fn session_state_recovery_prefix_restores_obs_replace_and_optional_syscc() {
+        use super::{ObsSetting, ReplaceSetting, SessionState};
+        assert_eq!(
+            SessionState::build_recovery_prefix(&ObsSetting::Max, ReplaceSetting::Replace, None),
+            "options obs=max replace;\n"
+        );
+        assert_eq!(
+            SessionState::build_recovery_prefix(
+                &ObsSetting::Count(120),
+                ReplaceSetting::NoReplace,
+                Some(4)
+            ),
+            "options obs=120 noreplace;\n%let syscc=4;\n"
+        );
+    }
+
+    #[test]
+    fn listing_gpath_analysis_handles_comments_strings_custom_and_reopen() {
+        use super::{ListingGpathEffect, analyze_listing_gpath_effect, code_may_reopen_listing};
+
+        let only_comments_and_strings = concat!(
+            "/* ods listing gpath='C:\\ignored'; */\n",
+            "* ods listing gpath='C:\\ignored2';\n",
+            "data _null_; x=\"ods listing gpath='C:\\ignored3';\"; run;\n",
+        );
+        assert_eq!(
+            analyze_listing_gpath_effect(only_comments_and_strings),
+            ListingGpathEffect::Unchanged
+        );
+        assert!(!code_may_reopen_listing(only_comments_and_strings, &[]));
+
+        let custom = "ods listing gpath=\"D:\\plots\"; proc sgplot data=sashelp.class; vbar sex; run;";
+        assert_eq!(analyze_listing_gpath_effect(custom), ListingGpathEffect::UserCustom);
+        assert!(code_may_reopen_listing(custom, &[]));
+
+        let reopen = "ods listing close; ods rtf file='a.rtf'; ods rtf close; ods listing;";
+        assert_eq!(analyze_listing_gpath_effect(reopen), ListingGpathEffect::ResetToDefault);
+        assert!(code_may_reopen_listing(reopen, &[]));
+
+        let ev = super::com::OdsFileEvent {
+            dest: "RTF".into(),
+            sub_type: String::new(),
+            path: "a.rtf".into(),
+        };
+        assert!(code_may_reopen_listing("data a; x=1; run;", &[ev]));
+    }
+
+    #[test]
+    fn workspace_init_and_gpath_scripts_are_safe_and_preserve_notes() {
+        let init = super::build_init_workspace_session_code();
+        assert!(init.contains("options nonotes nosyntaxcheck;"), "{init}");
+        assert!(init.contains("sashelp.vdest(obs=max keep=destination)"), "{init}");
+        assert!(init.contains("quote(strip(pathname('work')), \"'\")"), "{init}");
+        assert!(init.contains("options &_si_n;"), "{init}");
+
+        let ensure = super::build_ensure_listing_gpath_code();
+        assert!(!ensure.contains("nosyntaxcheck"), "{ensure}");
+        assert!(ensure.contains("sashelp.vdest(obs=max keep=destination)"), "{ensure}");
+        assert!(ensure.contains("quote(strip(pathname('work')), \"'\")"), "{ensure}");
+        assert!(ensure.contains("options &_si_n;"), "{ensure}");
+    }
+
+    #[test]
+    fn metadata_recovery_predicate_only_matches_incomplete_non_error_logs() {
+        use super::metadata_log_needs_syntaxcheck_recovery;
+        assert!(metadata_log_needs_syntaxcheck_recovery(""));
+        assert!(metadata_log_needs_syntaxcheck_recovery(
+            "NOTE: The SAS System stopped processing this step because of errors.\n"
+        ));
+        assert!(metadata_log_needs_syntaxcheck_recovery("1 putlog '@SI:END';\n"));
+        assert!(!metadata_log_needs_syntaxcheck_recovery("@SI:BEGIN\n@SI:END\n"));
+        assert!(!metadata_log_needs_syntaxcheck_recovery("ERROR: Access denied.\n"));
+        assert!(!metadata_log_needs_syntaxcheck_recovery("错误：无法访问。\n"));
     }
 }
