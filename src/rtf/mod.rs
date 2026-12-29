@@ -8,6 +8,10 @@ mod layout;
 mod model;
 mod parser;
 mod pdf;
+pub mod preview;
+pub mod tuner;
+
+pub use preview::RtfPreviewView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RtfPageCount {
@@ -213,5 +217,170 @@ mod tests {
         let res_over = analyze_rtf_pages(overflow.as_bytes()).unwrap();
         assert_eq!(res_over.planned, 1);
         assert!(res_over.actual >= 2, "expected overflow >= 2 pages, got {res_over:?}");
+    }
+
+    fn build_table_section_rtf(rows: usize, long_text: &str) -> String {
+        let mut s = String::from(
+            r"\paperw12240\paperh15840\margl720\margr720\margt720\margb720\trowd\trhdr\cellx3600\cellx7200\cellx10800\pard\intbl\fs20 Col1\cell\pard\intbl Col2\cell\pard\intbl Col3\cell\row",
+        );
+        for r in 0..rows {
+            s.push_str(&format!(
+                r"\trowd\cellx3600\cellx7200\cellx10800\pard\intbl\fs20 R{r} {long_text}\cell\pard\intbl Val{r}\cell\pard\intbl Note{r}\cell\row"
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn table_grid_override_keeps_spanning_headers_aligned() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}",
+            r"\paperw12240\paperh15840\margl720\margr720\margt720\margb720",
+            // Super-header spanning col 2..3 (2880..8640)
+            r"\trowd\trhdr\cellx2880\cellx8640\pard\intbl\fs20 ID\cell\pard\intbl Group\cell\row",
+            r"\trowd\cellx2880\cellx5760\cellx8640\pard\intbl\fs20 001\cell\pard\intbl A\cell\pard\intbl B\cell\row",
+            r"}"
+        );
+        let doc = parser::RtfParser::new(rtf.as_bytes()).parse();
+        let fonts = font::FontSet::load(&doc).unwrap();
+        let groups = tuner::extract_table_column_groups(&doc);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.default_widths_twips, vec![2880, 2880, 2880]);
+        let ov = tuner::ColumnWidthOverrides::single(g.signature.clone(), vec![1440, 3600, 3600]);
+        let pages = layout::layout_single_section(&doc, &fonts, 0, Some(&ov), 1);
+        let rows = &pages[0].tables[0].rows;
+        assert_eq!(rows.len(), 2);
+        // Super-header cell 1 spans atomic cols 1..2 -> left matches row 1 cell 1 left, right matches row 1 cell 2 right
+        assert!((rows[0].cells[1].left - rows[1].cells[1].left).abs() < 1e-6);
+        assert!((rows[0].cells[1].right - rows[1].cells[2].right).abs() < 1e-6);
+        assert!((rows[0].cells[0].width - 72.0).abs() < 1e-6);
+        assert!((rows[0].cells[1].width - 360.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn count_section_pages_matches_layout_section_exactly() {
+        let mut rtf = String::from(r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}{\f1 SimSun;}}");
+        // Section 0: fits cleanly in 1 page
+        rtf.push_str(&build_table_section_rtf(4, "Short text"));
+        rtf.push_str(r"\pard\sect\sectd");
+        // Section 1: multi-page table with repeating header and CJK text
+        rtf.push_str(&build_table_section_rtf(
+            85,
+            "临床试验不良事件描述文本 Alpha Beta Gamma Delta",
+        ));
+        rtf.push('}');
+
+        let doc = parser::RtfParser::new(rtf.as_bytes()).parse();
+        let fonts = font::FontSet::load(&doc).unwrap();
+        let groups = tuner::extract_table_column_groups(&doc);
+        assert_eq!(groups.len(), 1);
+        let narrow = tuner::resize_column_proportional(
+            &groups[0].default_widths_twips,
+            &groups[0].min_widths_twips,
+            0,
+            720,
+        );
+        let ov = tuner::ColumnWidthOverrides::single(groups[0].signature.clone(), narrow);
+
+        for sec_idx in 0..doc.sections.len() {
+            for opt_ov in [None, Some(&ov)] {
+                let laid = layout::layout_single_section(&doc, &fonts, sec_idx, opt_ov, 1).len();
+                let counted = layout::count_section_pages(
+                    &doc.sections[sec_idx],
+                    &fonts,
+                    &doc,
+                    sec_idx > 0,
+                    false,
+                    1,
+                    opt_ov,
+                );
+                assert_eq!(
+                    counted, laid,
+                    "sec={sec_idx} override={} counted={counted} laid={laid}",
+                    opt_ov.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_pages_parallel_detects_overflow_and_supports_cancellation() {
+        let mut rtf = String::from(r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}");
+        rtf.push_str(&build_table_section_rtf(4, "Short"));
+        rtf.push_str(r"\pard\sect\sectd");
+        // Section 1 fits in 1 page at 3600 twips col 0, overflows when col 0 narrows to 600 twips
+        rtf.push_str(&build_table_section_rtf(
+            24,
+            "WordWord WordWord WordWord WordWord WordWord WordWord",
+        ));
+        rtf.push('}');
+
+        let planned = count_scheduled_pages(rtf.as_bytes());
+        assert_eq!(planned, 2);
+        let doc = parser::RtfParser::new(rtf.as_bytes()).parse();
+        let fonts = font::FontSet::load(&doc).unwrap();
+        let cancel = std::sync::atomic::AtomicU64::new(1);
+
+        let base_report = layout::count_pages_parallel(&doc, &fonts, planned, None, &cancel, 1)
+            .expect("not cancelled");
+        assert!(base_report.is_consistent(), "base_report={base_report:?}");
+
+        let groups = tuner::extract_table_column_groups(&doc);
+        let narrow = tuner::resize_column_proportional(
+            &groups[0].default_widths_twips,
+            &groups[0].min_widths_twips,
+            0,
+            600,
+        );
+        let ov = tuner::ColumnWidthOverrides::single(groups[0].signature.clone(), narrow);
+        let over_report =
+            layout::count_pages_parallel(&doc, &fonts, planned, Some(&ov), &cancel, 1)
+                .expect("not cancelled");
+        assert!(!over_report.is_consistent(), "over_report={over_report:?}");
+        assert!(over_report.actual_pages > planned);
+        assert!(over_report.overflow_sections.iter().any(|&(s, c)| s == 1 && c >= 2));
+
+        // Stale generation must abort and return None.
+        let cancelled =
+            layout::count_pages_parallel(&doc, &fonts, planned, Some(&ov), &cancel, 999);
+        assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn large_2000_section_parallel_pagination_and_single_section_speed() {
+        let sec_body = build_table_section_rtf(10, "Subject AE Mild Resolved");
+        let mut rtf = String::with_capacity(sec_body.len() * 2000 + 256);
+        rtf.push_str(r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}");
+        for i in 0..2000 {
+            if i > 0 {
+                rtf.push_str(r"\pard\sect\sectd");
+            }
+            rtf.push_str(&sec_body);
+        }
+        rtf.push('}');
+
+        let planned = count_scheduled_pages(rtf.as_bytes());
+        assert_eq!(planned, 2000);
+        let doc = parser::RtfParser::new(rtf.as_bytes()).parse();
+        assert_eq!(doc.sections.len(), 2000);
+        let fonts = font::FontSet::load(&doc).unwrap();
+        let cancel = std::sync::atomic::AtomicU64::new(0);
+
+        let t0 = std::time::Instant::now();
+        let report = layout::count_pages_parallel(&doc, &fonts, planned, None, &cancel, 0)
+            .expect("not cancelled");
+        let elapsed = t0.elapsed();
+        assert_eq!(report.planned_pages, 2000);
+        assert_eq!(report.actual_pages, 2000);
+        assert!(report.is_consistent());
+        let t1 = std::time::Instant::now();
+        let one = layout::layout_single_section(&doc, &fonts, 1000, None, 1001);
+        let one_ms = t1.elapsed().as_millis();
+        assert_eq!(one.len(), 1);
+        assert!(
+            one_ms < 500,
+            "single section layout took {one_ms}ms (parallel 2000p took {elapsed:?})"
+        );
     }
 }

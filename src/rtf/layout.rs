@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::breaker::{break_paragraph, CellBreakContext, LayoutLine};
@@ -8,6 +9,7 @@ use super::model::{
     CellBorder, HAlign, PageSetup, RtfBlock, RtfDocument, RtfParagraph, RtfSection,
     RtfTable, RtfTableCell, RtfTableRow, VAlign, PAGE_NUMBER_CHAR, WORD_DEFAULT_SIZE,
 };
+use super::tuner::ColumnWidthOverrides;
 
 const DEVICE_PIXEL: f64 = 72.0 / 600.0;
 const CELL_INSET_MILLI: i32 = 560;
@@ -95,6 +97,42 @@ impl PdfPageLayout {
     }
 }
 
+pub(crate) fn extract_bounds_and_mins(table: &RtfTable) -> (Vec<i32>, Vec<i32>) {
+    let mut set = BTreeSet::new();
+    set.insert(0);
+    for row in &table.rows {
+        for cell in &row.cells {
+            if cell.right_twips > 0 {
+                set.insert(cell.right_twips);
+            }
+        }
+    }
+    let bounds: Vec<i32> = set.into_iter().collect();
+    let mut min = vec![20i32; bounds.len().saturating_sub(1)];
+    for row in &table.rows {
+        let mut left = 0i32;
+        for cell in &row.cells {
+            let right = cell.right_twips;
+            if right <= left {
+                continue;
+            }
+            if let (Ok(li), Ok(ri)) = (
+                bounds.binary_search(&left),
+                bounds.binary_search(&right),
+            ) {
+                if ri == li + 1 && cell.pad_right_flag == 3 {
+                    let pad = (cell.pad_right.max(0.0) * 20.0).round_ties_even() as i32;
+                    if pad + 20 > min[li] {
+                        min[li] = pad + 20;
+                    }
+                }
+            }
+            left = right;
+        }
+    }
+    (bounds, min)
+}
+
 struct TableGrid {
     bounds: Vec<i32>,
     x: Vec<f64>,
@@ -102,41 +140,19 @@ struct TableGrid {
 
 impl TableGrid {
     fn new(table: &RtfTable) -> Self {
-        let mut set = BTreeSet::new();
-        set.insert(0);
-        for row in &table.rows {
-            for cell in &row.cells {
-                if cell.right_twips > 0 {
-                    set.insert(cell.right_twips);
-                }
-            }
-        }
-        let bounds: Vec<i32> = set.into_iter().collect();
-        let mut min = vec![20i32; bounds.len().saturating_sub(1)];
-        for row in &table.rows {
-            let mut left = 0i32;
-            for cell in &row.cells {
-                let right = cell.right_twips;
-                if right <= left {
-                    continue;
-                }
-                if let (Ok(li), Ok(ri)) = (
-                    bounds.binary_search(&left),
-                    bounds.binary_search(&right),
-                ) {
-                    if ri == li + 1 && cell.pad_right_flag == 3 {
-                        let pad = (cell.pad_right.max(0.0) * 20.0).round_ties_even() as i32;
-                        if pad + 20 > min[li] {
-                            min[li] = pad + 20;
-                        }
-                    }
-                }
-                left = right;
-            }
-        }
+        Self::new_with_overrides(table, None)
+    }
+
+    fn new_with_overrides(table: &RtfTable, overrides: Option<&ColumnWidthOverrides>) -> Self {
+        let (bounds, min) = extract_bounds_and_mins(table);
+        let override_widths = overrides.and_then(|ov| ov.lookup(&bounds));
         let mut x = vec![0.0f64; bounds.len()];
         for i in 1..bounds.len() {
-            x[i] = x[i - 1] + (bounds[i] - bounds[i - 1]).max(min[i - 1]) as f64 / 20.0;
+            let col_twips = match override_widths {
+                Some(ow) => ow[i - 1].max(min[i - 1]),
+                None => (bounds[i] - bounds[i - 1]).max(min[i - 1]),
+            };
+            x[i] = x[i - 1] + col_twips as f64 / 20.0;
         }
         Self { bounds, x }
     }
@@ -154,6 +170,25 @@ impl TableGrid {
     fn width(&self, row: &RtfTableRow) -> f64 {
         row.cells.last().map_or(0.0, |c| self.x(c.right_twips))
     }
+}
+
+/// 返回表格在页面坐标系中的起始 X 及各原子列边界 X（单位：pt）。
+pub fn table_column_edges_pt(
+    table: &RtfTable,
+    setup: &PageSetup,
+    overrides: Option<&ColumnWidthOverrides>,
+) -> (f64, Vec<f64>) {
+    let grid = TableGrid::new_with_overrides(table, overrides);
+    let table_x = setup.left() + table.left_offset;
+    let body_width = setup.text_width();
+    let row_width = table.rows.first().map_or(0.0, |r| grid.width(r));
+    let x0 = if table.alignment == HAlign::Center && row_width < body_width {
+        table_x + (body_width - row_width) / 2.0
+    } else {
+        table_x
+    };
+    let edges = grid.x.iter().map(|dx| x0 + dx).collect();
+    (x0, edges)
 }
 
 pub fn empty_face(
@@ -1015,6 +1050,7 @@ struct SectionLayout<'a> {
     section: &'a RtfSection,
     fonts: &'a FontSet,
     document: &'a RtfDocument,
+    overrides: Option<&'a ColumnWidthOverrides>,
     header_field: bool,
     footer_field: bool,
     header: Band,
@@ -1166,7 +1202,7 @@ impl<'a> SectionLayout<'a> {
         continuation: bool,
         prev_empty_mark: bool,
     ) {
-        let grid = TableGrid::new(table);
+        let grid = TableGrid::new_with_overrides(table, self.overrides);
         let table_width = table.rows.first().map_or(0.0, |r| grid.width(r));
         let table_x = self.body_left + table.left_offset;
         let body_width = self.body_width;
@@ -1284,6 +1320,14 @@ impl<'a> SectionLayout<'a> {
 }
 
 pub fn layout_pages(document: &RtfDocument, fonts: &FontSet) -> Vec<PdfPageLayout> {
+    layout_pages_with_overrides(document, fonts, None)
+}
+
+pub fn layout_pages_with_overrides(
+    document: &RtfDocument,
+    fonts: &FontSet,
+    overrides: Option<&ColumnWidthOverrides>,
+) -> Vec<PdfPageLayout> {
     let mut pages: Vec<PdfPageLayout> = Vec::new();
     for i in 0..document.sections.len() {
         let setup = &document.sections[i].setup;
@@ -1303,6 +1347,7 @@ pub fn layout_pages(document: &RtfDocument, fonts: &FontSet) -> Vec<PdfPageLayou
             i > 0,
             prev_empty_mark,
             first_number,
+            overrides,
         );
         pages.append(&mut section_pages);
     }
@@ -1316,6 +1361,36 @@ pub fn layout_pages(document: &RtfDocument, fonts: &FontSet) -> Vec<PdfPageLayou
     pages
 }
 
+/// 仅排版单个分节（供列宽拖动时 60fps 实时预览当前视口页）。
+pub fn layout_single_section(
+    document: &RtfDocument,
+    fonts: &FontSet,
+    section_idx: usize,
+    overrides: Option<&ColumnWidthOverrides>,
+    first_page_number: i32,
+) -> Vec<PdfPageLayout> {
+    let Some(section) = document.sections.get(section_idx) else {
+        let setup = document
+            .sections
+            .first()
+            .map_or_else(PageSetup::default, |s| s.setup.clone());
+        return vec![PdfPageLayout::new(setup.width(), setup.height())];
+    };
+    let prev_empty_mark = section_idx > 0
+        && document.sections[section_idx - 1].body.last().is_some_and(|b| {
+            matches!(b, RtfBlock::Paragraph(p) if p.runs.is_empty())
+        });
+    layout_section(
+        section,
+        fonts,
+        document,
+        section_idx > 0,
+        prev_empty_mark,
+        first_page_number,
+        overrides,
+    )
+}
+
 fn layout_section(
     section: &RtfSection,
     fonts: &FontSet,
@@ -1323,6 +1398,7 @@ fn layout_section(
     continuation: bool,
     prev_empty_mark: bool,
     first_number: i32,
+    overrides: Option<&ColumnWidthOverrides>,
 ) -> Vec<PdfPageLayout> {
     let setup = &section.setup;
     let header_field = band_has_page_number(&section.header);
@@ -1334,6 +1410,7 @@ fn layout_section(
         section,
         fonts,
         document,
+        overrides,
         header_field,
         footer_field,
         header,
@@ -1380,6 +1457,496 @@ fn layout_section(
         }
     }
     state.pages
+}
+
+// ---------- 零拷贝快速分页统计（仅计算页高与超页分节，供 2000 页并发校验） ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaginationReport {
+    pub planned_pages: usize,
+    pub actual_pages: usize,
+    pub section_pages: Vec<usize>,
+    /// 超页分节列表：`(section_idx, actual_pages_in_section)`，其中 `actual > 1`。
+    pub overflow_sections: Vec<(usize, usize)>,
+}
+
+impl PaginationReport {
+    pub fn is_consistent(&self) -> bool {
+        self.actual_pages == self.planned_pages && self.overflow_sections.is_empty()
+    }
+
+    /// 将 1-based 全局页码映射为 `(section_idx, page_in_section_0based, section_first_page_number)`。
+    pub fn locate_page(&self, global_page_1based: usize) -> (usize, usize, i32) {
+        if self.section_pages.is_empty() {
+            return (0, 0, 1);
+        }
+        let target = global_page_1based.max(1);
+        let mut cursor = 0usize;
+        for (sec_idx, &count) in self.section_pages.iter().enumerate() {
+            let count = count.max(1);
+            if target <= cursor + count {
+                return (sec_idx, target - cursor - 1, cursor as i32 + 1);
+            }
+            cursor += count;
+        }
+        let last_idx = self.section_pages.len() - 1;
+        let last_count = self.section_pages[last_idx].max(1);
+        let first_num = cursor.saturating_sub(last_count) as i32 + 1;
+        (last_idx, last_count - 1, first_num)
+    }
+
+    pub fn section_start_page(&self, section_idx: usize) -> usize {
+        self.section_pages
+            .iter()
+            .take(section_idx)
+            .map(|&c| c.max(1))
+            .sum::<usize>()
+            + 1
+    }
+}
+
+struct CellMetrics {
+    pad_top: f64,
+    pad_bottom: f64,
+    content_height: f64,
+    top_border_set: bool,
+    top_border_base: f64,
+    top_border: f64,
+    bottom_border: f64,
+    bottom_has_rule: bool,
+}
+
+struct RowMetrics {
+    cells: Vec<CellMetrics>,
+    height: f64,
+}
+
+fn measure_row_metrics(
+    row: &RtfTableRow,
+    fonts: &FontSet,
+    grid: &TableGrid,
+    current_page_number: i32,
+) -> RowMetrics {
+    let mut cells = Vec::with_capacity(row.cells.len());
+    let mut left = 0.0f64;
+    let mut height = 0.0f64;
+
+    for (idx, model) in row.cells.iter().enumerate() {
+        let right = grid.x(model.right_twips);
+        let width = (right - left).max(0.0);
+        let pad_left = model.pad_left.max(0.0);
+        let pad_right = model.pad_right.max(0.0);
+        let pad_top = table_pad(model.pad_top, model.pad_top_flag, row.cell_spacing_points);
+        let pad_bottom = table_pad(
+            model.pad_bottom,
+            model.pad_bottom_flag,
+            row.cell_spacing_points,
+        );
+        let first_cell = idx == 0;
+        let margin = if row.cell_gap && row.cell_spacing_points > 0.0 {
+            row.cell_spacing_points
+        } else {
+            0.0
+        };
+        let fit_width = if margin > 0.0 {
+            (width - 2.0 * margin).max(0.0)
+        } else {
+            width
+        };
+        let clip_milli = if margin > 0.0 || !row.cell_gap || first_cell {
+            0
+        } else {
+            CELL_INSET_MILLI
+        };
+        let inner = (fit_width - pad_left - pad_right).max(1.0);
+        let ctx = CellBreakContext {
+            clip_milli,
+            scoped: true,
+        };
+
+        let mut content = 0.0f64;
+        for paragraph in &model.paragraphs {
+            let inner_width = (inner - paragraph.left_indent - paragraph.right_indent).max(1.0);
+            content += paragraph.space_before;
+            if paragraph.runs.is_empty() {
+                content += empty_line_height(paragraph, fonts);
+            } else {
+                let lines =
+                    break_paragraph(paragraph, fonts, inner_width, ctx, current_page_number);
+                for mut line in lines {
+                    content += measure_line(&mut line, fonts, paragraph);
+                }
+            }
+            content += paragraph.space_after;
+        }
+
+        let rule = if model.border_bottom.set {
+            model.border_bottom.advance()
+        } else if row.border.set {
+            row.border.advance()
+        } else {
+            0.0
+        };
+        let bottom_border = if rule > 0.0 {
+            (rule / DEVICE_PIXEL).round_ties_even() * DEVICE_PIXEL
+        } else {
+            0.0
+        };
+        let top_border_base = border_reserve(model.border_top);
+        let cell_height = pad_top + content + top_border_base + bottom_border + pad_bottom;
+        height = height.max(cell_height);
+        cells.push(CellMetrics {
+            pad_top,
+            pad_bottom,
+            content_height: content,
+            top_border_set: model.border_top.set,
+            top_border_base,
+            top_border: top_border_base,
+            bottom_border,
+            bottom_has_rule: model.border_bottom.set && model.border_bottom.advance() > 0.0,
+        });
+        left = right;
+    }
+
+    if height <= 0.0 {
+        height = fonts.default.line_height_for(10.0);
+    }
+    RowMetrics { cells, height }
+}
+
+fn merge_top_border_metrics(above: Option<&[bool]>, row: &mut RowMetrics) {
+    for cell in &mut row.cells {
+        cell.top_border = cell.top_border_base;
+    }
+    let Some(prev) = above else {
+        return;
+    };
+    if prev.len() != row.cells.len() {
+        return;
+    }
+    for (i, cell) in row.cells.iter_mut().enumerate() {
+        if !prev[i] || !cell.top_border_set {
+            continue;
+        }
+        cell.top_border = 0.0;
+    }
+    let mut height = 0.0f64;
+    for cell in &row.cells {
+        height = height.max(
+            cell.pad_top
+                + cell.content_height
+                + cell.top_border
+                + cell.bottom_border
+                + cell.pad_bottom,
+        );
+    }
+    if height > 0.0 {
+        row.height = height;
+    }
+}
+
+fn measure_band_height(
+    blocks: &[RtfBlock],
+    fonts: &FontSet,
+    setup: &PageSetup,
+    current_page_number: i32,
+) -> f64 {
+    let mut y = 0.0f64;
+    for block in blocks {
+        match block {
+            RtfBlock::Paragraph(paragraph) => {
+                y += paragraph.space_before;
+                if paragraph.runs.is_empty() {
+                    y += empty_line_height(paragraph, fonts);
+                } else if has_text(paragraph) {
+                    let inner =
+                        (setup.text_width() - paragraph.left_indent - paragraph.right_indent)
+                            .max(1.0);
+                    let lines = break_paragraph(
+                        paragraph,
+                        fonts,
+                        inner,
+                        CellBreakContext::BODY,
+                        current_page_number,
+                    );
+                    for mut line in lines {
+                        y += measure_line(&mut line, fonts, paragraph);
+                    }
+                }
+                for run in &paragraph.runs {
+                    if run.image.is_some() || run.figure.is_some() {
+                        y += run.image_height.max(1.0);
+                    }
+                }
+                y += paragraph.space_after;
+            }
+            RtfBlock::Table(table) => {
+                let grid = TableGrid::new(table);
+                for row in &table.rows {
+                    y += measure_row_metrics(row, fonts, &grid, current_page_number).height;
+                }
+            }
+        }
+    }
+    y
+}
+
+/// 仅统计单个分节生成的实际页数，不分配 `PdfPageLayout`/`LayoutRect` 或克隆行/单元格。
+pub fn count_section_pages(
+    section: &RtfSection,
+    fonts: &FontSet,
+    document: &RtfDocument,
+    continuation: bool,
+    prev_empty_mark: bool,
+    first_number: i32,
+    overrides: Option<&ColumnWidthOverrides>,
+) -> usize {
+    let setup = &section.setup;
+    let header_h = measure_band_height(&section.header, fonts, setup, first_number);
+    let body_top = setup.top().max(setup.header_top() + header_h);
+    let body_bottom = setup.bottom();
+    let body_width = setup.text_width();
+
+    let mut page_count = 1usize;
+    let mut current_page_number = first_number;
+    let mut page_has_content = false;
+    let mut y = body_top;
+    let mut open_table = false;
+    let mut table_header_rows: Vec<&RtfTableRow> = Vec::new();
+    let mut first_block = true;
+
+    for block in &section.body {
+        let is_first = first_block;
+        first_block = false;
+        match block {
+            RtfBlock::Paragraph(paragraph) => {
+                open_table = false;
+                let inner = (body_width - paragraph.left_indent - paragraph.right_indent).max(1.0);
+                if paragraph.runs.is_empty() {
+                    let height = empty_line_height(paragraph, fonts);
+                    if y + height > body_bottom + 1e-6 && page_has_content {
+                        page_count += 1;
+                        current_page_number = first_number + (page_count as i32 - 1);
+                        page_has_content = false;
+                        y = body_top;
+                    }
+                    y += height;
+                } else {
+                    y += paragraph.space_before;
+                    let mut first = true;
+                    if has_text(paragraph) {
+                        let lines = break_paragraph(
+                            paragraph,
+                            fonts,
+                            inner,
+                            CellBreakContext::BODY,
+                            current_page_number,
+                        );
+                        for mut line in lines {
+                            let height = measure_line(&mut line, fonts, paragraph);
+                            if y + height > body_bottom + 1e-6 && !first {
+                                page_count += 1;
+                                current_page_number = first_number + (page_count as i32 - 1);
+                                y = body_top;
+                            }
+                            if y + height > body_bottom + 1e-6 && first && page_has_content {
+                                page_count += 1;
+                                current_page_number = first_number + (page_count as i32 - 1);
+                                y = body_top;
+                            }
+                            page_has_content = true;
+                            y += height;
+                            first = false;
+                        }
+                    }
+                    for run in &paragraph.runs {
+                        if run.image.is_none() && run.figure.is_none() {
+                            continue;
+                        }
+                        let height = run.image_height.max(1.0);
+                        if body_bottom > 0.0 && y + height > body_bottom + 1e-6 {
+                            page_count += 1;
+                            current_page_number = first_number + (page_count as i32 - 1);
+                            page_has_content = false;
+                            y = body_top;
+                        }
+                        y += height;
+                    }
+                    y += paragraph.space_after;
+                }
+                if paragraph.page_break_after && page_has_content {
+                    page_count += 1;
+                    current_page_number = first_number + (page_count as i32 - 1);
+                    page_has_content = false;
+                    y = body_top;
+                }
+            }
+            RtfBlock::Table(table) => {
+                let grid = TableGrid::new_with_overrides(table, overrides);
+                let table_width = table.rows.first().map_or(0.0, |r| grid.width(r));
+                if table_header_rows.is_empty() {
+                    for row in &table.rows {
+                        if !row.header {
+                            break;
+                        }
+                        table_header_rows.push(row);
+                    }
+                }
+                if continuation
+                    && prev_empty_mark
+                    && is_first
+                    && !table.rows.is_empty()
+                    && table_width >= body_width - SECTION_START_SLACK
+                {
+                    y += empty_height(
+                        &fonts.for_font(document.default_font_number, false, false),
+                        document.default_font_size,
+                    );
+                }
+
+                let mut repeat_headers = false;
+                let mut row_cursor = y;
+                let mut above_bottoms: Option<Vec<bool>> = None;
+
+                for row in &table.rows {
+                    let mut laid = measure_row_metrics(row, fonts, &grid, current_page_number);
+                    merge_top_border_metrics(above_bottoms.as_deref(), &mut laid);
+                    if open_table && row_cursor + laid.height > body_bottom + 1e-6 {
+                        page_count += 1;
+                        current_page_number = first_number + (page_count as i32 - 1);
+                        open_table = false;
+                        repeat_headers = true;
+                        row_cursor = body_top;
+                        above_bottoms = None;
+                    }
+                    if !open_table {
+                        open_table = true;
+                        page_has_content = true;
+                        if repeat_headers && !row.header {
+                            for header_row in &table_header_rows {
+                                let mut rep = measure_row_metrics(
+                                    header_row,
+                                    fonts,
+                                    &grid,
+                                    current_page_number,
+                                );
+                                merge_top_border_metrics(above_bottoms.as_deref(), &mut rep);
+                                let exact = rep.height;
+                                above_bottoms =
+                                    Some(rep.cells.iter().map(|c| c.bottom_has_rule).collect());
+                                row_cursor += exact;
+                            }
+                        }
+                        repeat_headers = false;
+                        merge_top_border_metrics(above_bottoms.as_deref(), &mut laid);
+                    }
+                    let exact = laid.height;
+                    above_bottoms = Some(laid.cells.iter().map(|c| c.bottom_has_rule).collect());
+                    row_cursor += exact;
+                    y = row_cursor;
+                }
+                table_header_rows.clear();
+            }
+        }
+    }
+
+    page_count
+}
+
+/// 多线程并发计算全书分页结果；若 `cancel` 代次已变化则立即中止并返回 `None`。
+pub fn count_pages_parallel(
+    document: &RtfDocument,
+    fonts: &FontSet,
+    planned_pages: usize,
+    overrides: Option<&ColumnWidthOverrides>,
+    cancel: &AtomicU64,
+    expected_gen: u64,
+) -> Option<PaginationReport> {
+    let total_sections = document.sections.len();
+    if total_sections == 0 {
+        return Some(PaginationReport {
+            planned_pages: planned_pages.max(1),
+            actual_pages: 1,
+            section_pages: vec![1],
+            overflow_sections: Vec::new(),
+        });
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(total_sections)
+        .clamp(1, 16);
+
+    const CHUNK_SIZE: usize = 8;
+    let next_idx = AtomicUsize::new(0);
+    let results: Vec<AtomicUsize> = (0..total_sections).map(|_| AtomicUsize::new(0)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let next_idx = &next_idx;
+            let results = &results;
+            scope.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) != expected_gen {
+                        return;
+                    }
+                    let start = next_idx.fetch_add(CHUNK_SIZE, Ordering::Relaxed);
+                    if start >= total_sections {
+                        return;
+                    }
+                    let end = (start + CHUNK_SIZE).min(total_sections);
+                    for i in start..end {
+                        if cancel.load(Ordering::Relaxed) != expected_gen {
+                            return;
+                        }
+                        let prev_empty_mark = i > 0
+                            && document.sections[i - 1].body.last().is_some_and(|b| {
+                                matches!(b, RtfBlock::Paragraph(p) if p.runs.is_empty())
+                            });
+                        let setup = &document.sections[i].setup;
+                        let first_num = if setup.restart_page_numbering {
+                            setup.page_number_start.max(0)
+                        } else {
+                            i as i32 + 1
+                        };
+                        let pages = count_section_pages(
+                            &document.sections[i],
+                            fonts,
+                            document,
+                            i > 0,
+                            prev_empty_mark,
+                            first_num,
+                            overrides,
+                        );
+                        results[i].store(pages.max(1), Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    if cancel.load(Ordering::Relaxed) != expected_gen {
+        return None;
+    }
+
+    let section_pages: Vec<usize> = results
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed).max(1))
+        .collect();
+    let actual_pages = section_pages.iter().sum::<usize>().max(1);
+    let overflow_sections: Vec<(usize, usize)> = section_pages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (c > 1).then_some((i, c)))
+        .collect();
+
+    Some(PaginationReport {
+        planned_pages: planned_pages.max(1),
+        actual_pages,
+        section_pages,
+        overflow_sections,
+    })
 }
 
 #[allow(dead_code)]

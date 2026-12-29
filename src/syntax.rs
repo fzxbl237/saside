@@ -358,8 +358,14 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-/// 扫描文本中的全部 `/* ... */` 块注释范围（跳过字符串、`%* ... ;` 及语句首 `* ... ;`）。
 fn find_block_comments(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = comment_ranges(text);
+    ranges.retain(|range| text[range.start..].starts_with("/*"));
+    ranges
+}
+
+/// 返回包含定界符的完整注释范围，注解也属于注释，字符串中的标记除外。
+pub fn comment_ranges(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
@@ -390,25 +396,16 @@ fn find_block_comments(text: &str) -> Vec<Range<usize>> {
             out.push(start..i);
             continue;
         }
-        if b == b'%' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
+        let macro_comment = b == b'%' && bytes.get(i + 1) == Some(&b'*');
+        if macro_comment || (b == b'*' && prev_sig == b';') {
+            let start = i;
             while i < len && bytes[i] != b';' {
                 i += 1;
             }
             if i < len {
                 i += 1;
             }
-            continue;
-        }
-        if b == b'*' && prev_sig == b';' {
-            i += 1;
-            while i < len && bytes[i] != b';' {
-                i += 1;
-            }
-            if i < len {
-                i += 1;
-            }
-            prev_sig = b';';
+            out.push(start..i);
             continue;
         }
         if b == b'\'' || b == b'"' {

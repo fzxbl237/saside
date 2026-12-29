@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use super::model::{RtfDocument, RtfRun};
+use super::model::{RtfBlock, RtfDocument, RtfFontDef, RtfParagraph, RtfRun};
 
 #[derive(Clone, Debug)]
 struct FontFaceRef {
@@ -1087,11 +1087,62 @@ fn find_font_face(family: &str, bold: bool, italic: bool) -> Option<FontFaceRef>
 }
 
 pub struct FontSet {
-    doc: RtfDocument,
+    fonts: HashMap<i32, RtfFontDef>,
+    default_font_number: i32,
     pub default: Arc<TrueTypeFont>,
-    faces: std::cell::RefCell<HashMap<(i32, bool, bool), Arc<TrueTypeFont>>>,
+    preloaded: HashMap<(i32, bool, bool), Arc<TrueTypeFont>>,
+    extra: RwLock<HashMap<(i32, bool, bool), Arc<TrueTypeFont>>>,
     fallbacks: Vec<Arc<TrueTypeFont>>,
     symbol_face: Option<Arc<TrueTypeFont>>,
+}
+
+const _: fn() = || {
+    fn assert_sync<T: Send + Sync>() {}
+    assert_sync::<FontSet>();
+    assert_sync::<RtfDocument>();
+};
+
+fn collect_paragraph_font_keys(paragraph: &RtfParagraph, keys: &mut HashSet<(i32, bool, bool)>) {
+    if let Some(num) = paragraph.empty_font_number {
+        keys.insert((num, false, false));
+    }
+    for run in &paragraph.runs {
+        keys.insert((run.font_number, run.bold, run.italic));
+    }
+}
+
+fn collect_blocks_font_keys(blocks: &[RtfBlock], keys: &mut HashSet<(i32, bool, bool)>) {
+    for block in blocks {
+        match block {
+            RtfBlock::Paragraph(p) => collect_paragraph_font_keys(p, keys),
+            RtfBlock::Table(t) => {
+                for row in &t.rows {
+                    for cell in &row.cells {
+                        for p in &cell.paragraphs {
+                            collect_paragraph_font_keys(p, keys);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_font_face(
+    fonts: &HashMap<i32, RtfFontDef>,
+    default_font_number: i32,
+    default: &Arc<TrueTypeFont>,
+    number: i32,
+    bold: bool,
+    italic: bool,
+) -> Arc<TrueTypeFont> {
+    let mut face: Option<Arc<TrueTypeFont>> = None;
+    if let Some(def) = fonts.get(&number) {
+        face = TrueTypeFont::find(&def.name, bold, italic);
+    } else if let Some(def) = fonts.get(&default_font_number) {
+        face = TrueTypeFont::find(&def.name, bold, italic);
+    }
+    face.unwrap_or_else(|| default.clone())
 }
 
 impl FontSet {
@@ -1127,10 +1178,36 @@ impl FontSet {
             fallbacks.push(default.clone());
         }
         let symbol_face = TrueTypeFont::find("SimSun", false, false);
+
+        let fonts = doc.fonts.clone();
+        let default_font_number = doc.default_font_number;
+        let mut used_keys: HashSet<(i32, bool, bool)> = HashSet::new();
+        used_keys.insert((default_font_number, false, false));
+        used_keys.insert((0, false, false));
+        for section in &doc.sections {
+            collect_blocks_font_keys(&section.header, &mut used_keys);
+            collect_blocks_font_keys(&section.footer, &mut used_keys);
+            collect_blocks_font_keys(&section.body, &mut used_keys);
+        }
+        let mut preloaded = HashMap::with_capacity(used_keys.len());
+        for key in used_keys {
+            let resolved = resolve_font_face(
+                &fonts,
+                default_font_number,
+                &default,
+                key.0,
+                key.1,
+                key.2,
+            );
+            preloaded.insert(key, resolved);
+        }
+
         Ok(Self {
-            doc: doc.clone(),
+            fonts,
+            default_font_number,
             default,
-            faces: std::cell::RefCell::new(HashMap::new()),
+            preloaded,
+            extra: RwLock::new(HashMap::new()),
             fallbacks,
             symbol_face,
         })
@@ -1142,17 +1219,25 @@ impl FontSet {
 
     pub fn for_font(&self, number: i32, bold: bool, italic: bool) -> Arc<TrueTypeFont> {
         let key = (number, bold, italic);
-        if let Some(cached) = self.faces.borrow().get(&key) {
+        if let Some(cached) = self.preloaded.get(&key) {
             return cached.clone();
         }
-        let mut face: Option<Arc<TrueTypeFont>> = None;
-        if let Some(def) = self.doc.fonts.get(&number) {
-            face = TrueTypeFont::find(&def.name, bold, italic);
-        } else if let Some(def) = self.doc.fonts.get(&self.doc.default_font_number) {
-            face = TrueTypeFont::find(&def.name, bold, italic);
+        if let Ok(cache) = self.extra.read() {
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
         }
-        let resolved = face.unwrap_or_else(|| self.default.clone());
-        self.faces.borrow_mut().insert(key, resolved.clone());
+        let resolved = resolve_font_face(
+            &self.fonts,
+            self.default_font_number,
+            &self.default,
+            number,
+            bold,
+            italic,
+        );
+        if let Ok(mut cache) = self.extra.write() {
+            cache.insert(key, resolved.clone());
+        }
         resolved
     }
 

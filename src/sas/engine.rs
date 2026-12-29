@@ -62,20 +62,13 @@ pub struct DatasetPayload {
     pub rows: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ConnectionConfig {
     pub host: String,
     pub protocol: i32,
     pub port: i32,
     pub user: String,
     pub password: String,
-    pub use_metadata: bool,
-    pub logical_name: String,
-    pub use_iwa: bool,
-    pub security_package: String,
-    pub security_package_list: String,
-    pub encryption_algorithm: String,
-    pub encryption_level: i32,
 }
 
 impl ConnectionConfig {
@@ -85,11 +78,6 @@ impl ConnectionConfig {
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-        };
-        let env_bool = |key: &str| {
-            env_var(key).is_some_and(|v| {
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            })
         };
         Self {
             host: env_var("SASIDE_SAS_HOST").unwrap_or_else(|| "localhost".to_string()),
@@ -101,84 +89,15 @@ impl ConnectionConfig {
                 .unwrap_or(0),
             user: env_var("SASIDE_SAS_USER").unwrap_or_default(),
             password: env_var("SASIDE_SAS_PASSWORD").unwrap_or_default(),
-            use_metadata: env_bool("SASIDE_SAS_METADATA"),
-            logical_name: env_var("SASIDE_SAS_LOGICAL_NAME").unwrap_or_default(),
-            use_iwa: env_bool("SASIDE_SAS_IWA"),
-            security_package: env_var("SASIDE_SAS_SECURITY_PACKAGE").unwrap_or_default(),
-            security_package_list: env_var("SASIDE_SAS_SECURITY_PACKAGE_LIST").unwrap_or_default(),
-            encryption_algorithm: env_var("SASIDE_SAS_ENCRYPTION_ALGORITHM").unwrap_or_default(),
-            encryption_level: env_var("SASIDE_SAS_ENCRYPTION_LEVEL")
-                .and_then(|v| v.parse::<i32>().ok())
-                .unwrap_or(0)
-                .clamp(0, 2),
         }
     }
 
-    #[allow(dead_code)]
     pub fn iom(host: String, port: i32, user: String, password: String) -> Self {
-        Self {
-            host: host.trim().to_string(),
-            protocol: 2,
-            port,
-            user,
-            password,
-            use_metadata: false,
-            logical_name: String::new(),
-            use_iwa: false,
-            security_package: String::new(),
-            security_package_list: String::new(),
-            encryption_algorithm: String::new(),
-            encryption_level: 0,
-        }
-    }
-
-    pub fn from_iom_config(cfg: &crate::iom_config::IomConfig) -> Self {
-        let use_metadata = cfg.mode == crate::iom_config::IomConnectionMode::Metadata;
-        let protocol = if cfg.use_ssl { 3 } else { 2 };
-        let encryption_algorithm = cfg.encryption_algorithm.trim().to_string();
-        let encryption_level = if cfg.encryption_level > 0 {
-            i32::from(cfg.encryption_level.min(2))
-        } else if !encryption_algorithm.is_empty() {
-            2
-        } else {
-            0
-        };
-        let mut security_package = cfg.security_package.trim().to_string();
-        let mut security_package_list = cfg.security_package_list.trim().to_string();
-        if cfg.use_iwa {
-            if security_package.is_empty() {
-                security_package = "Negotiate".to_string();
-            }
-            if security_package_list.is_empty() {
-                security_package_list = "Kerberos,NTLM".to_string();
-            }
-        }
-        Self {
-            host: cfg.host.trim().to_string(),
-            protocol,
-            port: i32::from(cfg.port),
-            user: if cfg.use_iwa {
-                String::new()
-            } else {
-                cfg.user.trim().to_string()
-            },
-            password: if cfg.use_iwa {
-                String::new()
-            } else {
-                cfg.password()
-            },
-            use_metadata,
-            logical_name: cfg.logical_name.trim().to_string(),
-            use_iwa: cfg.use_iwa,
-            security_package,
-            security_package_list,
-            encryption_algorithm,
-            encryption_level,
-        }
+        Self { host: host.trim().to_string(), protocol: 2, port, user, password }
     }
 
     pub fn is_local_default(&self) -> bool {
-        self.host == "localhost" && self.protocol == 0 && self.port == 0 && !self.use_metadata
+        self.host == "localhost" && self.protocol == 0 && self.port == 0
     }
 }
 
@@ -802,337 +721,53 @@ fn ensure_workspace(ws: &mut Option<Workspace>, config: &ConnectionConfig) -> Re
     Ok(())
 }
 
-const METADATA_SERVER_CLASS_ID: &str = "2887E7D7-4780-11D4-879F-00C04F38F0DB";
-const WORKSPACE_SERVER_CLASS_ID: &str = "440196D4-90F0-11D0-9F41-00A024BB830C";
-
 fn workspace_info(config: &ConnectionConfig) -> String {
     if config.is_local_default() {
-        return "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string();
-    }
-    let mut tags = Vec::new();
-    if config.use_iwa {
-        tags.push("IWA".to_string());
-    }
-    if config.encryption_level > 0 && !config.encryption_algorithm.is_empty() {
-        tags.push(config.encryption_algorithm.clone());
-    }
-    let suffix = if tags.is_empty() {
-        String::new()
-    } else {
-        format!(", {}", tags.join("/"))
-    };
-    if config.use_metadata {
-        let logical = if config.logical_name.trim().is_empty() {
-            "默认工作区"
-        } else {
-            config.logical_name.trim()
-        };
-        format!(
-            "SAS 9.4 工作区已连接（Metadata {}:{} / {}{suffix}）",
-            config.host, config.port, logical
-        )
-    } else if config.protocol == 2 || config.protocol == 3 {
-        let proto = if config.protocol == 3 { "IOM-SSL" } else { "IOM" };
-        format!(
-            "SAS 9.4 工作区已连接（{proto} {}:{}{suffix}）",
-            config.host, config.port
-        )
+        "SAS 9.4 本地工作区已连接（COM 对象管理器）".to_string()
+    } else if config.protocol == 2 {
+        format!("SAS 9.4 工作区已连接（IOM {}:{}）", config.host, config.port)
     } else {
         format!("SAS 9.4 工作区已连接（{}）", config.host)
     }
 }
 
-fn apply_server_def_security(server_def: &IDispatch, config: &ConnectionConfig) -> Result<(), String> {
-    com::put_property(server_def, "MachineDNSName", Var::bstr(&config.host))?;
-    com::put_property(server_def, "Protocol", Var::i4(config.protocol))?;
-    com::put_property(server_def, "Port", Var::i4(config.port))?;
+fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
+    let host = &config.host;
+    let protocol = config.protocol;
+    let port = config.port;
+    let user = &config.user;
+    let password = &config.password;
 
-    let sec_pkg = if config.use_iwa && config.security_package.trim().is_empty() {
-        "Negotiate"
-    } else {
-        config.security_package.trim()
-    };
-    if !sec_pkg.is_empty() {
-        com::put_property(server_def, "BridgeSecurityPackage", Var::bstr(sec_pkg))?;
-    }
-    let sec_list = if config.use_iwa && config.security_package_list.trim().is_empty() {
-        "Kerberos,NTLM"
-    } else {
-        config.security_package_list.trim()
-    };
-    if !sec_list.is_empty() {
-        com::put_property(server_def, "BridgeSecurityPackageList", Var::bstr(sec_list))?;
-    }
-    let enc_alg = config.encryption_algorithm.trim();
-    if !enc_alg.is_empty() {
-        com::put_property(server_def, "BridgeEncryptionAlgorithm", Var::bstr(enc_alg))?;
-    }
-    let enc_level = if config.encryption_level > 0 {
-        config.encryption_level.clamp(1, 2)
-    } else if !enc_alg.is_empty() {
-        2
-    } else {
-        0
-    };
-    if enc_level > 0 {
-        com::put_property(server_def, "BridgeEncryptionLevel", Var::i4(enc_level))?;
-    }
-    Ok(())
-}
-
-fn is_workspace_def(class_id: &str, prog_id: &str) -> bool {
-    let cid = class_id.trim().trim_matches(|c| c == '{' || c == '}');
-    cid.eq_ignore_ascii_case(WORKSPACE_SERVER_CLASS_ID)
-        || prog_id.to_ascii_lowercase().contains("sas.workspace")
-}
-
-/// 从 Metadata 返回的 `(LogicalName, ClassIdentifier, ProgID)` 列表中解析目标工作区逻辑名。
-fn resolve_workspace_logical_name(
-    requested: &str,
-    defs: &[(String, String, String)],
-) -> Result<String, String> {
-    let ws_defs: Vec<&(String, String, String)> = defs
-        .iter()
-        .filter(|(_, cid, pid)| is_workspace_def(cid, pid))
-        .collect();
-    let pool: Vec<&(String, String, String)> = if !ws_defs.is_empty() {
-        ws_defs
-    } else {
-        defs.iter().collect()
-    };
-    if pool.is_empty() {
-        return Err("Metadata 服务器未返回可用的工作区服务器定义".to_string());
-    }
-
-    let req = requested.trim();
-    if req.is_empty() {
-        return Ok(pool[0].0.clone());
-    }
-    let req_lower = req.to_ascii_lowercase();
-    let prefix_lower = format!("{req_lower} - ");
-
-    if let Some((name, _, _)) = pool.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(req)) {
-        return Ok(name.clone());
-    }
-    if let Some((name, _, _)) = pool
-        .iter()
-        .find(|(n, _, _)| n.to_ascii_lowercase().starts_with(&prefix_lower))
-    {
-        return Ok(name.clone());
-    }
-    if let Some((name, _, _)) = pool
-        .iter()
-        .find(|(n, _, _)| n.to_ascii_lowercase().contains(&req_lower))
-    {
-        return Ok(name.clone());
-    }
-
-    let available = pool
-        .iter()
-        .map(|(n, _, _)| n.as_str())
-        .collect::<Vec<_>>()
-        .join("、");
-    Err(format!(
-        "在 Metadata 服务器中未找到逻辑工作区服务器“{req}”。可用服务器：{available}"
-    ))
-}
-
-fn decorate_connect_error(mut err: String, config: &ConnectionConfig) -> String {
-    if err.contains("0x80010108")
-        && (!config.use_iwa || config.encryption_level == 0 || !config.use_metadata)
-    {
-        err.push_str(
-            "\n提示：0x80010108 通常表示加密算法/安全包不匹配或需改用 Metadata Server（8561）连接。",
-        );
-    }
-    err
-}
-
-fn create_workspace_via_metadata(config: &ConnectionConfig) -> Result<IDispatch, String> {
-    let conn = format!(
-        "Metadata={}:{}, 协议={}, 逻辑名={}",
-        config.host,
-        config.port,
-        config.protocol,
-        if config.logical_name.trim().is_empty() {
-            "<自动>"
-        } else {
-            config.logical_name.trim()
-        }
-    );
-    let factory = com::create_dispatch("SASObjectManager.ObjectFactoryMulti2")?;
-    let omr_def = com::create_dispatch("SASObjectManager.ServerDef")?;
-    apply_server_def_security(&omr_def, config)?;
-    com::put_property(
-        &omr_def,
-        "ClassIdentifier",
-        Var::bstr(METADATA_SERVER_CLASS_ID),
-    )?;
-
-    let (login_user, login_pass) = if config.use_iwa {
-        ("", "")
-    } else {
-        (config.user.as_str(), config.password.as_str())
-    };
-    let omr_var = com::call_method(
+    let factory = com::create_dispatch("SASObjectManager.ObjectFactory")?;
+    let server_def = com::create_dispatch("SASObjectManager.ServerDef")?;
+    com::put_property(&server_def, "MachineDNSName", Var::bstr(host))?;
+    com::put_property(&server_def, "Protocol", Var::i4(protocol))?;
+    com::put_property(&server_def, "Port", Var::i4(port))?;
+    let conn = format!("主机={host}, 协议={protocol}, 端口={port}");
+    let ws_var = com::call_method(
         &factory,
-        "CreateOMRConnection",
+        "CreateObjectByServer",
         &[
-            Var::dispatch(&omr_def),
-            Var::bstr(login_user),
-            Var::bstr(login_pass),
+            Var::bstr("SASIDE"),
+            Var::boolean(true),
+            Var::dispatch(&server_def),
+            Var::bstr(user),
+            Var::bstr(password),
         ],
     )
-    .map_err(|e| decorate_connect_error(format!("{e} [{conn}]"), config))?;
-    let p_iomi = omr_var.as_unknown()?;
-
-    // best-effort 绑定仓库以读取逻辑工作区服务器定义
-    let _ = com::call_method(&factory, "SetRepository", &[Var::unknown(&p_iomi)]);
-    let mut defs: Vec<(String, String, String)> = Vec::new();
-    if let Ok(logical_defs) = com::get_property(&factory, "LogicalNameDefs")
-        .and_then(|v| v.as_dispatch())
-        && let Ok(items) = com::enum_dispatches(&logical_defs)
-    {
-        for item in items {
-            let name = com::get_property(&item, "LogicalName")
-                .ok()
-                .and_then(|v| v.as_bstr())
-                .unwrap_or_default();
-            if name.trim().is_empty() {
-                continue;
-            }
-            let cid = com::get_property(&item, "ClassIdentifier")
-                .ok()
-                .and_then(|v| v.as_bstr())
-                .unwrap_or_default();
-            let pid = com::get_property(&item, "ProgID")
-                .ok()
-                .and_then(|v| v.as_bstr())
-                .unwrap_or_default();
-            defs.push((name.trim().to_string(), cid, pid));
-        }
-    }
-
-    let candidates: Vec<String> = if !defs.is_empty() {
-        vec![resolve_workspace_logical_name(&config.logical_name, &defs)?]
-    } else {
-        let req = config.logical_name.trim();
-        if req.is_empty() {
-            return Err(format!(
-                "未能从 Metadata 服务器枚举逻辑服务器列表，请填写逻辑服务器名（如 SASApp）[{conn}]"
-            ));
-        }
-        let mut list = vec![req.to_string()];
-        if !req.to_ascii_lowercase().contains("workspace") {
-            list.push(format!("{req} - Logical Workspace Server"));
-        }
-        list
-    };
-
-    let mut last_err = String::new();
-    for resolved_name in candidates {
-        let ws_res = if config.use_iwa || login_user.is_empty() {
-            com::call_method(
-                &factory,
-                "CreateObjectByOMR",
-                &[
-                    Var::bstr("SASIDE"),
-                    Var::boolean(true),
-                    Var::unknown(&p_iomi),
-                    Var::bstr(&resolved_name),
-                    Var::bstr(""),
-                ],
+    .map_err(|e| {
+        if config.is_local_default() {
+            format!(
+                "{e} [{conn}]。\n请确认本机已安装并授权与当前 64 位程序匹配的 SAS 9.4 本地工作区提供程序；\
+                 若 SAS EG 连接的是远程工作区服务器，可打开“运行 → SAS IOM 连接配置…”填写地址、端口、用户名和密码，\
+                 或设置环境变量 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / \
+                 SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
             )
         } else {
-            let login_def = com::create_dispatch("SASObjectManager.LoginDef")?;
-            com::put_property(&login_def, "LoginName", Var::bstr(login_user))?;
-            com::put_property(&login_def, "Password", Var::bstr(login_pass))?;
-            match com::call_method(
-                &factory,
-                "CreateObjectByLogicalNameAndLogins",
-                &[
-                    Var::bstr("SASIDE"),
-                    Var::boolean(true),
-                    Var::unknown(&p_iomi),
-                    Var::bstr(&resolved_name),
-                    Var::dispatch(&login_def),
-                    Var::dispatch(&login_def),
-                    Var::bstr(""),
-                ],
-            ) {
-                Ok(v) => Ok(v),
-                Err(_) => {
-                    let _ = com::call_method(
-                        &factory,
-                        "SetOMRLoginDef",
-                        &[Var::dispatch(&login_def)],
-                    );
-                    com::call_method(
-                        &factory,
-                        "CreateObjectByOMR",
-                        &[
-                            Var::bstr("SASIDE"),
-                            Var::boolean(true),
-                            Var::unknown(&p_iomi),
-                            Var::bstr(&resolved_name),
-                            Var::bstr(""),
-                        ],
-                    )
-                }
-            }
-        };
-        match ws_res {
-            Ok(ws_var) => return ws_var.as_dispatch(),
-            Err(e) => {
-                last_err = format!("{e} [逻辑服务器={resolved_name}, {conn}]");
-            }
+            format!("{e} [{conn}]")
         }
-    }
-    Err(decorate_connect_error(last_err, config))
-}
-
-fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
-    let workspace = if config.use_metadata {
-        create_workspace_via_metadata(config)?
-    } else {
-        let host = &config.host;
-        let protocol = config.protocol;
-        let port = config.port;
-        let (login_user, login_pass) = if config.use_iwa {
-            ("", "")
-        } else {
-            (config.user.as_str(), config.password.as_str())
-        };
-
-        let factory = com::create_dispatch("SASObjectManager.ObjectFactory")?;
-        let server_def = com::create_dispatch("SASObjectManager.ServerDef")?;
-        apply_server_def_security(&server_def, config)?;
-        let conn = format!("主机={host}, 协议={protocol}, 端口={port}");
-        let ws_var = com::call_method(
-            &factory,
-            "CreateObjectByServer",
-            &[
-                Var::bstr("SASIDE"),
-                Var::boolean(true),
-                Var::dispatch(&server_def),
-                Var::bstr(login_user),
-                Var::bstr(login_pass),
-            ],
-        )
-        .map_err(|e| {
-            if config.is_local_default() {
-                format!(
-                    "{e} [{conn}]。\n请确认本机已安装并授权与当前 64 位程序匹配的 SAS 9.4 本地工作区提供程序；\
-                     若 SAS EG 连接的是远程工作区服务器，可打开“运行 → SAS IOM 连接配置…”填写地址、端口、用户名和密码，\
-                     或设置环境变量 SASIDE_SAS_HOST / SASIDE_SAS_PROTOCOL=2 / SASIDE_SAS_PORT / \
-                     SASIDE_SAS_USER / SASIDE_SAS_PASSWORD 后重试"
-                )
-            } else {
-                decorate_connect_error(format!("{e} [{conn}]"), config)
-            }
-        })?;
-        ws_var.as_dispatch()?
-    };
+    })?;
+    let workspace = ws_var.as_dispatch()?;
     let language = com::get_property(&workspace, "LanguageService")?.as_dispatch()?;
     let _ = com::put_property(&language, "SuspendOnError", Var::boolean(false));
     let event_sub = com::LanguageEventSubscription::attach(&language).ok();
@@ -3335,7 +2970,6 @@ mod tests {
         let events = engine.events();
         engine.connect(ConnectionConfig {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
         let code = concat!(
@@ -3376,7 +3010,6 @@ mod tests {
         let events = engine.events();
         engine.connect(ConnectionConfig {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(events.recv_blocking().unwrap(), EngineEvent::WorkspaceReady { .. }));
         let run = |code: &str, debug: bool| {
@@ -3453,7 +3086,6 @@ mod tests {
         let next = || events.recv_blocking().unwrap();
         engine.connect(ConnectionConfig {
             host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
-            ..Default::default()
         });
         match next() {
             EngineEvent::WorkspaceReady { .. } => {}
@@ -3545,7 +3177,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3693,7 +3324,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3832,7 +3462,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -3907,7 +3536,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4000,7 +3628,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4150,7 +3777,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4237,7 +3863,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4352,7 +3977,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4442,7 +4066,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4526,7 +4149,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4685,7 +4307,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4751,7 +4372,6 @@ mod tests {
             port: 0,
             user: String::new(),
             password: String::new(),
-            ..Default::default()
         });
         assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
 
@@ -4886,83 +4506,5 @@ mod tests {
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));
-    }
-
-    #[test]
-    fn resolves_metadata_workspace_logical_names() {
-        use super::resolve_workspace_logical_name;
-        let defs = vec![
-            (
-                "SASApp - Stored Process Server".to_string(),
-                "12345678-0000-0000-0000-000000000000".to_string(),
-                "SAS.StoredProcess".to_string(),
-            ),
-            (
-                "SASApp - Logical Workspace Server".to_string(),
-                "{440196D4-90F0-11D0-9F41-00A024BB830C}".to_string(),
-                "SAS.Workspace.1.0".to_string(),
-            ),
-            (
-                "SASGrid - Logical Workspace Server".to_string(),
-                "440196d4-90f0-11d0-9f41-00a024bb830c".to_string(),
-                "".to_string(),
-            ),
-        ];
-        // 前缀匹配
-        assert_eq!(
-            resolve_workspace_logical_name("SASApp", &defs).unwrap(),
-            "SASApp - Logical Workspace Server"
-        );
-        // 留空自动选择第一个 Workspace Server
-        assert_eq!(
-            resolve_workspace_logical_name("", &defs).unwrap(),
-            "SASApp - Logical Workspace Server"
-        );
-        // 精确匹配
-        assert_eq!(
-            resolve_workspace_logical_name("SASGrid - Logical Workspace Server", &defs).unwrap(),
-            "SASGrid - Logical Workspace Server"
-        );
-        // 包含匹配
-        assert_eq!(
-            resolve_workspace_logical_name("grid", &defs).unwrap(),
-            "SASGrid - Logical Workspace Server"
-        );
-        // 未命中列出可用服务器
-        let err = resolve_workspace_logical_name("NoSuchApp", &defs).unwrap_err();
-        assert!(err.contains("SASApp - Logical Workspace Server"));
-        assert!(err.contains("SASGrid - Logical Workspace Server"));
-    }
-
-    #[test]
-    fn connection_config_from_iom_config_maps_security_and_mode() {
-        use super::{ConnectionConfig, workspace_info};
-        let cfg = crate::iom_config::IomConfig::new("meta.example.com", 8561, "ignored", "secret")
-            .unwrap()
-            .with_security_options(
-                crate::iom_config::IomConnectionMode::Metadata,
-                "SASApp",
-                true,
-                false,
-                "",
-                "",
-                "AES",
-                2,
-            );
-        let conn = ConnectionConfig::from_iom_config(&cfg);
-        assert!(conn.use_metadata);
-        assert_eq!(conn.protocol, 2);
-        assert_eq!(conn.port, 8561);
-        assert_eq!(conn.logical_name, "SASApp");
-        assert!(conn.use_iwa);
-        assert!(conn.user.is_empty());
-        assert!(conn.password.is_empty());
-        assert_eq!(conn.security_package, "Negotiate");
-        assert_eq!(conn.security_package_list, "Kerberos,NTLM");
-        assert_eq!(conn.encryption_algorithm, "AES");
-        assert_eq!(conn.encryption_level, 2);
-        assert!(!conn.is_local_default());
-        assert!(workspace_info(&conn).contains("Metadata meta.example.com:8561 / SASApp"));
-        assert!(workspace_info(&conn).contains("IWA/AES"));
     }
 }
