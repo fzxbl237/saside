@@ -95,6 +95,18 @@ impl TableColumnGroup {
     pub fn col_count(&self) -> usize {
         self.default_widths_twips.len()
     }
+
+    /// 默认基准列：优先选择首个宽度 ≥ 0.20in (288 twips) 的列，避免表头前的窄空白占位列导致比例虚高。
+    pub fn default_base_col(&self) -> usize {
+        if let Some(idx) = self.default_widths_twips.iter().position(|&w| w >= 288) {
+            return idx;
+        }
+        self.default_widths_twips
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &w)| w)
+            .map_or(0, |(idx, _)| idx)
+    }
 }
 
 fn clean_cell_text(raw: &str) -> String {
@@ -131,16 +143,13 @@ fn clean_cell_text(raw: &str) -> String {
 fn extract_column_labels(table: &RtfTable, bounds: &[i32]) -> Vec<String> {
     let col_count = bounds.len().saturating_sub(1);
     let mut labels = vec![String::new(); col_count];
-    let mut best_span = vec![usize::MAX; col_count];
+    // 评分键越小越优：(跨列数 span, 是否表头/带横线 0|1, 行序号 row_idx)
+    let mut best_score = vec![(usize::MAX, u8::MAX, usize::MAX); col_count];
 
-    let header_rows: Vec<_> = table.rows.iter().take_while(|r| r.header).collect();
-    let candidates: Vec<_> = if !header_rows.is_empty() {
-        header_rows
-    } else {
-        table.rows.iter().take(2).collect()
-    };
+    let leading_headers = table.rows.iter().take_while(|r| r.header).count();
+    let max_scan = table.rows.len().min(leading_headers.max(15));
 
-    for row in candidates {
+    for (row_idx, row) in table.rows.iter().enumerate().take(max_scan) {
         let mut left = 0i32;
         for cell in &row.cells {
             let right = cell.right_twips;
@@ -163,9 +172,14 @@ fn extract_column_labels(table: &RtfTable, bounds: &[i32]) -> Vec<String> {
                     }
                     let text = clean_cell_text(&raw);
                     if !text.is_empty() {
+                        let is_header_or_ruled = row.header
+                            || row.border.set
+                            || cell.border_bottom.set
+                            || cell.border_top.set;
+                        let score = (span, if is_header_or_ruled { 0u8 } else { 1u8 }, row_idx);
                         for col in li..ri.min(col_count) {
-                            if span <= best_span[col] {
-                                best_span[col] = span;
+                            if score < best_score[col] {
+                                best_score[col] = score;
                                 labels[col] = text.clone();
                             }
                         }
@@ -719,5 +733,31 @@ mod tests {
         assert!(parse_column_input("abc", &widths, &mins, 0, 1, WidthUnit::Inches).is_err());
         assert!(parse_column_input("-1", &widths, &mins, 0, 1, WidthUnit::Inches).is_err());
         assert!(parse_column_input("2", &widths, &mins, 0, 0, WidthUnit::Ratio).is_err());
+    }
+
+    #[test]
+    fn extract_column_labels_prefers_ruled_single_span_headers_over_title_row() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}}",
+            r"\paperw12240\paperh15840\margl720\margr720\margt720\margb720",
+            // Row 0: sliver col (40 twips) + spanning title (cols 1..2) + page info (col 3)
+            r"\trowd\cellx40\cellx7240\cellx10840\pard\intbl\fs18 \cell\pard\intbl Sponsor Name\cell\pard\intbl Page 1 of 387\cell\row",
+            // Row 1: ruled single-span column headers
+            r"\trowd\clbrdrb\brdrs\brdrw15\cellx40\clbrdrb\brdrs\brdrw15\cellx3640\clbrdrb\brdrs\brdrw15\cellx7240\clbrdrb\brdrs\brdrw15\cellx10840",
+            r"\pard\intbl\fs18 \cell\pard\intbl USUBJID\cell\pard\intbl AEDECOD\cell\pard\intbl AESEV\cell\row",
+            // Row 2: data row
+            r"\trowd\cellx40\cellx3640\cellx7240\cellx10840\pard\intbl\fs18 \cell\pard\intbl 001\cell\pard\intbl Headache\cell\pard\intbl Mild\cell\row",
+            r"}"
+        );
+        let doc = super::super::parser::RtfParser::new(rtf.as_bytes()).parse();
+        let groups = extract_table_column_groups(&doc);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.col_count(), 4);
+        assert_eq!(g.column_labels[1], "USUBJID");
+        assert_eq!(g.column_labels[2], "AEDECOD");
+        assert_eq!(g.column_labels[3], "AESEV");
+        // Skip the 40-twip sliver column at index 0.
+        assert_eq!(g.default_base_col(), 1);
     }
 }

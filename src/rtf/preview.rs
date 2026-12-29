@@ -190,6 +190,107 @@ fn find_active_table_in_section<'a>(
     None
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct LinePaintRun {
+    start_x: f64,
+    text: String,
+    family: String,
+    draw_size: f64,
+    raise: f64,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    color_index: i32,
+}
+
+fn collect_line_paint_runs(line: &LayoutLine) -> Vec<LinePaintRun> {
+    let mut runs = Vec::new();
+    let mut cursor_x = line.x;
+    let mut i = 0usize;
+    while i < line.glyphs.len() {
+        let g0 = &line.glyphs[i];
+        let cp0 = if g0.draw_code_point != 0 {
+            g0.draw_code_point
+        } else {
+            g0.code_point
+        };
+        if g0.skip_draw || g0.is_terminator || cp0 == 0 || matches!(cp0, 0x09 | 0x0A | 0x0D) {
+            cursor_x += g0.width;
+            i += 1;
+            continue;
+        }
+        let start_x = cursor_x;
+        let draw_size = if g0.draw_size > 0.0 {
+            g0.draw_size
+        } else {
+            g0.style.font_size
+        };
+        let size_key = (draw_size * 100.0).round() as i32;
+        let raise_key = (g0.raise * 100.0).round() as i32;
+        let color_index = g0.style.color_index;
+        let bold = g0.style.bold;
+        let italic = g0.style.italic;
+        let underline = g0.style.underline;
+        let family = if g0.font.family.is_empty() {
+            "Times New Roman"
+        } else {
+            g0.font.family.as_str()
+        };
+
+        let mut text = String::new();
+        while i < line.glyphs.len() {
+            let g = &line.glyphs[i];
+            let cp = if g.draw_code_point != 0 {
+                g.draw_code_point
+            } else {
+                g.code_point
+            };
+            if g.skip_draw || g.is_terminator || cp == 0 || matches!(cp, 0x09 | 0x0A | 0x0D) {
+                break;
+            }
+            let g_size = if g.draw_size > 0.0 {
+                g.draw_size
+            } else {
+                g.style.font_size
+            };
+            let g_family = if g.font.family.is_empty() {
+                "Times New Roman"
+            } else {
+                g.font.family.as_str()
+            };
+            if g_family != family
+                || g.style.bold != bold
+                || g.style.italic != italic
+                || g.style.underline != underline
+                || g.style.color_index != color_index
+                || (g_size * 100.0).round() as i32 != size_key
+                || (g.raise * 100.0).round() as i32 != raise_key
+            {
+                break;
+            }
+            if let Some(ch) = char::from_u32(cp) {
+                text.push(ch);
+            }
+            cursor_x += g.width;
+            i += 1;
+        }
+        if !text.is_empty() {
+            runs.push(LinePaintRun {
+                start_x,
+                text,
+                family: family.to_string(),
+                draw_size,
+                raise: g0.raise,
+                bold,
+                italic,
+                underline,
+                color_index,
+            });
+        }
+    }
+    runs
+}
+
 impl RtfPreviewView {
     pub fn new(
         source_path: PathBuf,
@@ -310,7 +411,11 @@ impl RtfPreviewView {
                         this.fonts = Some(data.fonts);
                         this.groups = data.groups;
                         this.active_group = 0;
-                        this.base_col = 0;
+                        this.base_col = this
+                            .groups
+                            .first()
+                            .map(TableColumnGroup::default_base_col)
+                            .unwrap_or(0);
                         this.widths_twips = this
                             .groups
                             .first()
@@ -537,7 +642,7 @@ impl RtfPreviewView {
             return;
         }
         self.active_group = next_idx;
-        self.base_col = 0;
+        self.base_col = self.groups[next_idx].default_base_col();
         self.editing_col = None;
         self.col_error = None;
         let defaults = self.groups[next_idx].default_widths_twips.clone();
@@ -739,90 +844,26 @@ impl RtfPreviewView {
                 window.paint_quad(outline(b, rgba(0x94A3B8FF), BorderStyle::Solid));
             }
 
-            // 5. 文本行（严格按自研排版引擎给出的坐标绘制，禁止二次折行）
+            // 5. 文本行（严格按自研排版引擎给出的坐标与基线绘制，禁止二次折行）
             let paint_line_exact = |line: &LayoutLine, window: &mut Window, cx: &mut App| {
                 if line.glyphs.is_empty() {
                     return;
                 }
-                let mut cursor_x = line.x;
-                let mut i = 0usize;
-                while i < line.glyphs.len() {
-                    let g0 = &line.glyphs[i];
-                    if g0.skip_draw {
-                        cursor_x += g0.width;
-                        i += 1;
-                        continue;
-                    }
-                    let start_x = cursor_x;
-                    let draw_size = if g0.draw_size > 0.0 {
-                        g0.draw_size
-                    } else {
-                        g0.style.font_size
-                    };
-                    let size_key = (draw_size * 100.0).round() as i32;
-                    let raise_key = (g0.raise * 100.0).round() as i32;
-                    let color_idx = g0.style.color_index;
-                    let bold = g0.style.bold;
-                    let italic = g0.style.italic;
-                    let underline = g0.style.underline;
-                    let family = if g0.font.family.is_empty() {
-                        "Times New Roman"
-                    } else {
-                        g0.font.family.as_str()
-                    };
-
-                    let mut text = String::new();
-                    while i < line.glyphs.len() {
-                        let g = &line.glyphs[i];
-                        if g.skip_draw {
-                            break;
-                        }
-                        let g_size = if g.draw_size > 0.0 {
-                            g.draw_size
-                        } else {
-                            g.style.font_size
-                        };
-                        let g_family = if g.font.family.is_empty() {
-                            "Times New Roman"
-                        } else {
-                            g.font.family.as_str()
-                        };
-                        if g_family != family
-                            || g.style.bold != bold
-                            || g.style.italic != italic
-                            || g.style.underline != underline
-                            || g.style.color_index != color_idx
-                            || (g_size * 100.0).round() as i32 != size_key
-                            || (g.raise * 100.0).round() as i32 != raise_key
-                        {
-                            break;
-                        }
-                        let cp = g.draw_code_point;
-                        if cp == 0x09 || cp == 0x0A || cp == 0x0D {
-                            text.push(' ');
-                        } else if let Some(ch) = char::from_u32(cp) {
-                            text.push(ch);
-                        }
-                        cursor_x += g.width;
-                        i += 1;
-                    }
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let color = run_color_from_int(color_idx, doc);
-                    let font_size_px = px((draw_size as f32 * scale).max(4.0));
+                for paint_run in collect_line_paint_runs(line) {
+                    let color = run_color_from_int(paint_run.color_index, doc);
+                    let font_size_px = px((paint_run.draw_size as f32 * scale).max(4.0));
                     let run = TextRun {
-                        len: text.len(),
+                        len: paint_run.text.len(),
                         font: Font {
-                            family: family.to_string().into(),
+                            family: paint_run.family.into(),
                             features: FontFeatures::default(),
                             fallbacks: None,
-                            weight: if bold { FontWeight::BOLD } else { FontWeight::NORMAL },
-                            style: if italic { FontStyle::Italic } else { FontStyle::Normal },
+                            weight: if paint_run.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+                            style: if paint_run.italic { FontStyle::Italic } else { FontStyle::Normal },
                         },
                         color,
                         background_color: None,
-                        underline: underline.then_some(UnderlineStyle {
+                        underline: paint_run.underline.then_some(UnderlineStyle {
                             thickness: px((0.6 * scale).max(1.0)),
                             color: Some(color),
                             wavy: false,
@@ -831,12 +872,12 @@ impl RtfPreviewView {
                     };
                     let shaped = window
                         .text_system()
-                        .shape_line(text.into(), font_size_px, &[run], None);
+                        .shape_line(paint_run.text.into(), font_size_px, &[run], None);
+                    let lh = (shaped.ascent + shaped.descent).max(px(1.0));
                     let origin = point(
-                        px0 + px(start_x as f32 * scale),
-                        py0 + px((line.y - g0.raise) as f32 * scale),
+                        px0 + px(paint_run.start_x as f32 * scale),
+                        py0 + px((line.baseline - paint_run.raise) as f32 * scale) - shaped.ascent,
                     );
-                    let lh = px((line.height as f32 * scale).max(1.0));
                     let _ = shaped.paint(origin, lh, TextAlign::Left, None, window, cx);
                 }
             };
@@ -1994,5 +2035,38 @@ impl Render for RtfPreviewView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FontSet, RtfParser, collect_line_paint_runs, layout_single_section};
+
+    #[test]
+    fn collect_line_paint_runs_extracts_real_ascii_cjk_and_tab_positions() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\deff0{\fonttbl{\f0 Times New Roman;}{\f1 SimSun;}}",
+            r"\paperw12240\paperh15840\margl720\margr720\margt720\margb720",
+            r"\pard\tx2880\f0\fs20 Subject ID\tab\f1\u19981?\u33391?\u20107?\u20214?\par",
+            r"}"
+        );
+        let doc = RtfParser::new(rtf.as_bytes()).parse();
+        let fonts = FontSet::load(&doc).unwrap();
+        let pages = layout_single_section(&doc, &fonts, 0, None, 1);
+        assert!(!pages[0].lines.is_empty());
+        let runs = collect_line_paint_runs(&pages[0].lines[0]);
+        assert!(runs.len() >= 2, "expected separate runs across tab, got {runs:?}");
+        for r in &runs {
+            assert!(!r.text.contains('\0'), "run contains NUL char: {r:?}");
+        }
+        let combined: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(combined.contains("Subject ID"), "combined={combined:?}");
+        assert!(combined.contains("不良事件"), "combined={combined:?}");
+        let en_idx = runs.iter().position(|r| r.text.contains("Subject")).unwrap();
+        let zh_idx = runs.iter().position(|r| r.text.contains("不良事件")).unwrap();
+        assert!(
+            runs[zh_idx].start_x > runs[en_idx].start_x + 40.0,
+            "expected tab advance between runs: {runs:?}"
+        );
     }
 }
