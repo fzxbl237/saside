@@ -684,6 +684,7 @@ impl DropSide {
 
 enum OpenPathLoadError {
     Directory,
+    UnsupportedByEditor(String),
     Io(String),
 }
 
@@ -3041,6 +3042,55 @@ fn is_rtf_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rtf"))
 }
 
+fn prefers_default_app_in_explorer(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rtf"
+            | "xlsx"
+            | "xls"
+            | "xlsm"
+            | "xlsb"
+            | "xltx"
+            | "xltm"
+            | "docx"
+            | "doc"
+            | "docm"
+            | "dotx"
+            | "pptx"
+            | "ppt"
+            | "pptm"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "gz"
+            | "tar"
+            | "exe"
+            | "msi"
+            | "dll"
+            | "sas7bdat"
+            | "sas7bcat"
+            | "xpt"
+            | "mp4"
+            | "mp3"
+            | "wav"
+            | "avi"
+            | "mov"
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileKind {
     Folder { expanded: bool },
@@ -3284,7 +3334,12 @@ impl FileTree {
             if let FileKind::Folder { expanded: open } = &mut row.kind {
                 let is_expanded = !expanded_keys.is_empty()
                     && expanded_keys.contains(&path_key(&row.path.to_string_lossy()));
-                if is_expanded || reveal.is_some_and(|p| p != row.path && p.starts_with(&row.path)) {
+                if is_expanded
+                    || reveal.is_some_and(|p| {
+                        path_key(&p.to_string_lossy()) != path_key(&row.path.to_string_lossy())
+                            && crate::explorer_ops::path_is_same_or_descendant(p, &row.path)
+                    })
+                {
                     *open = true;
                     pending.extend(Self::children(&row.path, row.depth + 1).into_iter().rev());
                 }
@@ -3315,24 +3370,44 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn read_editor_text(path: &Path) -> std::io::Result<String> {
-    use std::io::{Error, Read};
+fn read_editor_text_checked(path: &Path) -> Result<String, OpenPathLoadError> {
+    use std::io::Read;
     const LIMIT: u64 = 16 * 1024 * 1024;
-    let file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > LIMIT {
-        return Err(Error::other("仅支持打开不超过 16 MiB 的文本文件"));
+    let file = std::fs::File::open(path).map_err(|e| OpenPathLoadError::Io(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| OpenPathLoadError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(OpenPathLoadError::Io("不是普通文件".into()));
+    }
+    if meta.len() > LIMIT {
+        return Err(OpenPathLoadError::UnsupportedByEditor(
+            "仅支持打开不超过 16 MiB 的文本文件".into(),
+        ));
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| OpenPathLoadError::Io(e.to_string()))?;
     if bytes.len() as u64 > LIMIT || bytes.contains(&0) {
-        return Err(Error::other("文件过大或包含二进制数据"));
+        return Err(OpenPathLoadError::UnsupportedByEditor(
+            "文件过大或包含二进制数据".into(),
+        ));
     }
     match String::from_utf8(bytes) {
         Ok(text) => Ok(text),
         Err(err) if is_sas_path(path) => Ok(crate::macro_nav::decode_sas_bytes(err.as_bytes())),
-        Err(_) => Err(Error::other("不是有效的 UTF-8 文本")),
+        Err(_) => Err(OpenPathLoadError::UnsupportedByEditor(
+            "不是有效的 UTF-8 文本".into(),
+        )),
     }
+}
+
+fn read_editor_text(path: &Path) -> std::io::Result<String> {
+    read_editor_text_checked(path).map_err(|err| match err {
+        OpenPathLoadError::Directory => std::io::Error::other("不是普通文件"),
+        OpenPathLoadError::UnsupportedByEditor(msg) | OpenPathLoadError::Io(msg) => {
+            std::io::Error::other(msg)
+        }
+    })
 }
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -4460,28 +4535,51 @@ impl IdeApp {
             EngineEvent::LibrariesReset {
                 libraries,
                 notice,
-                ..
+                reconnected,
             } => {
                 self.resetting_libraries = false;
                 self.refreshing_libraries = false;
                 self.cached_libs.clear();
                 self.sasfile_pins.clear();
                 self.fast_cache_busy = false;
-                let ok = libraries.is_ok();
-                self.apply_libraries(libraries, cx);
-                match notice {
-                    Ok(msg) => {
-                        self.status_detail = msg.clone();
-                        self.push_log_lines(LogKind::Note, &format!("NOTE: [SASIDE] {msg}"));
+                if reconnected {
+                    if self.status != EngineStatus::Running {
+                        self.status = EngineStatus::Ready;
                     }
-                    Err(e) => {
-                        self.status_detail = e.clone();
-                        self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {e}"));
+                    let ok = libraries.is_ok();
+                    self.apply_libraries(libraries, cx);
+                    match notice {
+                        Ok(msg) => {
+                            self.status_detail = msg.clone();
+                            self.push_log_lines(LogKind::Note, &format!("NOTE: [SASIDE] {msg}"));
+                        }
+                        Err(e) => {
+                            self.status_detail = e.clone();
+                            self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {e}"));
+                        }
                     }
-                }
-                if ok && self.auto_preload_catalog {
-                    self.engine.load_completion_catalog(None);
-                    self.engine.query_sasautos();
+                    if self.auto_preload_catalog {
+                        self.engine.query_sasautos();
+                        if self.iom_slow_disk_accel {
+                            self.engine.apply_io_tuning(true);
+                        }
+                        if ok {
+                            self.engine.load_completion_catalog(None);
+                        }
+                    }
+                } else {
+                    self.clear_workspace_data(cx);
+                    if let Ok(mut nav) = self.macro_nav.write() {
+                        nav.clear_iom_sasautos();
+                    }
+                    let err = notice
+                        .err()
+                        .or_else(|| libraries.err())
+                        .unwrap_or_else(|| "重连 SAS 服务器失败".to_string());
+                    self.status = EngineStatus::Failed(err.clone());
+                    self.status_detail = "重连 SAS 服务器失败".to_string();
+                    self.library_error = Some(err.clone());
+                    self.push_error(err);
                 }
             }
             EngineEvent::LibraryMembers { lib, result } => {
@@ -4663,12 +4761,23 @@ impl IdeApp {
 
     fn reset_libraries(&mut self, from_project_switch: bool, cx: &mut Context<Self>) {
         self.clear_libraries_and_datasets(cx);
-        if matches!(self.status, EngineStatus::Ready | EngineStatus::Running) {
+        let can_reset = if from_project_switch {
+            matches!(self.status, EngineStatus::Ready | EngineStatus::Running)
+        } else {
+            matches!(
+                self.status,
+                EngineStatus::Ready | EngineStatus::Running | EngineStatus::Failed(_)
+            )
+        };
+        if can_reset {
             match self.engine.reset_libraries() {
                 Ok(()) => {
                     self.resetting_libraries = true;
+                    if self.status != EngineStatus::Running {
+                        self.status = EngineStatus::Connecting;
+                    }
                     if !from_project_switch {
-                        self.status_detail = "正在重置逻辑库…".into();
+                        self.status_detail = "正在重连 SAS 服务器并重置逻辑库…".into();
                     }
                 }
                 Err(e) => {
@@ -5003,6 +5112,17 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_tab_with_focus(group_id, tab_index, true, window, cx);
+    }
+
+    fn activate_tab_with_focus(
+        &mut self,
+        group_id: u64,
+        tab_index: usize,
+        focus_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(gi) = self.group_index(group_id) else {
             return;
         };
@@ -5012,7 +5132,9 @@ impl IdeApp {
         self.groups[gi].active_tab = tab_index;
         self.active_group_id = group_id;
         self.sync_output_scope_to_active_tab();
-        self.focus_tab_editor(group_id, tab_index, window, cx);
+        if focus_editor {
+            self.focus_tab_editor(group_id, tab_index, window, cx);
+        }
         cx.notify();
     }
 
@@ -5701,6 +5823,21 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.push_tab_with_remote_focus(path, remote_source, title, text, target, true, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tab_with_remote_focus(
+        &mut self,
+        path: Option<PathBuf>,
+        remote_source: Option<String>,
+        title: String,
+        text: &str,
+        target: Option<TabDropTarget>,
+        focus_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let nav_id = self.alloc_id();
         let nav_path = Arc::new(std::sync::RwLock::new(path.clone()));
         let is_sas = path.as_deref().is_none_or(is_sas_path);
@@ -5824,7 +5961,9 @@ impl IdeApp {
             group.tabs.insert(group.active_tab, tab);
         }
         self.sync_output_scope_to_active_tab();
-        editor.update(cx, |state, cx| state.focus(window, cx));
+        if focus_editor {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -5892,6 +6031,41 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_paths_internal(paths, target, fallback_text, after_open, true, false, window, cx);
+    }
+
+    fn open_explorer_file(
+        &mut self,
+        path: PathBuf,
+        focus_editor: bool,
+        fallback_to_default_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_paths_internal(
+            &[path],
+            None,
+            None,
+            None,
+            focus_editor,
+            fallback_to_default_app,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_paths_internal(
+        &mut self,
+        paths: &[PathBuf],
+        target: Option<TabDropTarget>,
+        fallback_text: Option<&'static str>,
+        after_open: Option<Box<dyn FnOnce(&mut Self, &mut Window, &mut Context<Self>)>>,
+        focus_editor: bool,
+        fallback_to_default_app: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             if let Some(action) = after_open {
                 action(self, window, cx);
@@ -5913,9 +6087,9 @@ impl IdeApp {
                         if path.is_dir() {
                             return (path, Err(OpenPathLoadError::Directory));
                         }
-                        match read_editor_text(&path) {
+                        match read_editor_text_checked(&path) {
                             Ok(text) => (path, Ok(text)),
-                            Err(e) => (path, Err(OpenPathLoadError::Io(e.to_string()))),
+                            Err(err) => (path, Err(err)),
                         }
                     })
                     .await;
@@ -5935,7 +6109,7 @@ impl IdeApp {
                             })
                             .map(|ti| (g.id, ti))
                     }) {
-                        this.activate_tab(gid, ti, window, cx);
+                        this.activate_tab_with_focus(gid, ti, focus_editor, window, cx);
                         if let Some(action) = after_open.take() {
                             action(this, window, cx);
                         }
@@ -5949,13 +6123,31 @@ impl IdeApp {
                             ));
                             cx.notify();
                         }
+                        Err(OpenPathLoadError::UnsupportedByEditor(error)) => {
+                            if fallback_to_default_app {
+                                this.explorer_focus.focus(window, cx);
+                                this.open_explorer_with_default_app(&path, cx);
+                            } else {
+                                this.push_error(format!("无法读取 {}: {error}", path.display()));
+                                cx.notify();
+                            }
+                        }
                         Err(OpenPathLoadError::Io(error)) => {
                             this.push_error(format!("无法读取 {}: {error}", path.display()));
                             cx.notify();
                         }
                         Ok(text) => {
                             let title = file_title(&path);
-                            this.push_tab(Some(path), title, &text, target, window, cx);
+                            this.push_tab_with_remote_focus(
+                                Some(path),
+                                None,
+                                title,
+                                &text,
+                                target,
+                                focus_editor,
+                                window,
+                                cx,
+                            );
                             // 首个可读的新文件才创建分屏；其余文件沿用落点，不受中途激活旧标签影响。
                             let group_id = this.active_group_id;
                             target = Some(match target {
@@ -6559,6 +6751,7 @@ impl IdeApp {
         &mut self,
         index: usize,
         mods: Modifiers,
+        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6611,11 +6804,18 @@ impl IdeApp {
         } else {
             tree.selected = [path.clone()].into();
             tree.anchor = Some(path.clone());
-            if is_rtf_path(&path) {
+            if prefers_default_app_in_explorer(&path) {
                 self.explorer_focus.focus(window, cx);
-                self.open_explorer_with_default_app(&path, cx);
+                // 避免双击外部文档时对同一文件重复触发两次默认应用打开。
+                if click_count <= 1 {
+                    self.open_explorer_with_default_app(&path, cx);
+                }
             } else {
-                self.open_path(path, window, cx);
+                let focus_editor = click_count >= 2;
+                if !focus_editor {
+                    self.explorer_focus.focus(window, cx);
+                }
+                self.open_explorer_file(path, focus_editor, click_count <= 1, window, cx);
             }
         }
         cx.notify();
@@ -6767,7 +6967,13 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn set_explorer_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool, cx: &mut Context<Self>) {
+    fn set_explorer_clipboard(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let root_key = path_key(&self.workspace_dir.to_string_lossy());
         let filtered: Vec<PathBuf> = paths
             .into_iter()
@@ -6784,6 +6990,7 @@ impl IdeApp {
         });
         let verb = if cut { "已剪切" } else { "已复制" };
         self.status_detail = format!("{verb} {count} 项");
+        self.explorer_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -6936,10 +7143,17 @@ impl IdeApp {
                             .filter(|row| matches!(row.kind, FileKind::Folder { expanded: true }))
                             .map(|row| row.path.clone())
                             .collect();
-                        if dest_dir != root {
+                        if path_key(&dest_dir.to_string_lossy())
+                            != path_key(&root.to_string_lossy())
+                        {
                             expanded.insert(dest_dir.clone());
                         }
+                        let target_keys: HashSet<String> = moves
+                            .iter()
+                            .map(|(_, p)| path_key(&p.to_string_lossy()))
+                            .collect();
                         let first_target = moves[0].1.clone();
+                        let first_key = path_key(&first_target.to_string_lossy());
                         let count = moves.len();
                         this.explorer.collapsed = false;
                         this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
@@ -6961,24 +7175,34 @@ impl IdeApp {
                                 }
                                 this.explorer.rows = rows;
                                 this.explorer.retain_visible_selection();
-                                this.explorer.focused = Some(first_target.clone());
-                                if let Some(row) =
-                                    this.explorer.rows.iter().find(|r| r.path == first_target)
+                                let matched_files: Vec<PathBuf> = this
+                                    .explorer
+                                    .rows
+                                    .iter()
+                                    .filter(|r| {
+                                        r.kind == FileKind::File
+                                            && target_keys.contains(&path_key(&r.path.to_string_lossy()))
+                                    })
+                                    .map(|r| r.path.clone())
+                                    .collect();
+                                if let Some((i, row)) = this
+                                    .explorer
+                                    .rows
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, r)| path_key(&r.path.to_string_lossy()) == first_key)
                                 {
-                                    if row.kind == FileKind::File {
-                                        this.explorer.selected = [first_target.clone()].into();
-                                        this.explorer.anchor = Some(first_target.clone());
+                                    let canonical = row.path.clone();
+                                    this.explorer.focused = Some(canonical.clone());
+                                    if !matched_files.is_empty() {
+                                        this.explorer.selected = matched_files.into_iter().collect();
+                                        this.explorer.anchor = Some(canonical);
                                     }
-                                    if let Some(i) = this
-                                        .explorer
-                                        .rows
-                                        .iter()
-                                        .position(|r| r.path == first_target)
-                                    {
-                                        this.explorer
-                                            .scroll
-                                            .scroll_to_item(i, ScrollStrategy::Center);
-                                    }
+                                    this.explorer
+                                        .scroll
+                                        .scroll_to_item(i, ScrollStrategy::Center);
+                                } else {
+                                    this.explorer.focused = Some(first_target.clone());
                                 }
                                 this.persist_explorer_state();
                                 this.status_detail = if cut {
@@ -8144,7 +8368,11 @@ impl IdeApp {
             }
         }
         if self.submitted_files.is_empty() {
-            self.status = EngineStatus::Ready;
+            self.status = if self.resetting_libraries {
+                EngineStatus::Connecting
+            } else {
+                EngineStatus::Ready
+            };
             self.start_next_pending_run(cx);
         } else {
             self.status = EngineStatus::Running;
@@ -12298,7 +12526,7 @@ impl IdeApp {
         let slow_disk_accel = self.iom_slow_disk_accel;
         let fast_ods_staging = self.fast_ods_staging;
         let has_fast_cache = !self.cached_libs.is_empty() || !self.sasfile_pins.is_empty();
-        let can_reset_libraries = self.status == EngineStatus::Ready
+        let can_reset_libraries = matches!(self.status, EngineStatus::Ready | EngineStatus::Failed(_))
             && !self.refreshing_libraries
             && !self.resetting_libraries;
         let run_menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
@@ -12356,7 +12584,7 @@ impl IdeApp {
                 .disabled(!has_fast_cache),
             )
             .item(
-                menu_item(&e, "重置逻辑库（清除自定义库与 WORK）", |this, _, cx| {
+                menu_item(&e, "重置逻辑库（重连 SAS 服务器）", |this, _, cx| {
                     this.reset_libraries(false, cx)
                 })
                 .disabled(!can_reset_libraries),
@@ -12624,10 +12852,10 @@ impl IdeApp {
 
     fn render_library_tree(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
         if self.libraries.is_empty() {
-            let msg = if self.status == EngineStatus::Connecting {
+            let msg = if self.resetting_libraries {
+                "正在重连服务器并重置逻辑库...".to_string()
+            } else if self.status == EngineStatus::Connecting {
                 "正在连接 SAS 工作区...".to_string()
-            } else if self.resetting_libraries {
-                "正在重置逻辑库...".to_string()
             } else if self.refreshing_libraries {
                 "正在刷新逻辑库...".to_string()
             } else if let Some(error) = &self.library_error {
@@ -13344,7 +13572,7 @@ impl IdeApp {
                     .when(is_cut, |s| s.opacity(0.55))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.on_explorer_click(i, event.modifiers(), window, cx);
+                        this.on_explorer_click(i, event.modifiers(), event.click_count(), window, cx);
                     }))
                     .context_menu(move |menu, window, cx| {
                         let has_clipboard = app.update(cx, |this, cx| {
@@ -13371,14 +13599,14 @@ impl IdeApp {
                             )
                             .separator()
                             .item(
-                                menu_item(&app, "剪切", move |this, _, cx| {
-                                    this.set_explorer_clipboard(vec![cut_p.clone()], true, cx);
+                                menu_item(&app, "剪切", move |this, w, cx| {
+                                    this.set_explorer_clipboard(vec![cut_p.clone()], true, w, cx);
                                 })
                                 .action(Box::new(ExplorerCut)),
                             )
                             .item(
-                                menu_item(&app, "复制", move |this, _, cx| {
-                                    this.set_explorer_clipboard(vec![copy_p.clone()], false, cx);
+                                menu_item(&app, "复制", move |this, w, cx| {
+                                    this.set_explorer_clipboard(vec![copy_p.clone()], false, w, cx);
                                 })
                                 .action(Box::new(ExplorerCopy)),
                             )
@@ -13444,7 +13672,7 @@ impl IdeApp {
                     .when(is_cut, |s| s.opacity(0.55))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.on_explorer_click(i, event.modifiers(), window, cx)
+                        this.on_explorer_click(i, event.modifiers(), event.click_count(), window, cx)
                     }))
                     .child(if is_sas_path(path) { file_icon(15.) } else { file_icon(15.).text_color(hsla(MUTED)) })
                     .child(label.when(issue.is_some(), |s| s.flex_1()))
@@ -13459,16 +13687,23 @@ impl IdeApp {
                     })
                     .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(INFO_FG))))
                     .context_menu(move |menu, window, cx| {
-                        let (count, programs, targets) = app.update(cx, |this, cx| {
+                        let (count, programs, targets, has_clipboard, paste_dir) = app.update(cx, |this, cx| {
                             this.finish_explorer_create(true, window, cx);
                             this.finish_explorer_rename(true, window, cx);
                             this.on_explorer_right_click(&target, cx);
                             let targets = this.explorer_file_menu_targets(&target);
                             let selected = &this.explorer.selected;
+                            let has_clipboard = this.has_explorer_clipboard();
+                            let paste_dir = target
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| this.workspace_dir.clone());
                             (
                                 selected.len(),
                                 selected.iter().filter(|p| is_sas_path(p)).count(),
                                 targets,
+                                has_clipboard,
+                                paste_dir,
                             )
                         });
                         let menu = menu.action_context(explorer_focus.clone());
@@ -13523,16 +13758,23 @@ impl IdeApp {
                         )
                         .separator()
                         .item(
-                            menu_item(&app, "剪切", move |this, _, cx| {
-                                this.set_explorer_clipboard(cut_targets.clone(), true, cx);
+                            menu_item(&app, "剪切", move |this, w, cx| {
+                                this.set_explorer_clipboard(cut_targets.clone(), true, w, cx);
                             })
                             .action(Box::new(ExplorerCut)),
                         )
                         .item(
-                            menu_item(&app, "复制", move |this, _, cx| {
-                                this.set_explorer_clipboard(copy_targets.clone(), false, cx);
+                            menu_item(&app, "复制", move |this, w, cx| {
+                                this.set_explorer_clipboard(copy_targets.clone(), false, w, cx);
                             })
                             .action(Box::new(ExplorerCopy)),
+                        )
+                        .item(
+                            menu_item(&app, "粘贴", move |this, w, cx| {
+                                this.paste_explorer_into(paste_dir.clone(), w, cx);
+                            })
+                            .action(Box::new(ExplorerPaste))
+                            .disabled(!has_clipboard),
                         )
                         .separator()
                         .item(
@@ -13791,7 +14033,7 @@ impl IdeApp {
                         )
                         .child(div().flex_1())
                         .when(self.resetting_libraries && !self.libraries.is_empty(), |s| {
-                            s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("重置中"))
+                            s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("重连中"))
                         })
                         .when(!self.resetting_libraries && self.refreshing_libraries && !self.libraries.is_empty(), |s| {
                             s.child(div().text_size(px(11.)).text_color(hsla(MUTED)).child("刷新中"))
@@ -13814,11 +14056,11 @@ impl IdeApp {
                                 .xsmall()
                                 .ghost()
                                 .label("重置")
-                                .tooltip("清除自定义逻辑库并清空 WORK")
+                                .tooltip("重连 SAS 服务器，销毁已占用逻辑库并清空 WORK")
                                 .disabled(
                                     self.refreshing_libraries
                                         || self.resetting_libraries
-                                        || self.status != EngineStatus::Ready,
+                                        || !matches!(self.status, EngineStatus::Ready | EngineStatus::Failed(_)),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_libraries(false, cx);
@@ -13872,13 +14114,13 @@ impl IdeApp {
                             let targets = this.explorer_keyboard_targets(true, true);
                             this.reveal_explorer_paths(targets, cx);
                         }))
-                        .on_action(cx.listener(|this, _: &ExplorerCut, _, cx| {
+                        .on_action(cx.listener(|this, _: &ExplorerCut, window, cx| {
                             let targets = this.explorer_keyboard_targets(false, false);
-                            this.set_explorer_clipboard(targets, true, cx);
+                            this.set_explorer_clipboard(targets, true, window, cx);
                         }))
-                        .on_action(cx.listener(|this, _: &ExplorerCopy, _, cx| {
+                        .on_action(cx.listener(|this, _: &ExplorerCopy, window, cx| {
                             let targets = this.explorer_keyboard_targets(false, false);
-                            this.set_explorer_clipboard(targets, false, cx);
+                            this.set_explorer_clipboard(targets, false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &ExplorerPaste, window, cx| {
                             let dest = this.explorer_paste_destination_for_keyboard();
@@ -16807,6 +17049,8 @@ impl IdeApp {
             h_flex()
                 .id(id)
                 .test_support()
+                .flex_none()
+                .whitespace_nowrap()
                 .h_full()
                 .px_2()
                 .gap(px(5.))
@@ -16901,12 +17145,21 @@ impl IdeApp {
                 })
         };
 
-        let dataset_label = if self.datasets.is_empty() {
-            "数据集".to_string()
+        let (dataset_label, dataset_badge) = if self.datasets.is_empty() {
+            ("数据集".to_string(), None)
         } else if self.dataset_selection.rows.len() > 1 {
-            format!("数据集 ({}/{})", self.dataset_selection.rows.len(), self.datasets.len())
+            (
+                "数据集".to_string(),
+                Some((
+                    "bottom-tab-datasets-badge",
+                    format!("{}/{}", self.dataset_selection.rows.len(), self.datasets.len()),
+                )),
+            )
         } else {
-            format!("数据集 ({})", self.datasets.len())
+            (
+                "数据集".to_string(),
+                Some(("bottom-tab-datasets-badge", self.datasets.len().to_string())),
+            )
         };
         let (listing_label, listing_badge) = if self.output_files.is_empty() {
             ("结果 (Listing)".to_string(), None)
@@ -16967,7 +17220,7 @@ impl IdeApp {
             .child(panel_tab(
                 "bottom-tab-datasets",
                 dataset_label,
-                None,
+                dataset_badge,
                 self.bottom_tab == BottomTab::Datasets,
                 BottomTab::Datasets,
             ))
@@ -20573,6 +20826,7 @@ mod search_tests {
             assert_eq!(tab.path.as_ref(), Some(&note));
             w.press("f3", cx);
             assert!(view.read(cx).submitted_files.is_empty());
+            view.update(cx, |app, cx| app.focus_active_editor(w, cx));
             w.press("ctrl-a", cx);
             w.input("new needle", cx);
             w.press("ctrl-s", cx);
@@ -20926,8 +21180,8 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            // 文件菜单：0 运行，1 查找和替换，2 sep，3 显示，4 sep，5 剪切，6 复制，7 sep，8 复制路径，9 复制相对路径，10 sep，11 重命名，12 删除，13 sep，14 属性
-            w.within("popup-menu").click(14usize, cx);
+            // 文件菜单：0 运行，1 查找和替换，2 sep，3 显示，4 sep，5 剪切，6 复制，7 粘贴，8 sep，9 复制路径，10 复制相对路径，11 sep，12 重命名，13 删除，14 sep，15 属性
+            w.within("popup-menu").click(15usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -21053,7 +21307,7 @@ mod search_tests {
             );
         });
 
-        // 文件：显示 (3)、多选复制路径 (8) 与复制相对路径 (9)
+        // 文件：显示 (3)、多选复制路径 (9) 与复制相对路径 (10)
         cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -21074,7 +21328,7 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(8usize, cx);
+            w.within("popup-menu").click(9usize, cx);
         });
         cx.run_until_parked();
         let sep = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -21090,7 +21344,7 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(9usize, cx);
+            w.within("popup-menu").click(10usize, cx);
         });
         cx.run_until_parked();
         cx.update(|_, cx| {
@@ -21215,12 +21469,12 @@ mod search_tests {
         cx.update(|w, cx| w.click(("file-row", 1usize), cx));
         cx.run_until_parked();
 
-        // 右键重命名 (11)：初始选中主名 adae，按 F2 切换选区
+        // 右键重命名 (12)：初始选中主名 adae，按 F2 切换选区
         cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(11usize, cx);
+            w.within("popup-menu").click(12usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -21320,16 +21574,17 @@ mod search_tests {
         cx.update(|w, cx| w.click(("file-row", 1usize), cx));
         cx.run_until_parked();
         cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.focus_active_editor(w, cx));
             w.input("/* dirty */", cx);
         });
         cx.run_until_parked();
 
-        // 右键删除 (12) -> 弹出确认框并显示脏文件警告 -> Escape 取消不删除
+        // 右键删除 (13) -> 弹出确认框并显示脏文件警告 -> Escape 取消不删除
         cx.update(|w, cx| w.right_click(("file-row", 1usize), cx));
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(12usize, cx);
+            w.within("popup-menu").click(13usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -21348,7 +21603,7 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             w.render_frame(cx);
-            w.within("popup-menu").click(12usize, cx);
+            w.within("popup-menu").click(13usize, cx);
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
@@ -21405,7 +21660,12 @@ mod search_tests {
         });
         cx.run_until_parked();
         cx.update(|w, cx| {
-            assert_eq!(view.read(cx).active_group().unwrap().tabs.len(), 1);
+            let app = view.read(cx);
+            assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+            assert_eq!(
+                app.last_default_opened_paths,
+                vec![root.join("a.bin"), root.join("b.txt")]
+            );
             w.click(("file-row", 3usize), cx);
             let ctrl = Modifiers { control: true, ..Default::default() };
             w.click_with_modifiers(("file-row", 4usize), ctrl, cx);
@@ -21980,6 +22240,7 @@ mod search_tests {
         cx.update(|_, cx| {
             let app = view.read(cx);
             assert!(app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Connecting));
             assert!(app.libraries.is_empty());
             assert!(app.library_members.is_empty());
             assert!(app.cached_libs.is_empty());
@@ -21990,17 +22251,18 @@ mod search_tests {
         events
             .try_send(EngineEvent::LibrariesReset {
                 libraries: Ok(libs(&["SASHELP", "WORK"])),
-                cleared_libs: 1,
-                notice: Ok("已重置逻辑库：清除 1 个自定义库并清空 WORK".into()),
+                notice: Ok("已重连 SAS 服务器并重置逻辑库".into()),
+                reconnected: true,
             })
             .unwrap();
         cx.run_until_parked();
         cx.update(|_, cx| {
             let app = view.read(cx);
             assert!(!app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Ready));
             let names: Vec<&str> = app.libraries.iter().map(|l| l.name.as_str()).collect();
             assert_eq!(names, vec!["SASHELP", "WORK"]);
-            assert!(app.status_detail.contains("已重置逻辑库"));
+            assert!(app.status_detail.contains("已重连 SAS 服务器"));
         });
 
         // 重新打开同一个项目 B：不应再次触发 ResetLibraries
@@ -22071,6 +22333,7 @@ mod search_tests {
             assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
             let app = view.read(cx);
             assert!(app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Connecting));
             assert!(app.libraries.is_empty());
             assert!(app.library_members.is_empty());
             assert!(app.datasets.is_empty());
@@ -22083,16 +22346,94 @@ mod search_tests {
         events
             .try_send(EngineEvent::LibrariesReset {
                 libraries: Ok(libs(&["SASHELP", "WORK"])),
-                cleared_libs: 1,
-                notice: Ok("已重置逻辑库：清除 1 个自定义库并清空 WORK".into()),
+                notice: Ok("已重连 SAS 服务器并重置逻辑库".into()),
+                reconnected: true,
             })
             .unwrap();
         cx.run_until_parked();
         cx.update(|_, cx| {
             let app = view.read(cx);
             assert!(!app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Ready));
             let names: Vec<&str> = app.libraries.iter().map(|l| l.name.as_str()).collect();
             assert_eq!(names, vec!["SASHELP", "WORK"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn libraries_reset_reconnect_failure_allows_retry_and_reapplies_session_setup(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.sas"), "saved").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock IOM".into(),
+                libraries: Ok(libs(&["RAWDATA1", "WORK"])),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("libraries-reset", cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+            let app = view.read(cx);
+            assert!(app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Connecting));
+        });
+
+        events
+            .try_send(EngineEvent::LibrariesReset {
+                libraries: Err("timeout".into()),
+                notice: Err("重连 SAS 服务器失败：timeout".into()),
+                reconnected: false,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert!(!app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Failed(_)));
+            assert!(app.library_error.as_deref().is_some_and(|e| e.contains("timeout")));
+
+            view.update(cx, |app, _| {
+                app.auto_preload_catalog = true;
+                app.iom_slow_disk_accel = true;
+            });
+            w.render_frame(cx);
+            w.click("libraries-reset", cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+            let app = view.read(cx);
+            assert!(app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Connecting));
+        });
+
+        events
+            .try_send(EngineEvent::LibrariesReset {
+                libraries: Ok(libs(&["SASHELP", "WORK"])),
+                notice: Ok("已重连 SAS 服务器并重置逻辑库".into()),
+                reconnected: true,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.resetting_libraries);
+            assert!(matches!(app.status, super::EngineStatus::Ready));
+            let names: Vec<&str> = app.libraries.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(names, vec!["SASHELP", "WORK"]);
+            assert!(matches!(commands.try_recv(), Ok(Command::QuerySasautos)));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::ApplyIoTuning { enabled: true })
+            ));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::LoadCompletionCatalog { libs: None })
+            ));
         });
     }
 
@@ -22160,6 +22501,10 @@ mod search_tests {
         let dir = tempfile::tempdir().unwrap();
         let (view, cx) = open_workspace(cx, dir.path());
         let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("bottom-tab-datasets-badge").is_none());
+        });
         let datasets = [("WORK", "A", 0, 2, "空表"), ("WORK", "B", 3, 6, ""),
                         ("OUT", "A", 50001, 81, "受试者数据"), ("OUT", "C", 8, 1, "")]
             .into_iter().map(|(lib, name, nobs, nvar, label)| DatasetInfo {
@@ -22170,7 +22515,11 @@ mod search_tests {
             datasets: Ok(datasets), libraries: Ok(vec![]),
         }).unwrap();
         cx.run_until_parked();
-        cx.update(|w, cx| w.click("bottom-tab-datasets", cx));
+        cx.update(|w, cx| {
+            w.click("bottom-tab-datasets", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("bottom-tab-datasets-badge").is_some());
+        });
         let click = |cx: &mut VisualTestContext, ix: usize, mods: Modifiers| {
             let pos = bounds(cx, ("dataset-row", ix)).center();
             cx.simulate_mouse_down(pos, MouseButton::Left, mods);
@@ -22184,6 +22533,10 @@ mod search_tests {
         let shift = Modifiers { shift: true, ..Default::default() };
         press(cx, "ctrl-a");
         assert_eq!(selected(cx), [0, 1, 2, 3]);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("bottom-tab-datasets-badge").is_some());
+        });
         click(cx, 2, ctrl);
         assert_eq!(selected(cx), [0, 1, 3]);
         click(cx, 0, shift);
@@ -22225,6 +22578,11 @@ mod search_tests {
         assert!(matches!(commands.try_recv(), Ok(Command::LoadDataset { lib, name, .. })
             if lib == "WORK" && name == "A"));
         assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.clear_output(cx));
+            w.render_frame(cx);
+            assert!(w.try_find("bottom-tab-datasets-badge").is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -22281,6 +22639,7 @@ mod search_tests {
             w.click("bottom-tab-listing", cx);
             w.render_frame(cx);
             assert!(w.try_find("bottom-tab-listing-badge").is_some());
+            assert!(w.try_find("bottom-tab-datasets-badge").is_none());
             assert!(w.try_find(("output-file-row", 0usize)).is_some());
             assert!(w.try_find(("output-file-row", 1usize)).is_some());
             w.click(("output-file-row", 1usize), cx);
@@ -24214,6 +24573,143 @@ mod search_tests {
                 view.read(cx).last_default_opened_paths,
                 vec![rtf_path.clone(), rtf_path]
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_clicking_excel_and_unreadable_files_opens_with_default_app(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sas_path = root.join("main.sas");
+        let xlsx_path = root.join("report.xlsx");
+        let xls_path = root.join("legacy.xls");
+        let bin_path = root.join("data.bin");
+        let bad_utf8_path = root.join("bad_utf8.dat");
+        fs::write(&sas_path, "run;").unwrap();
+        fs::write(&xlsx_path, [b'P', b'K', 0x03, 0x04, 0x00]).unwrap();
+        fs::write(&xls_path, "<?xml version=\"1.0\"?><Workbook/>").unwrap();
+        fs::write(&bin_path, [0x01, 0x00, 0x02]).unwrap();
+        fs::write(&bad_utf8_path, [0xff, 0xfe]).unwrap();
+
+        let (view, cx) = open_workspace(cx, root);
+        let row_of = |cx: &mut VisualTestContext, target: &Path| {
+            cx.update(|_, cx| {
+                view.read(cx)
+                    .explorer
+                    .rows
+                    .iter()
+                    .position(|r| r.path == target)
+                    .unwrap()
+            })
+        };
+
+        for path in [&xlsx_path, &xls_path, &bin_path, &bad_utf8_path] {
+            let row = row_of(cx, path);
+            cx.update(|w, cx| w.click(("file-row", row), cx));
+            cx.run_until_parked();
+        }
+
+        cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(
+                app.last_default_opened_paths,
+                vec![xlsx_path, xls_path, bin_path, bad_utf8_path]
+            );
+            assert_eq!(app.active_group().unwrap().tabs.len(), 1);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&sas_path));
+            assert!(
+                !app.log_lines.iter().any(|l| l.text.contains("无法读取")),
+                "should not log read error for default-app fallback"
+            );
+            assert!(app.explorer_focus.is_focused(w));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_copy_paste_file_creates_duplicate_and_refreshes_tree(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let sub = root.join("sub");
+        let hello = sub.join("hello.sas");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&hello, "data a; run;").unwrap();
+
+        let (view, cx) = open_workspace(cx, &root);
+        cx.update(|w, cx| w.click(("folder-row", 0usize), cx));
+        cx.run_until_parked();
+
+        // 1. 单击文件 -> Ctrl+C -> Ctrl+V 创建副本并刷新显示
+        let hello_row = cx.update(|_, cx| {
+            view.read(cx)
+                .explorer
+                .rows
+                .iter()
+                .position(|r| r.path == hello)
+                .unwrap()
+        });
+        cx.update(|w, cx| w.click(("file-row", hello_row), cx));
+        cx.run_until_parked();
+        press(cx, "ctrl-c");
+        cx.run_until_parked();
+        press(cx, "ctrl-v");
+        cx.run_until_parked();
+
+        let copy1 = sub.join("hello copy.sas");
+        assert_eq!(fs::read_to_string(&copy1).unwrap(), "data a; run;");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer.rows.iter().any(|r| r.path == copy1));
+            assert_eq!(app.explorer.focused.as_ref(), Some(&copy1));
+            assert!(app.explorer.selected.contains(&copy1));
+        });
+
+        // 2. 右键文件“复制”(6) -> 右键文件“粘贴”(7) 创建第二份副本并刷新显示
+        cx.update(|w, cx| w.right_click(("file-row", hello_row), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(6usize, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| w.right_click(("file-row", hello_row), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(7usize, cx);
+        });
+        cx.run_until_parked();
+
+        let copy2 = sub.join("hello copy 2.sas");
+        assert_eq!(fs::read_to_string(&copy2).unwrap(), "data a; run;");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer.rows.iter().any(|r| r.path == copy2));
+            assert_eq!(app.explorer.focused.as_ref(), Some(&copy2));
+            assert!(app.explorer.selected.contains(&copy2));
+        });
+
+        // 3. 右键文件“复制”(6) -> 直接按 Ctrl+V 创建第三份副本并刷新显示
+        cx.update(|w, cx| w.right_click(("file-row", hello_row), cx));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.within("popup-menu").click(6usize, cx);
+        });
+        cx.run_until_parked();
+        press(cx, "ctrl-v");
+        cx.run_until_parked();
+
+        let copy3 = sub.join("hello copy 3.sas");
+        assert_eq!(fs::read_to_string(&copy3).unwrap(), "data a; run;");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.explorer.rows.iter().any(|r| r.path == copy3));
+            assert_eq!(app.explorer.focused.as_ref(), Some(&copy3));
+            assert!(app.explorer.selected.contains(&copy3));
         });
     }
 

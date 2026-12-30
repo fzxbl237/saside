@@ -121,9 +121,8 @@ pub enum EngineEvent {
     LibrariesRefreshed(Result<Vec<LibraryInfo>, String>),
     LibrariesReset {
         libraries: Result<Vec<LibraryInfo>, String>,
-        #[allow(dead_code)]
-        cleared_libs: usize,
         notice: Result<String, String>,
+        reconnected: bool,
     },
     WorkspaceFailed(String),
     AutoConnectingIom {
@@ -499,7 +498,6 @@ struct Workspace {
     data_mem_sub: Option<com::DataMemberSubscription>,
     cached_libs: HashMap<String, CachedLibRecord>,
     sasfile_pins: HashSet<(String, String)>,
-    baseline_libs: HashSet<String>,
     user_set_listing_gpath: bool,
 }
 
@@ -614,7 +612,6 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                 Command::Start { fallback } => match ensure_workspace(&mut ws, &config) {
                     Ok(()) => {
                         let libraries = query_libraries(ws.as_ref());
-                        capture_baseline_libs(&mut ws, &libraries);
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                             info: workspace_info(&config),
                             libraries,
@@ -633,7 +630,6 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                                     ws = Some(created);
                                     config = iom_cfg;
                                     let libraries = query_libraries(ws.as_ref());
-                                    capture_baseline_libs(&mut ws, &libraries);
                                     let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                                         info: workspace_info(&config),
                                         libraries,
@@ -661,7 +657,6 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             ws = Some(created);
                             config = new_config;
                             let libraries = query_libraries(ws.as_ref());
-                            capture_baseline_libs(&mut ws, &libraries);
                             let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                                 info: workspace_info(&config),
                                 libraries,
@@ -686,7 +681,6 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             continue;
                         }
                         let libraries = query_libraries(ws.as_ref());
-                        capture_baseline_libs(&mut ws, &libraries);
                         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                             info: workspace_info(&config),
                             libraries,
@@ -847,18 +841,37 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let _ = ev_tx.send_blocking(EngineEvent::LibrariesRefreshed(result));
                 }
                 Command::ResetLibraries => {
-                    let (libraries, cleared_libs, notice) = match ws.as_mut() {
-                        Some(w) => reset_libraries(w),
-                        None => (
-                            Err("SAS 工作区尚未连接".into()),
-                            0,
-                            Err("SAS 工作区尚未连接".into()),
-                        ),
-                    };
+                    deferred.retain(|c| {
+                        !matches!(
+                            c,
+                            Command::LoadDataset { .. }
+                                | Command::LoadDatasetPage { .. }
+                                | Command::LoadLibrary { .. }
+                                | Command::LoadCompletionCatalog { .. }
+                                | Command::LoadDatasetColumns { .. }
+                                | Command::RefreshLibraries
+                                | Command::CacheLibrary { .. }
+                                | Command::RestoreLibrary { .. }
+                                | Command::SasfilePin { .. }
+                                | Command::ClearAllFastCache
+                        )
+                    });
+                    let info = workspace_info(&config);
+                    let (libraries, notice, reconnected) = reconnect_workspace_with(
+                        &mut ws,
+                        Workspace::close,
+                        || {
+                            let created = create_workspace(&config)?;
+                            prepare_workspace(&created.language);
+                            Ok(created)
+                        },
+                        |w| query_libraries(Some(w)),
+                        &info,
+                    );
                     let _ = ev_tx.send_blocking(EngineEvent::LibrariesReset {
                         libraries,
-                        cleared_libs,
                         notice,
+                        reconnected,
                     });
                 }
                 Command::LoadLibrary { lib } => {
@@ -1058,7 +1071,7 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
     let event_sub = com::LanguageEventSubscription::attach(&language).ok();
     let ods_sub = com::get_property(&workspace, "ODS")
         .and_then(|v| v.as_dispatch())
-        .and_then(|ods| com::OdsFileSubscription::attach(&ods))
+        .and_then(com::OdsFileSubscription::attach)
         .ok();
     let data_mem_sub = com::get_property(&workspace, "DataService")
         .and_then(|v| v.as_dispatch())
@@ -1072,7 +1085,6 @@ fn create_workspace(config: &ConnectionConfig) -> Result<Workspace, String> {
         data_mem_sub,
         cached_libs: HashMap::new(),
         sasfile_pins: HashSet::new(),
-        baseline_libs: HashSet::new(),
         user_set_listing_gpath: false,
     })
 }
@@ -1207,15 +1219,39 @@ fn is_valid_output_path(path: &str) -> bool {
     !name.is_empty()
 }
 
+fn is_note_continuation_boundary(trimmed: &str) -> bool {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits < trimmed.len() && trimmed.as_bytes()[digits].is_ascii_whitespace() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("WARNING:")
+        || upper.starts_with("ERROR")
+        || upper.starts_with("MPRINT(")
+        || upper.starts_with("MLOGIC(")
+        || upper.starts_with("SYMBOLGEN:")
+        || upper.starts_with("MACROGEN(")
+        || upper.starts_with("MFILE:")
+        || trimmed.starts_with("警告:")
+        || trimmed.starts_with("警告：")
+        || trimmed.starts_with("错误:")
+        || trimmed.starts_with("错误：")
+}
+
+fn clean_output_path(raw_path: &str) -> &str {
+    raw_path
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '。' | '.'))
+        .trim_end_matches(|c| matches!(c, '。' | '.'))
+        .trim()
+}
+
 /// 汇总 `CIODSFileEvents` 与日志中的输出文件路径（如 PROC EXPORT、SGPLOT PNG 或兜底 ODS 日志）。
 fn extract_output_files(ods_events: &[com::OdsFileEvent], run_log: &str) -> Vec<OutputFileInfo> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<OutputFileInfo> = Vec::new();
     let mut push = |raw_path: &str, dest: &str, sub_type: &str, require_known_ext: bool| {
-        let cleaned = raw_path
-            .trim()
-            .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '。' | '.'));
-        let path = cleaned.trim_end_matches(|c| matches!(c, '。' | '.')).trim();
+        let path = clean_output_path(raw_path);
         if !is_valid_output_path(path) {
             return;
         }
@@ -1251,7 +1287,10 @@ fn extract_output_files(ods_events: &[com::OdsFileEvent], run_log: &str) -> Vec<
             }
             current = Some(trimmed.to_string());
         } else if let Some(buf) = current.as_mut() {
-            if line.starts_with(char::is_whitespace) && !trimmed.is_empty() {
+            if line.starts_with(char::is_whitespace)
+                && !trimmed.is_empty()
+                && !is_note_continuation_boundary(trimmed)
+            {
                 let needs_space = !trimmed.starts_with(['\\', '/'])
                     && buf.ends_with([':', '：', ',', '，'])
                     || trimmed.starts_with("location")
@@ -1287,6 +1326,12 @@ fn extract_output_files(ods_events: &[com::OdsFileEvent], run_log: &str) -> Vec<
     static RE_ODS_PDF_EN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"(?i)ODS\s+PDF\s+printed.*?to\s+(.+)$").unwrap()
     });
+    static RE_DATA_FILE_NAME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:NOTE:|注意[:：])\s*(?:The\s+file|FILE)\b.*?(?:File\s*name|文件名)\s*=\s*([^,，\r\n]+)").unwrap()
+    });
+    static RE_DATA_FILE_QUOTED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)^(?:NOTE:|注意[:：])\s*(?:The\s+file|FILE)\s+(?:'([^']+)'|"([^"]+)")"#).unwrap()
+    });
 
     for note in &notes {
         if let Some(caps) = RE_EXPORT.captures(note) {
@@ -1309,6 +1354,22 @@ fn extract_output_files(ods_events: &[com::OdsFileEvent], run_log: &str) -> Vec<
         }
         if let Some(caps) = RE_ODS_PDF_EN.captures(note) {
             push(&caps[1], "PRINTER", "PDF", true);
+        }
+        let mut data_file_matched = false;
+        if let Some(caps) = RE_DATA_FILE_NAME.captures(note) {
+            let candidate = clean_output_path(&caps[1]);
+            if output_extension(candidate).as_deref() == Some("RTF") {
+                push(candidate, "RTF", "", true);
+                data_file_matched = true;
+            }
+        }
+        if !data_file_matched && let Some(caps) = RE_DATA_FILE_QUOTED.captures(note) {
+            if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
+                let candidate = clean_output_path(m.as_str());
+                if output_extension(candidate).as_deref() == Some("RTF") {
+                    push(candidate, "RTF", "", true);
+                }
+            }
         }
     }
 
@@ -1924,6 +1985,7 @@ fn run_submit(
 ) -> bool {
     let start = Instant::now();
     let before = SessionState::prepare_before_run(&w.language);
+    com::pump_messages();
     let ods_collector = w.ods_sub.as_ref().map(|sub| sub.collector().clone());
     if let Some(collector) = &ods_collector {
         collector.begin_run();
@@ -2087,6 +2149,7 @@ fn run_submit(
 
         // 元数据查询前恢复同步模式；保留 w.event_sub、w.ods_sub 与 w.data_mem_sub 供下次运行复用。
         drop(async_guard);
+        com::pump_messages();
         let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
         let has_mem_sub = data_mem_collector.is_some();
         let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
@@ -2129,6 +2192,7 @@ fn run_submit(
             Ok(_) => {
                 let elapsed = start.elapsed();
                 let (log, listing) = collect_output(&w.language, ev_tx);
+                com::pump_messages();
                 let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
                 let has_mem_sub = data_mem_collector.is_some();
                 let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
@@ -2385,20 +2449,21 @@ fn remap_staged_outputs(
         return (output_files, fast_path_map);
     }
     for (fast, orig) in fast_mappings {
-        fast_path_map.insert(orig.to_ascii_lowercase(), fast.clone());
+        fast_path_map.insert(normalize_output_key(orig), fast.clone());
     }
     let mut seen = HashSet::new();
     for file in &mut output_files {
+        let file_key = normalize_output_key(&file.path);
         if let Some((_, orig)) = fast_mappings
             .iter()
-            .find(|(fast, _)| fast.eq_ignore_ascii_case(&file.path))
+            .find(|(fast, _)| normalize_output_key(fast) == file_key)
         {
             file.path = orig.clone();
         }
     }
-    output_files.retain(|f| seen.insert(f.path.to_ascii_lowercase()));
+    output_files.retain(|f| seen.insert(normalize_output_key(&f.path)));
     for (_, orig) in fast_mappings {
-        if seen.insert(orig.to_ascii_lowercase()) {
+        if seen.insert(normalize_output_key(orig)) {
             output_files.push(OutputFileInfo {
                 path: orig.clone(),
                 kind: output_kind(orig, "", ""),
@@ -2421,7 +2486,7 @@ fn check_rtf_output_pages(
             continue;
         }
         let read_path = fast_path_map
-            .get(&file.path.to_ascii_lowercase())
+            .get(&normalize_output_key(&file.path))
             .map_or(file.path.as_str(), String::as_str);
         let local = std::path::Path::new(read_path);
         let bytes = if local.is_file() {
@@ -3324,123 +3389,38 @@ fn clear_all_fast_cache(w: &mut Workspace) -> Result<String, String> {
     })
 }
 
-fn capture_baseline_libs(ws: &mut Option<Workspace>, libs: &Result<Vec<LibraryInfo>, String>) {
-    let Some(w) = ws.as_mut() else {
-        return;
-    };
-    if !w.baseline_libs.is_empty() {
-        return;
+fn reconnect_workspace_with<W, Close, Create, Query>(
+    ws: &mut Option<W>,
+    close_old: Close,
+    create_new: Create,
+    query_libs: Query,
+    info: &str,
+) -> (Result<Vec<LibraryInfo>, String>, Result<String, String>, bool)
+where
+    Close: FnOnce(W),
+    Create: FnOnce() -> Result<W, String>,
+    Query: FnOnce(&W) -> Result<Vec<LibraryInfo>, String>,
+{
+    // 先销毁旧会话，确保被占用的逻辑库、数据集句柄、WORK 与会话锁在重连前释放。
+    if let Some(old) = ws.take() {
+        close_old(old);
     }
-    if let Ok(list) = libs {
-        for lib in list {
-            let up = lib.name.trim().to_ascii_uppercase();
-            if valid_sas_name(&up) {
-                w.baseline_libs.insert(up);
-            }
+    match create_new() {
+        Ok(created) => {
+            let libraries = query_libs(&created);
+            *ws = Some(created);
+            let notice = match &libraries {
+                Ok(_) => Ok(format!("已重连 SAS 服务器并重置逻辑库（{info}）")),
+                Err(e) => Err(format!("已重连 SAS 服务器，但查询逻辑库失败：{e}")),
+            };
+            (libraries, notice, true)
         }
+        Err(error) => (
+            Err(error.clone()),
+            Err(format!("重连 SAS 服务器失败：{error}")),
+            false,
+        ),
     }
-}
-
-fn is_protected_lib(name: &str, baseline: &HashSet<String>) -> bool {
-    let up = name.trim().to_ascii_uppercase();
-    matches!(up.as_str(), "WORK" | "SASHELP" | "SASUSER")
-        || up.starts_with("MAPS")
-        || baseline.contains(&up)
-}
-
-fn select_user_libs_to_clear(current: &[LibraryInfo], baseline: &HashSet<String>) -> Vec<String> {
-    let mut libs: Vec<String> = current
-        .iter()
-        .map(|l| l.name.trim().to_ascii_uppercase())
-        .filter(|up| valid_sas_name(up) && !is_protected_lib(up, baseline))
-        .collect();
-    libs.sort();
-    libs.dedup();
-    libs
-}
-
-fn build_reset_libraries_code(
-    pins: &[(String, String)],
-    user_libs: &[String],
-    restore_baseline: &[(String, Vec<String>)],
-) -> String {
-    let mut code = String::from(
-        "%let _si_n=%sysfunc(getoption(notes));\n\
-         options nonotes;\n",
-    );
-    for (lib, name) in pins {
-        if valid_sas_name(lib) && valid_sas_name(name) {
-            code.push_str(&format!("sasfile {lib}.{name} close;\n"));
-        }
-    }
-    for (lib, orig_paths) in restore_baseline {
-        if valid_sas_name(lib) && !orig_paths.is_empty() {
-            let orig_list = orig_paths
-                .iter()
-                .map(|p| sas_quote_str(p))
-                .collect::<Vec<_>>()
-                .join(" ");
-            code.push_str(&format!("libname {lib} ({orig_list});\n"));
-        }
-    }
-    for lib in user_libs {
-        if valid_sas_name(lib) {
-            code.push_str(&format!("libname {lib} clear;\n"));
-        }
-    }
-    code.push_str(
-        "proc datasets library=work kill nolist; quit;\n\
-         options &_si_n;\n\
-         %symdel _si_n / nowarn;",
-    );
-    code
-}
-
-fn reset_libraries(
-    w: &mut Workspace,
-) -> (Result<Vec<LibraryInfo>, String>, usize, Result<String, String>) {
-    let mut pins: Vec<(String, String)> = w.sasfile_pins.drain().collect();
-    pins.sort();
-    let drained_cache: Vec<(String, CachedLibRecord)> = w.cached_libs.drain().collect();
-    let mut restore_baseline: Vec<(String, Vec<String>)> = drained_cache
-        .into_iter()
-        .filter(|(lib, _)| is_protected_lib(lib, &w.baseline_libs))
-        .map(|(lib, rec)| (lib, rec.orig_paths))
-        .collect();
-    restore_baseline.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let current = match query_libraries(Some(w)) {
-        Ok(list) => list,
-        Err(e) => {
-            return (
-                Err(e.clone()),
-                0,
-                Err(format!("重置逻辑库前查询失败：{e}")),
-            );
-        }
-    };
-    let user_libs = select_user_libs_to_clear(&current, &w.baseline_libs);
-    let cleared_libs = user_libs.len();
-    let code = build_reset_libraries_code(&pins, &user_libs, &restore_baseline);
-    w.user_set_listing_gpath = false;
-    let sas_err = match internal_log(&w.language, &code) {
-        Ok(log) => log
-            .lines()
-            .find(|l| super::log::classify_line(l) == super::log::LogKind::Error)
-            .map(|l| format!("重置逻辑库时发生错误：{}", l.trim())),
-        Err(e) => Some(format!("重置逻辑库失败：{e}")),
-    };
-    let libraries = query_libraries(Some(w));
-    let notice = if let Some(err) = sas_err {
-        Err(err)
-    } else if let Err(ref e) = libraries {
-        Err(format!("逻辑库已重置，但重新查询失败：{e}"))
-    } else if cleared_libs > 0 {
-        Ok(format!("已重置逻辑库：清除 {cleared_libs} 个自定义库并清空 WORK"))
-    } else {
-        Ok("已重置逻辑库：已清空 WORK".to_string())
-    };
-    (libraries, cleared_libs, notice)
 }
 
 fn parse_completion_catalog(log: &str) -> Result<Vec<(String, Vec<String>)>, String> {
@@ -4792,6 +4772,166 @@ mod tests {
     }
 
     #[test]
+    fn extract_output_files_stops_at_stmt_lines_and_captures_data_step_rtf_only() {
+        use super::{OutputFileInfo, extract_output_files, remap_staged_outputs};
+
+        let log = concat!(
+            "NOTE: Writing RTF Body file: C:\\out\\t1.rtf\r\n",
+            "   9  proc report data=final;\r\n",
+            "  MPRINT(TFL): run;\r\n",
+            "NOTE: FILE 'C:\\out\\a.rtf' 是:\r\n",
+            "      文件名=C:\\out\\a.rtf,\r\n",
+            "      RECFM=V,LRECL=32767\r\n",
+            "NOTE: The file RF is:\r\n",
+            "      Filename=C:\\out\\b.rtf,\r\n",
+            "      RECFM=V\r\n",
+            "NOTE: FILE 'C:\\out\\debug.txt' 是:\r\n",
+            "      文件名=C:\\out\\debug.txt,\r\n",
+            "NOTE: The infile 'C:\\out\\in.rtf' is:\r\n",
+            "      Filename=C:\\out\\in.rtf,\r\n",
+            "NOTE: Infile 'C:\\out\\in2.rtf' 是:\r\n",
+            "      文件名=C:\\out\\in2.rtf,\r\n",
+        );
+        let files = extract_output_files(&[], log);
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.kind.as_str(), f.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("RTF", r"C:\out\t1.rtf"),
+                ("RTF", r"C:\out\a.rtf"),
+                ("RTF", r"C:\out\b.rtf"),
+            ]
+        );
+
+        let initial = vec![
+            OutputFileInfo {
+                path: r"C:/work/_saside_out_1.rtf".into(),
+                kind: "RTF".into(),
+            },
+            OutputFileInfo {
+                path: r"C:\share\final\t1.rtf".into(),
+                kind: "RTF".into(),
+            },
+        ];
+        let mappings = vec![(
+            r"C:\work\_saside_out_1.rtf".to_string(),
+            r"C:/share/final/t1.rtf".to_string(),
+        )];
+        let (remapped, fast_map) = remap_staged_outputs(initial, &mappings);
+        assert_eq!(remapped.len(), 1, "{remapped:?}");
+        assert_eq!(remapped[0].path, r"C:/share/final/t1.rtf");
+        assert_eq!(
+            fast_map.get(r"c:\share\final\t1.rtf").map(String::as_str),
+            Some(r"C:\work\_saside_out_1.rtf")
+        );
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区"]
+    fn iom_detects_ods_rtf_under_nonotes_printto_and_fileref() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle};
+        let dir = tempfile::tempdir().unwrap();
+        let rtf_nonotes = dir.path().join("nonotes.rtf");
+        let rtf_printto = dir.path().join("printto.rtf");
+        let log_printto = dir.path().join("printto.log");
+        let rtf_fileref = dir.path().join("fileref.rtf");
+        let rtf_tagsets = dir.path().join("tagsets.rtf");
+
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+
+        let run_case = |code: String| {
+            engine.submit(code);
+            assert!(matches!(next(), EngineEvent::RunStarted { debug: false }));
+            let mut found = Vec::new();
+            let mut rtf_checks = Vec::new();
+            loop {
+                match next() {
+                    EngineEvent::LogChunk(_) | EngineEvent::ProcCompareDetected(_) => {}
+                    EngineEvent::OutputFiles(files) => found = files,
+                    EngineEvent::RtfPageChecks(checks) => rtf_checks = checks,
+                    EngineEvent::RunFinished { .. } => break,
+                    event => panic!("{event:?}"),
+                }
+            }
+            (found, rtf_checks)
+        };
+
+        let (found, checks) = run_case(format!(
+            "options nonotes; ods results off; ods rtf file='{}'; \
+             proc print data=sashelp.class(obs=2); run; \
+             ods rtf close; ods results on; options notes;",
+            rtf_nonotes.display()
+        ));
+        assert!(
+            found.iter().any(|f| f.kind == "RTF" && f.file_name().eq_ignore_ascii_case("nonotes.rtf")),
+            "nonotes: {found:?}"
+        );
+        assert_eq!(checks.len(), 1, "nonotes checks: {checks:?}");
+        assert!(checks[0].result.is_ok(), "nonotes check result: {checks:?}");
+
+        let (found, checks) = run_case(format!(
+            "proc printto log='{}' new; run; \
+             ods rtf file='{}'; proc print data=sashelp.class(obs=2); run; ods rtf close; \
+             proc printto; run;",
+            log_printto.display(),
+            rtf_printto.display()
+        ));
+        assert!(
+            found.iter().any(|f| f.kind == "RTF" && f.file_name().eq_ignore_ascii_case("printto.rtf")),
+            "printto: {found:?}"
+        );
+        assert_eq!(checks.len(), 1, "printto checks: {checks:?}");
+        assert!(checks[0].result.is_ok(), "printto check result: {checks:?}");
+
+        let (found, checks) = run_case(format!(
+            "filename rf '{}'; ods rtf file=rf; \
+             proc print data=sashelp.class(obs=2); run; \
+             ods rtf close; filename rf clear;",
+            rtf_fileref.display()
+        ));
+        assert!(
+            found.iter().any(|f| f.kind == "RTF"
+                && f.file_name().eq_ignore_ascii_case("fileref.rtf")
+                && !f.path.eq_ignore_ascii_case("RF")),
+            "fileref: {found:?}"
+        );
+        assert_eq!(checks.len(), 1, "fileref checks: {checks:?}");
+        assert!(checks[0].result.is_ok(), "fileref check result: {checks:?}");
+
+        let (found, checks) = run_case(format!(
+            "ods tagsets.rtf file='{}'; \
+             proc print data=sashelp.class(obs=2); run; \
+             ods tagsets.rtf close;",
+            rtf_tagsets.display()
+        ));
+        assert!(
+            found.iter().any(|f| f.kind == "RTF" && f.file_name().eq_ignore_ascii_case("tagsets.rtf")),
+            "tagsets: {found:?}"
+        );
+        assert_eq!(checks.len(), 1, "tagsets checks: {checks:?}");
+        assert!(checks[0].result.is_ok(), "tagsets check result: {checks:?}");
+
+        let (found, checks) = run_case("proc print data=sashelp.class(obs=2); run;".to_string());
+        assert!(found.is_empty(), "plain proc print should not emit output files: {found:?}");
+        assert!(checks.is_empty(), "plain proc print should not emit rtf checks: {checks:?}");
+
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
     #[ignore = "需要本机 SAS 9.4 工作区"]
     fn iom_detects_ods_rtf_and_pdf_outputs_and_fetches_binary() {
         use super::{ConnectionConfig, EngineEvent, EngineHandle};
@@ -5992,40 +6132,79 @@ mod tests {
     }
 
     #[test]
-    fn select_user_libs_protects_system_and_baseline_libs() {
+    fn reset_libraries_closes_old_workspace_before_reconnecting() {
+        use std::cell::RefCell;
         use super::LibraryInfo;
-        let baseline: std::collections::HashSet<String> = ["SASHELP", "WORK", "SASUSER", "STDLIB"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let current = vec![
-            LibraryInfo { name: "WORK".into() },
-            LibraryInfo { name: "SASHELP".into() },
-            LibraryInfo { name: "SASUSER".into() },
-            LibraryInfo { name: "MAPSGFK".into() },
-            LibraryInfo { name: "STDLIB".into() },
-            LibraryInfo { name: "rawdata".into() },
-            LibraryInfo { name: "SDTM".into() },
-            LibraryInfo { name: "RAWDATA".into() },
-            LibraryInfo { name: "ADAM".into() },
-        ];
-        let to_clear = super::select_user_libs_to_clear(&current, &baseline);
-        assert_eq!(to_clear, vec!["ADAM", "RAWDATA", "SDTM"]);
+        let mut ws = Some("old");
+        let steps = RefCell::new(Vec::new());
+        let (libraries, notice, reconnected) = super::reconnect_workspace_with(
+            &mut ws,
+            |old| steps.borrow_mut().push(format!("close:{old}")),
+            || {
+                steps.borrow_mut().push("create".to_string());
+                Ok("new")
+            },
+            |new_ws| {
+                steps.borrow_mut().push(format!("query:{new_ws}"));
+                Ok(vec![LibraryInfo { name: "SASHELP".into() }, LibraryInfo { name: "WORK".into() }])
+            },
+            "mock IOM",
+        );
+        assert_eq!(*steps.borrow(), vec!["close:old", "create", "query:new"]);
+        assert_eq!(ws, Some("new"));
+        assert!(reconnected);
+        assert!(libraries.is_ok());
+        assert!(notice.unwrap().contains("已重连 SAS 服务器"));
     }
 
     #[test]
-    fn build_reset_libraries_code_closes_pins_clears_user_libs_and_kills_work() {
-        let code = super::build_reset_libraries_code(
-            &[("RAWDATA".into(), "AE".into())],
-            &["ADAM".into(), "RAWDATA".into()],
-            &[("STDLIB".into(), vec![r"C:\std\lib".into()])],
+    fn reset_libraries_destroys_old_workspace_and_reports_disconnect_on_reconnect_failure() {
+        use std::cell::RefCell;
+        let mut ws = Some("old");
+        let steps = RefCell::new(Vec::new());
+        let (libraries, notice, reconnected) = super::reconnect_workspace_with(
+            &mut ws,
+            |old| steps.borrow_mut().push(format!("close:{old}")),
+            || {
+                steps.borrow_mut().push("create".to_string());
+                Err::<&str, String>("connect timeout".to_string())
+            },
+            |_| {
+                steps.borrow_mut().push("query".to_string());
+                Ok(vec![])
+            },
+            "mock IOM",
         );
-        assert!(code.contains("sasfile RAWDATA.AE close;"), "{code}");
-        assert!(code.contains("libname STDLIB ('C:\\std\\lib');"), "{code}");
-        assert!(code.contains("libname ADAM clear;"), "{code}");
-        assert!(code.contains("libname RAWDATA clear;"), "{code}");
-        assert!(code.contains("proc datasets library=work kill nolist; quit;"), "{code}");
-        assert!(code.contains("options &_si_n;"), "{code}");
+        assert_eq!(*steps.borrow(), vec!["close:old", "create"]);
+        assert_eq!(ws, None);
+        assert!(!reconnected);
+        assert!(libraries.is_err());
+        assert!(notice.unwrap_err().contains("connect timeout"));
+    }
+
+    #[test]
+    fn reset_libraries_keeps_new_session_on_query_error_and_connects_from_none() {
+        use std::cell::RefCell;
+        let mut ws: Option<&str> = None;
+        let steps = RefCell::new(Vec::new());
+        let (libraries, notice, reconnected) = super::reconnect_workspace_with(
+            &mut ws,
+            |old| steps.borrow_mut().push(format!("close:{old}")),
+            || {
+                steps.borrow_mut().push("create".to_string());
+                Ok("fresh")
+            },
+            |new_ws| {
+                steps.borrow_mut().push(format!("query:{new_ws}"));
+                Err("VLIBNAM failed".to_string())
+            },
+            "mock IOM",
+        );
+        assert_eq!(*steps.borrow(), vec!["create", "query:fresh"]);
+        assert_eq!(ws, Some("fresh"));
+        assert!(reconnected);
+        assert_eq!(libraries.unwrap_err(), "VLIBNAM failed");
+        assert!(notice.unwrap_err().contains("VLIBNAM failed"));
     }
 
     #[test]

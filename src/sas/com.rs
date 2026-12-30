@@ -842,14 +842,16 @@ unsafe extern "system" fn ods_sink_complete(_this: *mut c_void) -> HRESULT {
 }
 
 /// 持有 `CIODSFileEvents_1_1` / `CIODSFileEvents` 连接点订阅，Drop 时自动 `Unadvise`。
+/// 必须保留 `_ods` 引用：SAS 在 `ODS` 对象释放后会停止派发 `CIODSFileEvents` 事件。
 pub struct OdsFileSubscription {
     cp: IConnectionPoint,
     cookie: u32,
+    _ods: IDispatch,
     collector: Arc<OdsFileCollector>,
 }
 
 impl OdsFileSubscription {
-    pub fn attach(ods: &IDispatch) -> Result<Self, String> {
+    pub fn attach(ods: IDispatch) -> Result<Self, String> {
         let container: IConnectionPointContainer = ods
             .cast()
             .map_err(|e| format!("ODS 不支持 IConnectionPointContainer: {e}"))?;
@@ -864,7 +866,12 @@ impl OdsFileSubscription {
         let sink = unsafe { IUnknown::from_raw(raw.cast()) };
         let cookie = unsafe { cp.Advise(&sink) }
             .map_err(|e| format!("注册 CIODSFileEvents 回调失败: {e}"))?;
-        Ok(Self { cp, cookie, collector })
+        Ok(Self {
+            cp,
+            cookie,
+            _ods: ods,
+            collector,
+        })
     }
 
     pub fn collector(&self) -> &Arc<OdsFileCollector> {
