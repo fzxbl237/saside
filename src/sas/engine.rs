@@ -60,6 +60,14 @@ pub struct LibraryInfo {
 pub struct DatasetPayload {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DatasetPagePayload {
+    pub rows: Vec<Vec<String>>,
+    pub has_more: bool,
+    pub total_rows: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +109,12 @@ impl ConnectionConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SasautosInfo {
+    pub dirs: Vec<String>,
+    pub remote_files: HashMap<String, Vec<String>>,
+}
+
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     WorkspaceReady { info: String, libraries: Result<Vec<LibraryInfo>, String> },
@@ -112,6 +126,11 @@ pub enum EngineEvent {
         notice: Result<String, String>,
     },
     WorkspaceFailed(String),
+    AutoConnectingIom {
+        host: String,
+        port: i32,
+        local_error: String,
+    },
     ConnectFailed { error: String, still_connected: Option<String> },
     RunStarted { debug: bool },
     LogChunk(String),
@@ -129,7 +148,21 @@ pub enum EngineEvent {
     RunFailed(String),
     OutputFileFetched { path: String, result: Result<PathBuf, String> },
     RtfPdfConverted { path: String, result: Result<PathBuf, String> },
-    DatasetLoaded { lib: String, name: String, result: Result<DatasetPayload, String> },
+    DatasetLoaded {
+        lib: String,
+        name: String,
+        filter: Option<String>,
+        request_seq: u64,
+        result: Result<DatasetPayload, String>,
+    },
+    DatasetPageLoaded {
+        lib: String,
+        name: String,
+        filter: Option<String>,
+        offset: usize,
+        request_seq: u64,
+        result: Result<DatasetPagePayload, String>,
+    },
     DiffLoaded {
         seq: u64,
         req: crate::diff::CompareRequest,
@@ -141,6 +174,13 @@ pub enum EngineEvent {
         lib: String,
         name: String,
         result: Result<Vec<crate::annotations::ColumnMeta>, String>,
+    },
+    SasautosLoaded(Result<SasautosInfo, String>),
+    RemoteMacroFetched {
+        seq: u64,
+        macro_name: String,
+        remote_path: String,
+        result: Result<String, String>,
     },
     IoTuningApplied {
         enabled: bool,
@@ -162,10 +202,24 @@ pub struct CachedLibState {
 }
 
 pub(crate) enum Command {
-    Start,
+    Start { fallback: Option<ConnectionConfig> },
     Connect { config: ConnectionConfig },
     Submit { code: String, debug: bool },
-    LoadDataset { lib: String, name: String, max_rows: u64 },
+    LoadDataset {
+        lib: String,
+        name: String,
+        max_rows: u64,
+        filter: Option<String>,
+        request_seq: u64,
+    },
+    LoadDatasetPage {
+        lib: String,
+        name: String,
+        filter: Option<String>,
+        offset: u64,
+        limit: u64,
+        request_seq: u64,
+    },
     LoadDiff { seq: u64, req: crate::diff::CompareRequest, max_rows: u64 },
     FetchOutputFile { path: String },
     ConvertRtfToPdf { path: String },
@@ -174,6 +228,12 @@ pub(crate) enum Command {
     LoadLibrary { lib: String },
     LoadCompletionCatalog { libs: Option<Vec<String>> },
     LoadDatasetColumns { lib: String, name: String },
+    QuerySasautos,
+    FetchRemoteMacroSource {
+        seq: u64,
+        macro_name: String,
+        remote_path: String,
+    },
     ApplyIoTuning { enabled: bool },
     CacheLibrary { lib: String, tables: Option<Vec<String>>, refresh: bool },
     RestoreLibrary { lib: String },
@@ -197,6 +257,25 @@ impl CommandSender {
         let _ = self.tx.send(Command::LoadDatasetColumns {
             lib: lib.to_string(),
             name: name.to_string(),
+        });
+    }
+
+    pub fn load_dataset_page(
+        &self,
+        lib: &str,
+        name: &str,
+        filter: Option<String>,
+        offset: u64,
+        limit: u64,
+        request_seq: u64,
+    ) {
+        let _ = self.tx.send(Command::LoadDatasetPage {
+            lib: lib.to_string(),
+            name: name.to_string(),
+            filter,
+            offset,
+            limit,
+            request_seq,
         });
     }
 }
@@ -228,7 +307,11 @@ impl EngineHandle {
     }
 
     pub fn start(&self) {
-        let _ = self.tx.send(Command::Start);
+        self.start_with_fallback(None);
+    }
+
+    pub fn start_with_fallback(&self, fallback: Option<ConnectionConfig>) {
+        let _ = self.tx.send(Command::Start { fallback });
     }
 
     pub fn connect(&self, config: ConnectionConfig) {
@@ -244,10 +327,43 @@ impl EngineHandle {
     }
 
     pub fn load_dataset(&self, lib: &str, name: &str, max_rows: u64) {
+        self.load_dataset_filtered(lib, name, max_rows, None, 0);
+    }
+
+    pub fn load_dataset_filtered(
+        &self,
+        lib: &str,
+        name: &str,
+        max_rows: u64,
+        filter: Option<String>,
+        request_seq: u64,
+    ) {
         let _ = self.tx.send(Command::LoadDataset {
             lib: lib.to_string(),
             name: name.to_string(),
             max_rows,
+            filter,
+            request_seq,
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn load_dataset_page(
+        &self,
+        lib: &str,
+        name: &str,
+        filter: Option<String>,
+        offset: u64,
+        limit: u64,
+        request_seq: u64,
+    ) {
+        let _ = self.tx.send(Command::LoadDatasetPage {
+            lib: lib.to_string(),
+            name: name.to_string(),
+            filter,
+            offset,
+            limit,
+            request_seq,
         });
     }
 
@@ -274,6 +390,25 @@ impl EngineHandle {
 
     pub fn load_completion_catalog(&self, libs: Option<Vec<String>>) {
         let _ = self.tx.send(Command::LoadCompletionCatalog { libs });
+    }
+
+    pub fn query_sasautos(&self) {
+        let _ = self.tx.send(Command::QuerySasautos);
+    }
+
+    pub fn fetch_remote_macro_source(
+        &self,
+        seq: u64,
+        macro_name: String,
+        remote_path: String,
+    ) -> Result<(), String> {
+        self.tx
+            .send(Command::FetchRemoteMacroSource {
+                seq,
+                macro_name,
+                remote_path,
+            })
+            .map_err(|_| "SAS 引擎已停止".to_string())
     }
 
     pub fn apply_io_tuning(&self, enabled: bool) {
@@ -476,7 +611,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
         let mut pdf_seq: u64 = 0;
         while let Some(cmd) = deferred.pop_front().or_else(|| cmd_rx.recv().ok()) {
             match cmd {
-                Command::Start => match ensure_workspace(&mut ws, &config) {
+                Command::Start { fallback } => match ensure_workspace(&mut ws, &config) {
                     Ok(()) => {
                         let libraries = query_libraries(ws.as_ref());
                         capture_baseline_libs(&mut ws, &libraries);
@@ -485,8 +620,35 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             libraries,
                         });
                     }
-                    Err(e) => {
-                        let _ = ev_tx.send_blocking(EngineEvent::WorkspaceFailed(e));
+                    Err(local_error) => {
+                        if let Some(iom_cfg) = fallback {
+                            let _ = ev_tx.send_blocking(EngineEvent::AutoConnectingIom {
+                                host: iom_cfg.host.clone(),
+                                port: iom_cfg.port,
+                                local_error,
+                            });
+                            match create_workspace(&iom_cfg) {
+                                Ok(created) => {
+                                    prepare_workspace(&created.language);
+                                    ws = Some(created);
+                                    config = iom_cfg;
+                                    let libraries = query_libraries(ws.as_ref());
+                                    capture_baseline_libs(&mut ws, &libraries);
+                                    let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
+                                        info: workspace_info(&config),
+                                        libraries,
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = ev_tx.send_blocking(EngineEvent::ConnectFailed {
+                                        error,
+                                        still_connected: None,
+                                    });
+                                }
+                            }
+                        } else {
+                            let _ = ev_tx.send_blocking(EngineEvent::WorkspaceFailed(local_error));
+                        }
                     }
                 },
                 Command::Connect { config: new_config } => {
@@ -541,7 +703,13 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         break;
                     }
                 }
-                Command::LoadDataset { lib, name, max_rows } => {
+                Command::LoadDataset {
+                    lib,
+                    name,
+                    max_rows,
+                    filter,
+                    request_seq,
+                } => {
                     if ws.is_none() {
                         let failed = match ensure_workspace(&mut ws, &config) {
                             Ok(()) => None,
@@ -551,14 +719,74 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded {
                                 lib,
                                 name,
+                                filter,
+                                request_seq,
                                 result: Err(msg),
                             });
                             continue;
                         }
                     }
                     let Some(w) = ws.as_ref() else { continue };
-                    let result = read_dataset(&w.workspace, &lib, &name, max_rows);
-                    let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded { lib, name, result });
+                    let result = read_dataset(
+                        &w.workspace,
+                        &w.language,
+                        &lib,
+                        &name,
+                        max_rows,
+                        filter.as_deref(),
+                    );
+                    let _ = ev_tx.send_blocking(EngineEvent::DatasetLoaded {
+                        lib,
+                        name,
+                        filter,
+                        request_seq,
+                        result,
+                    });
+                }
+                Command::LoadDatasetPage {
+                    lib,
+                    name,
+                    filter,
+                    offset,
+                    limit,
+                    request_seq,
+                } => {
+                    let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
+                    if ws.is_none() {
+                        let failed = match ensure_workspace(&mut ws, &config) {
+                            Ok(()) => None,
+                            Err(e) => Some(format!("SAS 工作区尚未就绪: {e}")),
+                        };
+                        if let Some(msg) = failed {
+                            let _ = ev_tx.send_blocking(EngineEvent::DatasetPageLoaded {
+                                lib,
+                                name,
+                                filter,
+                                offset: offset_usize,
+                                request_seq,
+                                result: Err(msg),
+                            });
+                            continue;
+                        }
+                    }
+                    let Some(w) = ws.as_ref() else { continue };
+                    let result = read_dataset_page(
+                        &w.workspace,
+                        &w.language,
+                        &lib,
+                        &name,
+                        filter.as_deref(),
+                        offset,
+                        limit,
+                    );
+                    let _ = ev_tx.send_blocking(EngineEvent::DatasetPageLoaded {
+                        lib,
+                        name,
+                        filter,
+                        offset: offset_usize,
+                        request_seq,
+                        result,
+                    });
                 }
                 Command::LoadDiff { seq, req, max_rows } => {
                     if ws.is_none() {
@@ -655,6 +883,29 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     let _ = ev_tx.send_blocking(EngineEvent::DatasetColumnsLoaded {
                         lib,
                         name,
+                        result,
+                    });
+                }
+                Command::QuerySasautos => {
+                    let result = match ws.as_ref() {
+                        Some(w) => query_sasautos(&w.language),
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::SasautosLoaded(result));
+                }
+                Command::FetchRemoteMacroSource {
+                    seq,
+                    macro_name,
+                    remote_path,
+                } => {
+                    let result = match ws.as_ref() {
+                        Some(w) => fetch_remote_macro_source(&w.workspace, &remote_path),
+                        None => Err("SAS 工作区尚未连接".into()),
+                    };
+                    let _ = ev_tx.send_blocking(EngineEvent::RemoteMacroFetched {
+                        seq,
+                        macro_name,
+                        remote_path,
                         result,
                     });
                 }
@@ -2520,6 +2771,275 @@ fn sas_quote_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+fn parse_sasautos_log(log: &str) -> Result<Vec<String>, String> {
+    let mut rows = metadata_rows(log)?.into_iter().peekable();
+    let mut opt_raw = String::new();
+    let mut filerefs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cur_ref: Option<String> = None;
+
+    while let Some(row) = rows.next() {
+        if let Some(part) = row.strip_prefix("O|") {
+            opt_raw.push_str(part);
+            if rows.peek().is_some_and(|r| r.starts_with("O|")) {
+                opt_raw.extend(std::iter::repeat_n(
+                    ' ',
+                    12usize.saturating_sub(part.chars().count()),
+                ));
+            }
+        } else if let Some(ref_name) = row.strip_prefix("F|") {
+            let name = ref_name.trim().to_ascii_uppercase();
+            if !name.is_empty() {
+                cur_ref = Some(name);
+            }
+        } else if row.starts_with("P|") {
+            let mut xpath = String::new();
+            let mut part = row.strip_prefix("P|").unwrap_or("");
+            loop {
+                xpath.push_str(part);
+                if let Some(next_part) = rows.peek().and_then(|r| r.strip_prefix("P|")) {
+                    xpath.extend(std::iter::repeat_n(
+                        ' ',
+                        12usize.saturating_sub(part.chars().count()),
+                    ));
+                    rows.next();
+                    part = next_part;
+                } else {
+                    break;
+                }
+            }
+            let xpath = xpath.trim();
+            if let (Some(rf), false) = (&cur_ref, xpath.is_empty()) {
+                let entry = filerefs.entry(rf.clone()).or_default();
+                if !entry.iter().any(|existing| existing == xpath) {
+                    entry.push(xpath.to_string());
+                }
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: String| {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = normalize_sasautos_dir_key(trimmed);
+        if !dirs.iter().any(|d: &String| normalize_sasautos_dir_key(d) == key) {
+            dirs.push(trimmed.to_string());
+        }
+    };
+
+    for (val, quoted) in parse_sasautos_option_tokens(&opt_raw) {
+        if quoted {
+            push_unique(val);
+        } else if let Some(paths) = filerefs.get(&val.to_ascii_uppercase()) {
+            for p in paths {
+                push_unique(p.clone());
+            }
+        }
+    }
+
+    Ok(dirs)
+}
+
+fn normalize_sasautos_dir_key(dir: &str) -> String {
+    let t = dir.trim().trim_end_matches(['\\', '/']);
+    if t.contains('\\') || t.as_bytes().get(1) == Some(&b':') {
+        t.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_sasautos_option_tokens(raw: &str) -> Vec<(String, bool)> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            i += 1;
+            let mut val = String::new();
+            while i < len {
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        val.push(q as char);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let ch = inner[i..].chars().next().unwrap();
+                    val.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !val.is_empty() {
+                out.push((val, true));
+            }
+        } else {
+            let start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b','
+                && bytes[i] != b')'
+            {
+                i += 1;
+            }
+            let tok = inner[start..i].trim();
+            if !tok.is_empty() {
+                out.push((tok.to_string(), false));
+            }
+        }
+    }
+    out
+}
+
+fn query_sasautos(language: &IDispatch) -> Result<SasautosInfo, String> {
+    let body = r#"
+        length _si_opt $2048 _si_cur $32 _si_part $48 _si_xp $1024;
+        retain _si_cur '';
+        if _n_=1 then do;
+            _si_opt=strip(getoption('sasautos'));
+            _si_olen=klength(_si_opt);
+            do _si_i=1 to _si_olen by 12;
+                _si_part=ksubstr(_si_opt,_si_i,min(12,_si_olen-_si_i+1));
+                putlog '@SI:O|' _si_part $char48.;
+            end;
+        end;
+        set sashelp.vextfl(obs=max keep=fileref xpath);
+        if not missing(fileref) then _si_cur=upcase(strip(fileref));
+        if not missing(_si_cur) and not missing(xpath) then do;
+            _si_xp=strip(translate(xpath,'  ','0D0A'x));
+            putlog '@SI:F|' _si_cur;
+            _si_len=klength(_si_xp);
+            do _si_i=1 to _si_len by 12;
+                _si_part=ksubstr(_si_xp,_si_i,min(12,_si_len-_si_i+1));
+                putlog '@SI:P|' _si_part $char48.;
+            end;
+        end;"#;
+    let dirs = parse_sasautos_log(&metadata_log(language, body)?)?;
+    let remote_dirs: Vec<String> = dirs
+        .iter()
+        .filter(|d| !std::path::Path::new(d.as_str()).is_dir())
+        .cloned()
+        .collect();
+    let remote_files = if remote_dirs.is_empty() {
+        HashMap::new()
+    } else {
+        query_remote_sasautos_files(language, &remote_dirs).unwrap_or_default()
+    };
+    Ok(SasautosInfo { dirs, remote_files })
+}
+
+fn query_remote_sasautos_files(
+    language: &IDispatch,
+    remote_dirs: &[String],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut blocks = String::new();
+    for (idx, dir) in remote_dirs.iter().take(24).enumerate() {
+        let dir_q = sas_quote_str(dir);
+        blocks.push_str(&format!(
+            "_si_rc=filename('_si_sd',{dir_q});\n\
+             if _si_rc=0 then do;\n\
+               _si_did=dopen('_si_sd');\n\
+               if _si_did>0 then do;\n\
+                 _si_n=min(dnum(_si_did),2000);\n\
+                 putlog '@SI:D|{idx}';\n\
+                 do _si_k=1 to _si_n;\n\
+                   _si_fn=strip(dread(_si_did,_si_k));\n\
+                   if index(_si_fn,'.')>0 and lowcase(scan(_si_fn,-1,'.'))='sas' then do;\n\
+                     _si_len=klength(_si_fn);\n\
+                     do _si_i=1 to _si_len by 12;\n\
+                       _si_part=ksubstr(_si_fn,_si_i,min(12,_si_len-_si_i+1));\n\
+                       putlog '@SI:M|' _si_part $char48.;\n\
+                     end;\n\
+                     putlog '@SI:E|';\n\
+                   end;\n\
+                 end;\n\
+                 _si_rc=dclose(_si_did);\n\
+               end;\n\
+               _si_rc=filename('_si_sd');\n\
+             end;\n"
+        ));
+    }
+    let body = format!("length _si_fn $256 _si_part $48;\n{blocks}");
+    parse_remote_sasautos_files(&metadata_log(language, &body)?, remote_dirs)
+}
+
+fn parse_remote_sasautos_files(
+    log: &str,
+    remote_dirs: &[String],
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut rows = metadata_rows(log)?.into_iter().peekable();
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cur_dir: Option<&str> = None;
+    let mut cur_name = String::new();
+
+    while let Some(row) = rows.next() {
+        if let Some(idx_s) = row.strip_prefix("D|") {
+            cur_name.clear();
+            cur_dir = idx_s
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| remote_dirs.get(i))
+                .map(String::as_str);
+        } else if let Some(part) = row.strip_prefix("M|") {
+            cur_name.push_str(part);
+            if rows.peek().is_some_and(|r| r.starts_with("M|")) {
+                cur_name.extend(std::iter::repeat_n(
+                    ' ',
+                    12usize.saturating_sub(part.chars().count()),
+                ));
+            }
+        } else if row.starts_with("E|") {
+            let name = cur_name.trim();
+            if let (Some(dir), false) = (cur_dir, name.is_empty()) {
+                if let Some((stem, ext)) = name.rsplit_once('.') {
+                    if ext.eq_ignore_ascii_case("sas") && !stem.is_empty() {
+                        let sep = if dir.contains('/') && !dir.contains('\\') {
+                            '/'
+                        } else {
+                            '\\'
+                        };
+                        let full = format!("{}{sep}{name}", dir.trim_end_matches(['\\', '/']));
+                        let list = out.entry(stem.to_ascii_lowercase()).or_default();
+                        if !list.iter().any(|existing| existing == &full) {
+                            list.push(full);
+                        }
+                    }
+                }
+            }
+            cur_name.clear();
+        }
+    }
+
+    Ok(out)
+}
+
+fn fetch_remote_macro_source(workspace: &IDispatch, remote_path: &str) -> Result<String, String> {
+    const MAX_MACRO_BYTES: usize = 4 * 1024 * 1024;
+    let bytes = com::read_remote_file(workspace, remote_path, MAX_MACRO_BYTES)?;
+    if bytes.contains(&0) {
+        return Err("远程宏文件包含二进制内容，无法作为源码打开".to_string());
+    }
+    Ok(crate::macro_nav::decode_sas_bytes(&bytes))
+}
+
 fn apply_io_tuning(language: &IDispatch, enabled: bool) -> Result<(), String> {
     let opts = if enabled {
         "options bufsize=64k bufno=20 ibufsize=max ibufno=16;"
@@ -3036,24 +3556,377 @@ fn query_specific_datasets(
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DatasetFilterMode {
+    Auto,
+    Where,
+    If,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedDatasetFilter {
+    mode: DatasetFilterMode,
+    expr: String,
+}
+
+fn has_unquoted_semicolon(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_trailing_semicolons(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if let Some(rest) = trimmed.strip_suffix(';') {
+            s = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn parse_dataset_filter(raw: &str) -> Result<Option<ParsedDatasetFilter>, String> {
+    let trimmed = strip_trailing_semicolons(raw);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bytes = trimmed.as_bytes();
+    let (mode, body) = if bytes.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("where") {
+        let rest = &trimmed[5..];
+        let rest_trim = rest.trim_start();
+        if rest_trim.starts_with('=') {
+            (DatasetFilterMode::Where, rest_trim[1..].trim())
+        } else if rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || c == '(')
+        {
+            (DatasetFilterMode::Where, rest_trim)
+        } else {
+            (DatasetFilterMode::Auto, trimmed)
+        }
+    } else if bytes.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("if") {
+        let rest = &trimmed[2..];
+        if rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || c == '(')
+        {
+            (DatasetFilterMode::If, rest.trim_start())
+        } else {
+            (DatasetFilterMode::Auto, trimmed)
+        }
+    } else {
+        (DatasetFilterMode::Auto, trimmed)
+    };
+    let expr = strip_trailing_semicolons(body);
+    if expr.is_empty() {
+        return Err("请输入有效的 SAS 筛选条件".into());
+    }
+    if has_unquoted_semicolon(expr) {
+        return Err("筛选条件只能包含一条 SAS 表达式（请移除多余的分号 ';'）".into());
+    }
+    Ok(Some(ParsedDatasetFilter {
+        mode,
+        expr: expr.to_string(),
+    }))
+}
+
+fn build_filtered_dataset_code(
+    lib: &str,
+    name: &str,
+    use_if: bool,
+    expr: &str,
+    max_rows: u64,
+) -> String {
+    let clause = if use_if { "if" } else { "where" };
+    let cap = max_rows.saturating_add(1);
+    format!(
+        "%let _si_n=%sysfunc(getoption(notes));\n\
+         options nonotes;\n\
+         data work._si_flt_tmp(drop=__saside_filter_n__);\n\
+             set {lib}.{name}(obs=max);\n\
+             {clause} ({expr});\n\
+             __saside_filter_n__ + 1;\n\
+             if __saside_filter_n__ > {cap} then stop;\n\
+         run;\n\
+         options &_si_n;\n\
+         %symdel _si_n / nowarn;"
+    )
+}
+
+fn build_cleanup_filtered_dataset_code() -> &'static str {
+    concat!(
+        "%let _si_n=%sysfunc(getoption(notes));\n",
+        "options nonotes;\n",
+        "proc datasets lib=work nolist;\n",
+        "    delete _si_flt_tmp (memtype=data);\n",
+        "quit;\n",
+        "options &_si_n;\n",
+        "%symdel _si_n / nowarn;"
+    )
+}
+
+fn build_dataset_page_code(
+    lib: &str,
+    name: &str,
+    filter: Option<(bool, &str)>,
+    offset: u64,
+    limit: u64,
+) -> String {
+    match filter {
+        None => {
+            let firstobs = offset.saturating_add(1);
+            let obs = offset.saturating_add(limit).saturating_add(1);
+            format!(
+                "%let _si_n=%sysfunc(getoption(notes));\n\
+                 options nonotes;\n\
+                 data work._si_pg_tmp;\n\
+                     set {lib}.{name}(firstobs={firstobs} obs={obs});\n\
+                 run;\n\
+                 options &_si_n;\n\
+                 %symdel _si_n / nowarn;"
+            )
+        }
+        Some((use_if, expr)) => {
+            let clause = if use_if { "if" } else { "where" };
+            let cap = offset.saturating_add(limit).saturating_add(1);
+            format!(
+                "%let _si_n=%sysfunc(getoption(notes));\n\
+                 options nonotes;\n\
+                 data work._si_pg_tmp(drop=__saside_pg_n__);\n\
+                     set {lib}.{name}(obs=max);\n\
+                     {clause} ({expr});\n\
+                     __saside_pg_n__ + 1;\n\
+                     if __saside_pg_n__ > {offset} then output;\n\
+                     if __saside_pg_n__ > {cap} then stop;\n\
+                 run;\n\
+                 options &_si_n;\n\
+                 %symdel _si_n / nowarn;"
+            )
+        }
+    }
+}
+
+fn build_cleanup_page_dataset_code() -> &'static str {
+    concat!(
+        "%let _si_n=%sysfunc(getoption(notes));\n",
+        "options nonotes;\n",
+        "proc datasets lib=work nolist;\n",
+        "    delete _si_pg_tmp (memtype=data);\n",
+        "quit;\n",
+        "options &_si_n;\n",
+        "%symdel _si_n / nowarn;"
+    )
+}
+
+fn extract_sas_error_message(log: &str) -> Option<String> {
+    let errors: Vec<&str> = log
+        .lines()
+        .filter(|l| super::log::classify_line(l) == super::log::LogKind::Error)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
+
+fn is_where_unsupported_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not supported in where")
+        || (lower.contains("where clause")
+            && (lower.contains("not supported") || lower.contains("not valid")))
+        || (err.contains("WHERE 子句")
+            && (err.contains("不支持") || err.contains("不受支持")))
+        || (lower.contains("where 子句")
+            && (err.contains("不支持") || err.contains("不受支持")))
+}
+
 /// 绑定现有 IOM 工作区，复用用户的库分配、WORK 和格式目录，不要求共享文件系统。
 fn read_dataset(
     workspace: &IDispatch,
+    language: &IDispatch,
     lib: &str,
     name: &str,
     max_rows: u64,
+    filter: Option<&str>,
 ) -> Result<DatasetPayload, String> {
     if !valid_sas_name(lib) || !valid_sas_name(name) {
         return Err(format!("无效的数据集名称: {lib}.{name}"));
     }
+    let parsed_filter = parse_dataset_filter(filter.unwrap_or(""))?;
     let id = com::get_property(workspace, "UniqueIdentifier")?.as_bstr()
         .filter(|s| !s.is_empty()).ok_or("无法获取 SAS 工作区标识")?;
     let keeper = com::create_dispatch("SASObjectManager.ObjectKeeper")?;
     com::call_method(&keeper, "AddObject", &[Var::i4(1), Var::bstr(&id), Var::dispatch(workspace)])?;
     let table = format!("{lib}.{name}");
-    let result = read_iom_table(&id, &table, max_rows);
+    let result = match parsed_filter {
+        None => read_iom_table(&id, &table, max_rows)
+            .map_err(|e| format!("读取数据集 {table} 失败: {e}")),
+        Some(parsed) => {
+            let before = SessionState::prepare_before_run(language);
+            let run_step = |use_if: bool| -> Result<(), String> {
+                let code = build_filtered_dataset_code(lib, name, use_if, &parsed.expr, max_rows);
+                let log = internal_log(language, &code)?;
+                if let Some(err) = extract_sas_error_message(&log) {
+                    return Err(err);
+                }
+                Ok(())
+            };
+            let restore = |before: &Result<SessionState, String>, err_log: &str| {
+                if let Ok(state) = before {
+                    let _ = state.restore_after_run(language, err_log, true, false);
+                } else if let Ok(st) = SessionState::read(language, "")
+                    && st.is_poisoned()
+                {
+                    let _ = SessionState::recover_to_default(language);
+                }
+            };
+            let mut step_res = match parsed.mode {
+                DatasetFilterMode::Auto | DatasetFilterMode::Where => run_step(false),
+                DatasetFilterMode::If => run_step(true),
+            };
+            if parsed.mode == DatasetFilterMode::Auto
+                && let Err(ref err) = step_res
+                && is_where_unsupported_error(err)
+            {
+                restore(&before, err);
+                step_res = run_step(true);
+            }
+            let err_log = step_res.as_ref().err().map_or("", String::as_str);
+            restore(&before, err_log);
+            match step_res {
+                Err(err) => {
+                    let _ = internal_log(language, build_cleanup_filtered_dataset_code());
+                    Err(format!("筛选条件执行失败：{err}"))
+                }
+                Ok(()) => {
+                    let read_res = read_iom_table(&id, "WORK._SI_FLT_TMP", max_rows)
+                        .map_err(|e| format!("读取筛选结果 {table} 失败: {e}"));
+                    let _ = internal_log(language, build_cleanup_filtered_dataset_code());
+                    read_res
+                }
+            }
+        }
+    };
     let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
-    result.map_err(|e| format!("读取数据集 {table} 失败: {e}"))
+    result
+}
+
+fn read_dataset_page(
+    workspace: &IDispatch,
+    language: &IDispatch,
+    lib: &str,
+    name: &str,
+    filter: Option<&str>,
+    offset: u64,
+    limit: u64,
+) -> Result<DatasetPagePayload, String> {
+    if !valid_sas_name(lib) || !valid_sas_name(name) {
+        return Err(format!("无效的数据集名称: {lib}.{name}"));
+    }
+    if limit == 0 {
+        return Ok(DatasetPagePayload::default());
+    }
+    let parsed_filter = parse_dataset_filter(filter.unwrap_or(""))?;
+    let id = com::get_property(workspace, "UniqueIdentifier")?
+        .as_bstr()
+        .filter(|s| !s.is_empty())
+        .ok_or("无法获取 SAS 工作区标识")?;
+    let keeper = com::create_dispatch("SASObjectManager.ObjectKeeper")?;
+    com::call_method(
+        &keeper,
+        "AddObject",
+        &[Var::i4(1), Var::bstr(&id), Var::dispatch(workspace)],
+    )?;
+
+    let before = SessionState::prepare_before_run(language);
+    let run_step = |filt: Option<(bool, &str)>| -> Result<(), String> {
+        let code = build_dataset_page_code(lib, name, filt, offset, limit);
+        let log = internal_log(language, &code)?;
+        if let Some(err) = extract_sas_error_message(&log) {
+            return Err(err);
+        }
+        Ok(())
+    };
+    let restore = |before: &Result<SessionState, String>, err_log: &str| {
+        if let Ok(state) = before {
+            let _ = state.restore_after_run(language, err_log, true, false);
+        } else if let Ok(st) = SessionState::read(language, "")
+            && st.is_poisoned()
+        {
+            let _ = SessionState::recover_to_default(language);
+        }
+    };
+
+    let mut step_res = match &parsed_filter {
+        None => run_step(None),
+        Some(parsed) => match parsed.mode {
+            DatasetFilterMode::Auto | DatasetFilterMode::Where => {
+                run_step(Some((false, &parsed.expr)))
+            }
+            DatasetFilterMode::If => run_step(Some((true, &parsed.expr))),
+        },
+    };
+    if let Some(ref parsed) = parsed_filter
+        && parsed.mode == DatasetFilterMode::Auto
+        && let Err(ref err) = step_res
+        && is_where_unsupported_error(err)
+    {
+        restore(&before, err);
+        step_res = run_step(Some((true, &parsed.expr)));
+    }
+    let err_log = step_res.as_ref().err().map_or("", String::as_str);
+    restore(&before, err_log);
+
+    let result = match step_res {
+        Err(err) => {
+            let _ = internal_log(language, build_cleanup_page_dataset_code());
+            Err(format!("读取分页 {lib}.{name} (offset={offset}) 失败: {err}"))
+        }
+        Ok(()) => {
+            let read_res = read_iom_table(&id, "WORK._SI_PG_TMP", limit)
+                .map(|payload| DatasetPagePayload {
+                    rows: payload.rows,
+                    has_more: payload.truncated,
+                    total_rows: None,
+                })
+                .map_err(|e| format!("读取分页 {lib}.{name} (offset={offset}) 失败: {e}"));
+            let _ = internal_log(language, build_cleanup_page_dataset_code());
+            read_res
+        }
+    };
+    let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
+    result
 }
 
 fn read_iom_table(id: &str, table: &str, max_rows: u64) -> Result<DatasetPayload, String> {
@@ -3109,7 +3982,8 @@ fn read_recordset(rs: &IDispatch, max_rows: u64) -> Result<DatasetPayload, Strin
         let page = com::call_method(rs, "GetRows", &[Var::i4(n as i32)])?;
         rows.extend(page.formatted_rows(columns.len(), n)?);
     }
-    Ok(DatasetPayload { columns, rows })
+    let truncated = rows.len() >= limit && !com::get_property(rs, "EOF")?.as_bool().unwrap_or(true);
+    Ok(DatasetPayload { columns, rows, truncated })
 }
 
 fn read_diff_metadata(
@@ -3188,6 +4062,51 @@ fn read_diff_metadata(
     Ok((meta, cols))
 }
 
+fn column_needs_sas_format(meta: &crate::diff::ColumnMeta) -> bool {
+    !crate::diff::SasFormat::is_handled_builtin(meta.is_numeric, &meta.format)
+}
+
+fn extract_formatted_diff_columns(
+    variables: &[crate::diff::ColumnMeta],
+    raw_row_count: usize,
+    payload: Option<&DatasetPayload>,
+) -> Vec<Option<Vec<Box<str>>>> {
+    let mut out = vec![None; variables.len()];
+    let Some(payload) = payload else {
+        return out;
+    };
+    if payload.rows.len() != raw_row_count {
+        return out;
+    }
+    for (c, meta) in variables.iter().enumerate() {
+        if !column_needs_sas_format(meta) {
+            continue;
+        }
+        let fc = if payload
+            .columns
+            .get(c)
+            .is_some_and(|name| name.eq_ignore_ascii_case(&meta.name))
+        {
+            Some(c)
+        } else {
+            payload
+                .columns
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&meta.name))
+        };
+        let Some(fc) = fc else {
+            continue;
+        };
+        let vals: Vec<Box<str>> = payload
+            .rows
+            .iter()
+            .map(|row| row.get(fc).map(String::as_str).unwrap_or("").into())
+            .collect();
+        out[c] = Some(vals);
+    }
+    out
+}
+
 fn read_diff_dataset(
     workspace: &IDispatch,
     language: &IDispatch,
@@ -3201,6 +4120,7 @@ fn read_diff_dataset(
     let lib_u = lib.to_ascii_uppercase();
     let name_u = name.to_ascii_uppercase();
     let (metadata, var_meta) = read_diff_metadata(language, &lib_u, &name_u)?;
+    let wants_sas_format = var_meta.iter().any(column_needs_sas_format);
 
     let id = com::get_property(workspace, "UniqueIdentifier")?
         .as_bstr()
@@ -3214,12 +4134,21 @@ fn read_diff_dataset(
         let source = format!("Provider=SAS.IOMProvider.1;SAS Workspace ID={id}");
         com::call_method(&connection, "Open", &[Var::bstr(&source)])
             .map_err(|e| format!("无法连接当前工作区，请检查 64 位 SAS IOM OLE DB 提供程序: {e}"))?;
-        let res = read_raw_table(&connection, &table, max_rows);
+        let res = (|| {
+            let (col_names, rows) = read_raw_table(&connection, &table, max_rows)?;
+            let formatted = if wants_sas_format && !rows.is_empty() {
+                read_formatted_table(&connection, &table, max_rows).ok()
+            } else {
+                None
+            };
+            Ok::<_, String>((col_names, rows, formatted))
+        })();
         let _ = com::call_method(&connection, "Close", &[]);
         res
     })();
     let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
-    let (col_names, rows) = read_res.map_err(|e| format!("读取数据集 {table} 失败: {e}"))?;
+    let (col_names, rows, formatted_payload) =
+        read_res.map_err(|e| format!("读取数据集 {table} 失败: {e}"))?;
 
     let mut variables = Vec::with_capacity(col_names.len());
     let mut formats = Vec::with_capacity(col_names.len());
@@ -3266,6 +4195,9 @@ fn read_diff_dataset(
         }
     }
 
+    let formatted_columns =
+        extract_formatted_diff_columns(&variables, rows.len(), formatted_payload.as_ref());
+
     Ok(crate::diff::Dataset {
         lib: lib_u,
         name: name_u,
@@ -3273,6 +4205,7 @@ fn read_diff_dataset(
         variables,
         names: col_names,
         formats,
+        formatted_columns,
         columns,
         rows: rows.len(),
     })
@@ -3346,6 +4279,9 @@ pub fn run_engine_cli(code: String) -> i32 {
             Ok(EngineEvent::WorkspaceFailed(e)) => {
                 eprintln!("[engine] 工作区创建失败: {e}");
                 return 1;
+            }
+            Ok(EngineEvent::AutoConnectingIom { host, port, .. }) => {
+                println!("[engine] 本地 SAS 不可用，正在自动连接 IOM {host}:{port}...");
             }
             Ok(EngineEvent::ConnectFailed { error, .. }) => {
                 eprintln!("[engine] 连接失败: {error}");
@@ -3438,13 +4374,15 @@ pub fn run_engine_cli(code: String) -> i32 {
                 }
             }
             Ok(EngineEvent::OutputFileFetched { .. }) => {}
-            Ok(EngineEvent::DatasetLoaded { .. }) => {}
+            Ok(EngineEvent::DatasetLoaded { .. } | EngineEvent::DatasetPageLoaded { .. }) => {}
             Ok(
                 EngineEvent::LibrariesRefreshed(_)
                 | EngineEvent::LibrariesReset { .. }
                 | EngineEvent::LibraryMembers { .. }
                 | EngineEvent::CompletionCatalogLoaded(_)
                 | EngineEvent::DatasetColumnsLoaded { .. }
+                | EngineEvent::SasautosLoaded(_)
+                | EngineEvent::RemoteMacroFetched { .. }
                 | EngineEvent::IoTuningApplied { .. }
                 | EngineEvent::FastCacheStatus { .. }
             ) => {}
@@ -5214,5 +6152,271 @@ mod tests {
         assert!(!metadata_log_needs_syntaxcheck_recovery("@SI:BEGIN\n@SI:END\n"));
         assert!(!metadata_log_needs_syntaxcheck_recovery("ERROR: Access denied.\n"));
         assert!(!metadata_log_needs_syntaxcheck_recovery("错误：无法访问。\n"));
+    }
+
+    #[test]
+    fn parse_dataset_filter_handles_where_if_bare_semicolon_and_rejects_multi_stmt() {
+        use super::{DatasetFilterMode, ParsedDatasetFilter, parse_dataset_filter};
+
+        assert_eq!(parse_dataset_filter("").unwrap(), None);
+        assert_eq!(parse_dataset_filter("   \t ; ; ").unwrap(), None);
+
+        assert_eq!(
+            parse_dataset_filter("sex = 'F' and age > 12").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Auto,
+                expr: "sex = 'F' and age > 12".into(),
+            })
+        );
+        assert_eq!(
+            parse_dataset_filter("  where age > 12; ").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Where,
+                expr: "age > 12".into(),
+            })
+        );
+        assert_eq!(
+            parse_dataset_filter("WHERE=(age > 12)").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Where,
+                expr: "(age > 12)".into(),
+            })
+        );
+        assert_eq!(
+            parse_dataset_filter("where(sex='M')").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Where,
+                expr: "(sex='M')".into(),
+            })
+        );
+        assert_eq!(
+            parse_dataset_filter("if find(name, 'a', 'i') > 0;").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::If,
+                expr: "find(name, 'a', 'i') > 0".into(),
+            })
+        );
+        assert_eq!(
+            parse_dataset_filter("if(age >= 13)").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::If,
+                expr: "(age >= 13)".into(),
+            })
+        );
+        // Column names starting with where/if must NOT be stripped.
+        assert_eq!(
+            parse_dataset_filter("where_flag = 1").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Auto,
+                expr: "where_flag = 1".into(),
+            })
+        );
+        assert_eq!(
+            parse_dataset_filter("if_ind = 'Y'").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Auto,
+                expr: "if_ind = 'Y'".into(),
+            })
+        );
+        // Quoted semicolons and block comments are allowed.
+        assert_eq!(
+            parse_dataset_filter("note = 'a;b' /* c;d */").unwrap(),
+            Some(ParsedDatasetFilter {
+                mode: DatasetFilterMode::Auto,
+                expr: "note = 'a;b' /* c;d */".into(),
+            })
+        );
+        // Empty keyword body and multiple statements are rejected.
+        assert!(parse_dataset_filter("where ;").is_err());
+        assert!(parse_dataset_filter("where=").is_err());
+        assert!(parse_dataset_filter("if   ").is_err());
+        assert!(parse_dataset_filter("age > 12; sex = 'F'").is_err());
+    }
+
+    #[test]
+    fn build_filtered_dataset_code_and_error_helpers() {
+        use super::{
+            build_cleanup_filtered_dataset_code, build_filtered_dataset_code,
+            extract_sas_error_message, is_where_unsupported_error,
+        };
+
+        let wcode = build_filtered_dataset_code("WORK", "CLASS", false, "age > 12", 50_000);
+        assert!(wcode.contains("data work._si_flt_tmp(drop=__saside_filter_n__);"), "{wcode}");
+        assert!(wcode.contains("set WORK.CLASS(obs=max);"), "{wcode}");
+        assert!(wcode.contains("where (age > 12);"), "{wcode}");
+        assert!(wcode.contains("if __saside_filter_n__ > 50001 then stop;"), "{wcode}");
+        assert!(wcode.contains("options &_si_n;"), "{wcode}");
+
+        let icode = build_filtered_dataset_code("RAW", "AE", true, "find(aeterm,'head','i')>0", 10);
+        assert!(icode.contains("if (find(aeterm,'head','i')>0);"), "{icode}");
+        assert!(icode.contains("if __saside_filter_n__ > 11 then stop;"), "{icode}");
+
+        let cleanup = build_cleanup_filtered_dataset_code();
+        assert!(cleanup.contains("delete _si_flt_tmp (memtype=data);"), "{cleanup}");
+
+        assert!(is_where_unsupported_error("ERROR: Function FIND is not supported in WHERE clause."));
+        assert!(is_where_unsupported_error("ERROR: WHERE clause operator not valid."));
+        assert!(is_where_unsupported_error("错误：WHERE 子句中不支持函数 FIND。"));
+        assert!(!is_where_unsupported_error("ERROR: Variable BAD_VAR is not on file."));
+        assert!(!is_where_unsupported_error("ERROR 22-322: Syntax error."));
+
+        let log = "NOTE: something\nERROR: Variable BAD is not on file.\n错误：第二行\nERROR: 第三行\nERROR: 第四行\n";
+        assert_eq!(
+            extract_sas_error_message(log).as_deref(),
+            Some("ERROR: Variable BAD is not on file.\n错误：第二行\nERROR: 第三行")
+        );
+        assert_eq!(extract_sas_error_message("NOTE: ok\nWARNING: warn\n"), None);
+    }
+
+    #[test]
+    fn parse_sasautos_log_handles_filerefs_chunks_and_quotes() {
+        let log = "\
+@SI:BEGIN
+@SI:O|(SASAUTOS 'C
+@SI:O|:\\共享 宏库\\macr
+@SI:O|os')
+@SI:F|SASAUTOS
+@SI:P|D:\\corp\\auto
+@SI:P|_one
+@SI:F|
+@SI:P|/opt/sas/mac
+@SI:P|ros_two
+@SI:F|OTHER
+@SI:P|D:\\ignored
+@SI:END
+";
+        let dirs = super::parse_sasautos_log(log).unwrap();
+        assert_eq!(
+            dirs,
+            vec![
+                r"D:\corp\auto_one".to_string(),
+                "/opt/sas/macros_two".to_string(),
+                r"C:\共享 宏库\macros".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_remote_sasautos_files_joins_unix_and_windows_paths() {
+        let remote_dirs = vec![
+            "/opt/sas/macros/".to_string(),
+            r"D:\server\macros\".to_string(),
+        ];
+        let log = "\
+@SI:BEGIN
+@SI:D|0
+@SI:M|m_very_long_
+@SI:M|name.SAS
+@SI:E|
+@SI:M|readme.txt
+@SI:E|
+@SI:D|1
+@SI:M|m_chklog.sas
+@SI:E|
+@SI:END
+";
+        let files = super::parse_remote_sasautos_files(log, &remote_dirs).unwrap();
+        assert_eq!(
+            files.get("m_very_long_name"),
+            Some(&vec!["/opt/sas/macros/m_very_long_name.SAS".to_string()])
+        );
+        assert_eq!(
+            files.get("m_chklog"),
+            Some(&vec![r"D:\server\macros\m_chklog.sas".to_string()])
+        );
+        assert!(!files.contains_key("readme"));
+    }
+
+    #[test]
+    fn build_dataset_page_code_supports_unfiltered_and_filtered_ranges() {
+        use super::{build_cleanup_page_dataset_code, build_dataset_page_code};
+        let raw = build_dataset_page_code("RAW", "ADAE", None, 2_000, 1_000);
+        assert!(raw.contains("data work._si_pg_tmp;"), "{raw}");
+        assert!(raw.contains("set RAW.ADAE(firstobs=2001 obs=3001);"), "{raw}");
+        assert!(raw.contains("options nonotes;"), "{raw}");
+
+        let w = build_dataset_page_code("WORK", "CLASS", Some((false, "age > 12")), 1_000, 500);
+        assert!(w.contains("where (age > 12);"), "{w}");
+        assert!(w.contains("if __saside_pg_n__ > 1000 then output;"), "{w}");
+        assert!(w.contains("if __saside_pg_n__ > 1501 then stop;"), "{w}");
+
+        let i = build_dataset_page_code("WORK", "CLASS", Some((true, "find(name,'a')>0")), 0, 100);
+        assert!(i.contains("if (find(name,'a')>0);"), "{i}");
+        assert!(i.contains("if __saside_pg_n__ > 0 then output;"), "{i}");
+        assert!(i.contains("if __saside_pg_n__ > 101 then stop;"), "{i}");
+
+        let cleanup = build_cleanup_page_dataset_code();
+        assert!(cleanup.contains("delete _si_pg_tmp (memtype=data);"), "{cleanup}");
+    }
+
+    #[test]
+    fn diff_custom_format_detection_and_extraction() {
+        use super::{column_needs_sas_format, extract_formatted_diff_columns, DatasetPayload};
+        use crate::diff::ColumnMeta;
+
+        let meta = |name: &str, is_numeric: bool, format: &str, varnum: usize| ColumnMeta {
+            name: name.into(),
+            is_numeric,
+            length: 8,
+            label: String::new(),
+            format: format.into(),
+            varnum,
+        };
+
+        let vars = vec![
+            meta("ID", true, "", 1),
+            meta("DT", true, "DATE9.", 2),
+            meta("AMT", true, "8.2", 3),
+            meta("BESTV", true, "BEST12.", 4),
+            meta("FLAG", true, "STATUS.", 5),
+            meta("PVAL", true, "PVALUE6.4", 6),
+            meta("NAME", false, "$20.", 7),
+            meta("NOTE", false, "$CHAR16.", 8),
+            meta("ARM", false, "$GROUP.", 9),
+            meta("UP", false, "$UPCASE.", 10),
+        ];
+        assert!(!column_needs_sas_format(&vars[0]));
+        assert!(!column_needs_sas_format(&vars[1]));
+        assert!(!column_needs_sas_format(&vars[2]));
+        assert!(!column_needs_sas_format(&vars[3]));
+        assert!(column_needs_sas_format(&vars[4]));
+        assert!(column_needs_sas_format(&vars[5]));
+        assert!(!column_needs_sas_format(&vars[6]));
+        assert!(!column_needs_sas_format(&vars[7]));
+        assert!(column_needs_sas_format(&vars[8]));
+        assert!(column_needs_sas_format(&vars[9]));
+
+        // None payload -> all None
+        assert!(extract_formatted_diff_columns(&vars, 2, None).iter().all(Option::is_none));
+
+        // Matching payload with reordered/mixed-case columns
+        let payload = DatasetPayload {
+            columns: vec![
+                "arm".into(),
+                "id".into(),
+                "FLAG".into(),
+                "pval".into(),
+                "UP".into(),
+            ],
+            rows: vec![
+                vec!["甲组".into(), "1".into(), "Yes".into(), "<.0001".into(), "ABC".into()],
+                vec!["乙组".into(), "2".into(), "Unknown".into(), "0.0421".into(), "XYZ".into()],
+            ],
+            truncated: false,
+        };
+        let extracted = extract_formatted_diff_columns(&vars, 2, Some(&payload));
+        assert!(extracted[0].is_none());
+        assert!(extracted[1].is_none());
+        assert!(extracted[2].is_none());
+        assert!(extracted[3].is_none());
+        assert_eq!(extracted[4].as_deref(), Some(&["Yes".into(), "Unknown".into()][..]));
+        assert_eq!(extracted[5].as_deref(), Some(&["<.0001".into(), "0.0421".into()][..]));
+        assert!(extracted[6].is_none());
+        assert!(extracted[7].is_none());
+        assert_eq!(extracted[8].as_deref(), Some(&["甲组".into(), "乙组".into()][..]));
+        assert_eq!(extracted[9].as_deref(), Some(&["ABC".into(), "XYZ".into()][..]));
+
+        // Row-count mismatch -> all None
+        assert!(extract_formatted_diff_columns(&vars, 3, Some(&payload)).iter().all(Option::is_none));
     }
 }

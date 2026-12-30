@@ -23,7 +23,7 @@ use crate::components::{
 
 use super::engine::{
     build_detail_sides, parse_numeric_tolerance, Cell, CellDiff, ColumnDiff, CompareRequest,
-    Dataset, DetailSegment, DetailSide, DiffData, DiffViewMode, GridPane, RowDiff,
+    Dataset, DetailFormat, DetailSegment, DetailSide, DiffData, DiffViewMode, GridPane, RowDiff,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2093,6 +2093,8 @@ impl DiffView {
         };
         let (left_cell, right_cell) = diff.cells(row, col);
         let (left_fmt, right_fmt) = diff.column_formats(col);
+        let (left_sas_fmt, right_sas_fmt) = diff.formatted_cells(row, col);
+        let (left_fmt_spec, right_fmt_spec) = diff.column_format_specs(col);
         let cdiff = diff.cell_diff(row, col);
         let delta = match (left_cell, right_cell) {
             (Some(Cell::Number(a)), Some(Cell::Number(b)))
@@ -2106,12 +2108,24 @@ impl DiffView {
             left_cell,
             right_cell,
             cdiff,
-            left_fmt,
-            right_fmt,
+            DetailFormat {
+                fmt: left_fmt,
+                sas_formatted: left_sas_fmt,
+                spec: left_fmt_spec,
+            },
+            DetailFormat {
+                fmt: right_fmt,
+                sas_formatted: right_sas_fmt,
+                spec: right_fmt_spec,
+            },
             self.detail_hex_mode,
         );
-        let left_copy = left_cell.map(Cell::display).unwrap_or_default();
-        let right_copy = right_cell.map(Cell::display).unwrap_or_default();
+        let left_copy = diff
+            .formatted_side_value(row, col, GridPane::SplitLeft)
+            .unwrap_or_default();
+        let right_copy = diff
+            .formatted_side_value(row, col, GridPane::SplitRight)
+            .unwrap_or_default();
         let mono = colors.mono_font_family.clone();
 
         v_flex()

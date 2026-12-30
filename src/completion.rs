@@ -2093,6 +2093,42 @@ pub fn build_sas_completion_items(
     build_sas_completion_items_with_snippets(doc_text, cursor_offset, invoked, catalog, &[], fetcher)
 }
 
+fn snippet_prefix_info(
+    text_before: &str,
+    replace_start: usize,
+    prefix: &str,
+    snippets: &[CodeSnippet],
+) -> (usize, String) {
+    if !snippets.is_empty() {
+        let mut snip_start = text_before.len();
+        for (idx, ch) in text_before.char_indices().rev() {
+            if crate::snippets::is_trigger_char(ch) {
+                snip_start = idx;
+            } else {
+                break;
+            }
+        }
+        if snip_start < replace_start {
+            let boundary_ok = snip_start == 0
+                || text_before[..snip_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, ';' | '(' | ',' | '='));
+            if boundary_ok {
+                let candidate = &text_before[snip_start..];
+                let c_lower = candidate.to_ascii_lowercase();
+                if snippets
+                    .iter()
+                    .any(|s| match_score(&s.trigger, &c_lower).is_some())
+                {
+                    return (snip_start, candidate.to_string());
+                }
+            }
+        }
+    }
+    (replace_start, prefix.to_string())
+}
+
 /// SAS Enterprise Guide 风格上下文自动补全主入口（含用户代码片段）。
 pub fn build_sas_completion_items_with_snippets(
     doc_text: &str,
@@ -2107,16 +2143,31 @@ pub fn build_sas_completion_items_with_snippets(
         cursor -= 1;
     }
 
-    // 1. 优先处理注释载体注解补全（** @...; / /* @... */ / 裸 @）
-    let ann_items = crate::annotations::build_completion_items(doc_text, cursor, catalog);
-    if !ann_items.is_empty() {
-        return ann_items;
-    }
-
-    // 2. 词法扫描光标前文本，识别字符串 / 注释状态
+    // 1. 词法扫描光标前文本，识别字符串 / 注释状态
     let text_before = &doc_text[..cursor];
     let (toks_before, lex_state) = scan_prefix(text_before);
     let (replace_start, prefix, trailing_ws) = current_token_info(text_before);
+
+    // 2. 优先处理注释载体注解补全（** @...; / /* @... */ / 裸 @）
+    let ann_items = crate::annotations::build_completion_items(doc_text, cursor, catalog);
+    if !ann_items.is_empty() {
+        if invoked && matches!(lex_state, LexState::Code) {
+            let (snip_start, snip_prefix) =
+                snippet_prefix_info(text_before, replace_start, &prefix, snippets);
+            let mut snippet_items = build_snippet_items(
+                doc_text,
+                snip_start,
+                cursor,
+                &snip_prefix,
+                snippets,
+                false,
+            );
+            snippet_items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+            snippet_items.extend(ann_items);
+            return snippet_items;
+        }
+        return ann_items;
+    }
 
     match lex_state {
         LexState::InComment | LexState::InSingleString => return Vec::new(),
@@ -2155,13 +2206,61 @@ pub fn build_sas_completion_items_with_snippets(
         stmt_toks
     };
 
+    let context_items = build_sas_code_context_items(
+        doc_text,
+        cursor,
+        replace_start,
+        &prefix,
+        trailing_ws,
+        invoked,
+        prior_toks,
+        &doc_syms,
+        catalog,
+        snippets,
+        fetcher,
+        !invoked,
+    );
+    if !invoked {
+        return context_items;
+    }
+
+    let (snip_start, snip_prefix) =
+        snippet_prefix_info(text_before, replace_start, &prefix, snippets);
+    let mut snippet_items = build_snippet_items(
+        doc_text,
+        snip_start,
+        cursor,
+        &snip_prefix,
+        snippets,
+        false,
+    );
+    snippet_items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+    snippet_items.extend(context_items);
+    snippet_items
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sas_code_context_items(
+    doc_text: &str,
+    cursor: usize,
+    replace_start: usize,
+    prefix: &str,
+    trailing_ws: bool,
+    invoked: bool,
+    prior_toks: &[LexTok],
+    doc_syms: &DocSymbols,
+    catalog: &mut DatasetCatalog,
+    snippets: &[CodeSnippet],
+    fetcher: Option<&CatalogFetcher>,
+    include_snippets: bool,
+) -> Vec<CompletionItem> {
     // 4. 宏变量 `&...`
     if prefix.starts_with('&') {
         return build_macro_var_items(
             doc_text,
             replace_start,
             cursor,
-            &prefix,
+            prefix,
             &doc_syms.macro_vars,
         );
     }
@@ -2171,19 +2270,21 @@ pub fn build_sas_completion_items_with_snippets(
         let p_lower = prefix[1..].to_ascii_lowercase();
         let mut items = Vec::new();
         let mut seen = HashSet::new();
-        let pct_snippets: Vec<CodeSnippet> = snippets
-            .iter()
-            .filter(|s| s.trigger.starts_with('%'))
-            .cloned()
-            .collect();
-        items.extend(build_snippet_items(
-            doc_text,
-            replace_start,
-            cursor,
-            &prefix,
-            &pct_snippets,
-            false,
-        ));
+        if include_snippets {
+            let pct_snippets: Vec<CodeSnippet> = snippets
+                .iter()
+                .filter(|s| s.trigger.starts_with('%'))
+                .cloned()
+                .collect();
+            items.extend(build_snippet_items(
+                doc_text,
+                replace_start,
+                cursor,
+                prefix,
+                &pct_snippets,
+                false,
+            ));
+        }
         for m in &doc_syms.macros {
             if let Some(score) = match_score(m, &p_lower) {
                 if seen.insert(m.to_ascii_lowercase()) {
@@ -2206,7 +2307,7 @@ pub fn build_sas_completion_items_with_snippets(
             doc_text,
             replace_start,
             cursor,
-            &prefix,
+            prefix,
             &[(1, CompletionItemKind::KEYWORD, MACRO_ITEMS)],
             80,
         ));
@@ -2458,13 +2559,13 @@ pub fn build_sas_completion_items_with_snippets(
                 ],
                 60,
             );
-            if !prefix.contains('.') {
+            if include_snippets && !prefix.contains('.') {
                 let exact_only = !invoked && prefix.len() < 2;
                 items.extend(build_snippet_items(
                     doc_text,
                     replace_start,
                     cursor,
-                    &prefix,
+                    prefix,
                     snippets,
                     exact_only,
                 ));
@@ -2490,12 +2591,16 @@ pub fn build_sas_completion_items_with_snippets(
 
     // 15. 通用兜底：仅在手动 Ctrl+Space 或至少输入 2 个字符时弹出，避免单字母或空格刷屏；
     //     句首/行首若存在精确匹配的代码片段仍允许弹出。
-    let snippet_items = if prior_toks.is_empty() && !prefix.contains('.') && (invoked || !prefix.is_empty()) {
+    let snippet_items = if include_snippets
+        && prior_toks.is_empty()
+        && !prefix.contains('.')
+        && (invoked || !prefix.is_empty())
+    {
         build_snippet_items(
             doc_text,
             replace_start,
             cursor,
-            &prefix,
+            prefix,
             snippets,
             !invoked && prefix.len() < 2,
         )
@@ -2829,5 +2934,110 @@ mod tests {
             None,
         )
         .is_empty());
+    }
+
+    #[test]
+    fn ctrl_space_invoked_shows_all_snippets_at_top_across_all_contexts() {
+        let mut cat = sample_catalog();
+        let mut snippets: Vec<CodeSnippet> = (0..87)
+            .map(|i| CodeSnippet {
+                trigger: format!("snip_{i:02}"),
+                description: format!("片段 {i}"),
+                body: format!("/* snip {i} */"),
+            })
+            .collect();
+        snippets.push(CodeSnippet {
+            trigger: "%my_mac".into(),
+            description: "宏片段".into(),
+            body: "%my_mac(x=$0);".into(),
+        });
+        snippets.push(CodeSnippet {
+            trigger: "@hdr".into(),
+            description: "头部注释".into(),
+            body: "/** header */".into(),
+        });
+        snippets.push(CodeSnippet {
+            trigger: "my-snip".into(),
+            description: "连字符片段".into(),
+            body: "data _null_; run;".into(),
+        });
+        assert_eq!(snippets.len(), 90);
+
+        // 空文件：90 个片段全部位于顶部且不被 80 条上限截断，后方保留常规 SAS 补全
+        let empty = build_sas_completion_items_with_snippets("", 0, true, &mut cat, &snippets, None);
+        let top_snips = empty
+            .iter()
+            .take_while(|i| i.kind == Some(CompletionItemKind::SNIPPET))
+            .count();
+        assert_eq!(top_snips, 90);
+        assert!(empty.len() > 90);
+
+        // 各类非句首/中间语句上下文：均在顶部展示全部 90 个片段，下方保留上下文补全
+        for ctx in [
+            "proc ",
+            "data a;\n  set ",
+            "proc sort data=sashelp.class ",
+            "if x=1 then ",
+            "data a\n",
+        ] {
+            let items = build_sas_completion_items_with_snippets(
+                ctx,
+                ctx.len(),
+                true,
+                &mut cat,
+                &snippets,
+                None,
+            );
+            let count = items
+                .iter()
+                .take_while(|i| i.kind == Some(CompletionItemKind::SNIPPET))
+                .count();
+            assert_eq!(count, 90, "context {ctx:?} should show all 90 snippets at top");
+            assert!(items.len() > 90, "context {ctx:?} should keep SAS items below snippets");
+        }
+
+        // 前缀过滤：%my / @h / my- / snip_0
+        for (input, expected_trigger, expected_start_col) in [
+            ("%my", "%my_mac", 0),
+            ("@h", "@hdr", 0),
+            ("my-", "my-snip", 0),
+            ("data a; my-", "my-snip", 8),
+        ] {
+            let items = build_sas_completion_items_with_snippets(
+                input,
+                input.len(),
+                true,
+                &mut cat,
+                &snippets,
+                None,
+            );
+            let first = items.first().expect("matching snippet");
+            assert_eq!(first.label, expected_trigger, "input {input:?}");
+            assert_eq!(first.kind, Some(CompletionItemKind::SNIPPET));
+            match first.text_edit.as_ref().unwrap() {
+                CompletionTextEdit::Edit(edit) => {
+                    assert_eq!(edit.range.start.character, expected_start_col);
+                    assert_eq!(edit.range.end.character, input.len() as u32);
+                }
+                _ => panic!("expected Edit"),
+            }
+            assert!(
+                !items
+                    .iter()
+                    .any(|i| i.kind == Some(CompletionItemKind::SNIPPET) && i.label == "snip_86"),
+                "non-matching snippet should be filtered out for {input:?}"
+            );
+        }
+
+        // 注释和单引号字符串中即使手动 Ctrl+Space 也不弹出
+        for blocked in ["/* sql", "'sql'"] {
+            let pos = if blocked.starts_with('\'') { 3 } else { blocked.len() };
+            assert!(
+                build_sas_completion_items_with_snippets(
+                    blocked, pos, true, &mut cat, &snippets, None
+                )
+                .is_empty()
+            );
+        }
     }
 }

@@ -108,6 +108,38 @@ impl SasFormat {
         }
     }
 
+    /// Returns `true` when `spec` is a plain character width format (`$w.`, `$CHARw.`, `$.`, `$`)
+    /// that does not transform character values.
+    pub fn is_plain_char_format(spec: &str) -> bool {
+        let s = spec.trim();
+        let Some(rest) = s.strip_prefix('$') else {
+            return false;
+        };
+        let body = rest.trim().trim_end_matches('.');
+        if body.is_empty() || body.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        let upper = body.to_ascii_uppercase();
+        if let Some(after_char) = upper.strip_prefix("CHAR") {
+            return after_char.is_empty() || after_char.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
+    }
+
+    /// Returns `true` when the column format is empty or fully handled locally by `SasFormat`,
+    /// and `false` when SAS IOM (`SAS Formats = "_ALL_"`) should be queried for custom/unhandled formats.
+    pub fn is_handled_builtin(is_numeric: bool, spec: &str) -> bool {
+        let s = spec.trim();
+        if s.is_empty() {
+            return true;
+        }
+        if is_numeric {
+            Self::parse_spec(s).is_some_and(|f| f.format_number(1.0).is_some())
+        } else {
+            Self::is_plain_char_format(s)
+        }
+    }
+
     /// Formats a finite SAS numeric value using recognized built-in SAS formats.
     ///
     /// Returns `None` if the value is non-finite, out of range for the format,
@@ -996,5 +1028,59 @@ mod tests {
         );
         assert_eq!(SasFormat::parse_spec("$20."), None);
         assert_eq!(SasFormat::parse_spec(""), None);
+    }
+
+    #[test]
+    fn identifies_handled_builtins_and_custom_formats() {
+        // Empty specs are always handled locally.
+        assert!(SasFormat::is_handled_builtin(true, ""));
+        assert!(SasFormat::is_handled_builtin(true, "   "));
+        assert!(SasFormat::is_handled_builtin(false, ""));
+
+        // Built-in numeric formats handled by Rust.
+        for spec in [
+            "DATE9.",
+            "YYMMDD10.",
+            "DATETIME20.",
+            "TIME8.",
+            "8.",
+            "8.2",
+            "F8.2",
+            "BEST12.",
+            "BEST.",
+            "COMMA12.2",
+            "DOLLAR10.2",
+            "PERCENT8.1",
+            "Z5.",
+            "HEX4.",
+            "ROMAN.",
+        ] {
+            assert!(SasFormat::is_handled_builtin(true, spec), "expected builtin: {spec}");
+        }
+
+        // Custom or unhandled numeric formats must fall back to SAS IOM.
+        for spec in [
+            "STATUS.",
+            "SEXF12.",
+            "TRTPN.",
+            "MY_FMT.",
+            "PVALUE6.4",
+            "NLDATE20.",
+            "WORDF.",
+        ] {
+            assert!(!SasFormat::is_handled_builtin(true, spec), "expected custom/unhandled: {spec}");
+        }
+
+        // Plain character formats do not alter text.
+        for spec in ["$8.", "$200.", "$.", "$", "$CHAR.", "$CHAR20.", "$char16."] {
+            assert!(SasFormat::is_plain_char_format(spec), "expected plain char: {spec}");
+            assert!(SasFormat::is_handled_builtin(false, spec), "expected builtin char: {spec}");
+        }
+
+        // Custom or transforming character formats must fall back to SAS IOM.
+        for spec in ["$GROUP.", "$SEXF10.", "$TRTF.", "$UPCASE20.", "$CHARFMT.", "$QUOTE."] {
+            assert!(!SasFormat::is_plain_char_format(spec), "expected non-plain char: {spec}");
+            assert!(!SasFormat::is_handled_builtin(false, spec), "expected custom char: {spec}");
+        }
     }
 }

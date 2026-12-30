@@ -4,10 +4,12 @@
 mod components;
 mod annotations;
 mod completion;
+mod dataset_grid;
 mod diff;
 mod explorer_ops;
 mod explorer_state;
 mod iom_config;
+mod macro_nav;
 mod projects;
 mod rtf;
 mod sas;
@@ -31,6 +33,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", ui::WorkspaceFind, None),
         KeyBinding::new("ctrl-shift-h", ui::WorkspaceReplace, None),
         KeyBinding::new("ctrl-g", ui::GoToLine, None),
+        KeyBinding::new("f12", ui::GoToMacroDefinition, None),
+        KeyBinding::new("alt-left", ui::NavigateBack, None),
         KeyBinding::new("ctrl-k ctrl-t", ui::SelectColorTheme, None),
         KeyBinding::new("ctrl-/", ui::CommentLines, None),
         KeyBinding::new("ctrl-shift-/", ui::UncommentLines, None),
@@ -52,6 +56,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k ctrl-shift-c", ui::ExplorerCopyRelativePath, Some("Explorer && !Input")),
         KeyBinding::new("f2", ui::ExplorerRename, Some("Explorer && !Input")),
         KeyBinding::new("delete", ui::ExplorerDelete, Some("Explorer && !Input")),
+        KeyBinding::new("ctrl-c", ui::DatasetCopy, Some("DataTable")),
+        KeyBinding::new("ctrl-shift-c", ui::DatasetCopyWithHeaders, Some("DataTable")),
+        KeyBinding::new("shift-left", ui::DatasetExtendLeft, Some("DataTable")),
+        KeyBinding::new("shift-right", ui::DatasetExtendRight, Some("DataTable")),
     ]);
 }
 

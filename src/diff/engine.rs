@@ -85,6 +85,8 @@ pub struct Dataset {
     pub variables: Vec<ColumnMeta>,
     pub names: Vec<String>,
     pub formats: Vec<Option<SasFormat>>,
+    /// SAS 服务端返回的格式化文本（按列存储；仅对自定义或本地未覆盖的格式列填充）。
+    pub formatted_columns: Vec<Option<Vec<Box<str>>>>,
     pub columns: Vec<Vec<Cell>>,
     pub rows: usize,
 }
@@ -97,6 +99,14 @@ impl Dataset {
         } else {
             format!("{}.{}", self.lib, self.name)
         }
+    }
+
+    pub fn formatted_cell(&self, col_ix: usize, row_ix: usize) -> Option<&str> {
+        self.formatted_columns
+            .get(col_ix)
+            .and_then(Option::as_deref)
+            .and_then(|col| col.get(row_ix))
+            .map(Box::as_ref)
     }
 }
 
@@ -1481,12 +1491,50 @@ impl DiffData {
         )
     }
 
-    pub fn format_cell_value(cell: &Cell, fmt: Option<&SasFormat>) -> String {
-        match cell {
-            Cell::Number(value) => fmt
-                .and_then(|f| f.format_number(*value))
-                .unwrap_or_else(|| value.to_string()),
-            other => other.display(),
+    pub fn column_format_specs(&self, column: usize) -> (Option<&str>, Option<&str>) {
+        let column = &self.columns[column];
+        (
+            column
+                .left
+                .and_then(|index| self.left.variables.get(index))
+                .map(|meta| meta.format.trim())
+                .filter(|s| !s.is_empty()),
+            column
+                .right
+                .and_then(|index| self.right.variables.get(index))
+                .map(|meta| meta.format.trim())
+                .filter(|s| !s.is_empty()),
+        )
+    }
+
+    pub fn formatted_cells(&self, row: usize, column: usize) -> (Option<&str>, Option<&str>) {
+        let Some(aligned) = self.aligned_rows.get(row) else {
+            return (None, None);
+        };
+        let column = &self.columns[column];
+        (
+            column
+                .left
+                .zip(aligned.left)
+                .and_then(|(col_ix, row_ix)| self.left.formatted_cell(col_ix, row_ix)),
+            column
+                .right
+                .zip(aligned.right)
+                .and_then(|(col_ix, row_ix)| self.right.formatted_cell(col_ix, row_ix)),
+        )
+    }
+
+    pub fn formatted_side_value(&self, row: usize, column: usize, pane: GridPane) -> Option<String> {
+        let (left, right) = self.cells(row, column);
+        let (left_fmt, right_fmt) = self.column_formats(column);
+        let (left_sas, right_sas) = self.formatted_cells(row, column);
+        match pane {
+            GridPane::SplitLeft | GridPane::Unified => {
+                left.map(|cell| format_side_cell(cell, left_sas, left_fmt, None, None))
+            }
+            GridPane::SplitRight => {
+                right.map(|cell| format_side_cell(cell, right_sas, right_fmt, None, None))
+            }
         }
     }
 
@@ -1499,9 +1547,9 @@ impl DiffData {
     ) -> (Option<String>, Option<String>) {
         let (mut left, mut right) = self.cells(row, column);
         let (left_fmt, right_fmt) = self.column_formats(column);
-        if !(diff == CellDiff::Changed
-            && matches!((left, right), (Some(Cell::Number(_)), Some(Cell::Number(_)))))
-        {
+        let (left_sas, right_sas) = self.formatted_cells(row, column);
+        let need_both_for_disambig = diff == CellDiff::Changed && left.is_some() && right.is_some();
+        if !need_both_for_disambig {
             match pane {
                 Some(GridPane::SplitLeft) => right = None,
                 Some(GridPane::SplitRight) => left = None,
@@ -1510,28 +1558,34 @@ impl DiffData {
             }
         }
         let mut left_str = left.map(|cell| {
-            let fmt = if diff == CellDiff::Same {
-                left_fmt.or(right_fmt)
-            } else {
-                left_fmt
-            };
-            Self::format_cell_value(cell, fmt)
+            format_side_cell(
+                cell,
+                left_sas,
+                left_fmt,
+                if diff == CellDiff::Same { right_sas } else { None },
+                if diff == CellDiff::Same { right_fmt } else { None },
+            )
         });
         let mut right_str = right.map(|cell| {
-            let fmt = if diff == CellDiff::Same {
-                right_fmt.or(left_fmt)
-            } else {
-                right_fmt
-            };
-            Self::format_cell_value(cell, fmt)
+            format_side_cell(
+                cell,
+                right_sas,
+                right_fmt,
+                if diff == CellDiff::Same { left_sas } else { None },
+                if diff == CellDiff::Same { left_fmt } else { None },
+            )
         });
         if diff == CellDiff::Changed
-            && let (Some(Cell::Number(a)), Some(Cell::Number(b))) = (left, right)
+            && let (Some(lc), Some(rc)) = (left, right)
             && let (Some(ls), Some(rs)) = (&left_str, &right_str)
             && ls == rs
         {
-            left_str = Some(format!("{ls} ({a})"));
-            right_str = Some(format!("{rs} ({b})"));
+            let l_raw = lc.display();
+            let r_raw = rc.display();
+            if l_raw != r_raw {
+                left_str = Some(format!("{ls} ({l_raw})"));
+                right_str = Some(format!("{rs} ({r_raw})"));
+            }
         }
         (left_str, right_str)
     }
@@ -1821,28 +1875,101 @@ fn build_detail_segments(chars: &[(char, bool)]) -> Vec<DetailSegment> {
     segments
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DetailFormat<'a> {
+    pub fmt: Option<&'a SasFormat>,
+    pub sas_formatted: Option<&'a str>,
+    pub spec: Option<&'a str>,
+}
+
+fn effective_sas_formatted<'a>(cell: &Cell, sas_fmt: Option<&'a str>) -> Option<&'a str> {
+    let text = sas_fmt?;
+    match cell {
+        Cell::Missing(_) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => Some(text),
+    }
+}
+
+fn format_side_cell(
+    cell: &Cell,
+    primary_sas: Option<&str>,
+    primary_fmt: Option<&SasFormat>,
+    fallback_sas: Option<&str>,
+    fallback_fmt: Option<&SasFormat>,
+) -> String {
+    if let Some(s) = effective_sas_formatted(cell, primary_sas) {
+        return s.to_owned();
+    }
+    if let Cell::Number(v) = cell
+        && let Some(s) = primary_fmt.and_then(|f| f.format_number(*v))
+    {
+        return s;
+    }
+    if let Some(s) = effective_sas_formatted(cell, fallback_sas) {
+        return s.to_owned();
+    }
+    if let Cell::Number(v) = cell
+        && let Some(s) = fallback_fmt.and_then(|f| f.format_number(*v))
+    {
+        return s;
+    }
+    cell.display()
+}
+
 fn detail_text<'a>(
     cell: &'a Cell,
-    fmt: Option<&SasFormat>,
+    df: DetailFormat<'a>,
 ) -> (Cow<'a, str>, &'static str, Option<String>) {
+    let spec_str = df
+        .spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| df.fmt.map(SasFormat::spec));
+    if let Some(formatted) = effective_sas_formatted(cell, df.sas_formatted) {
+        let type_label = match cell {
+            Cell::Text(_) => "文本",
+            Cell::Number(_) => "数值",
+            Cell::Bytes(_) => "原始字节",
+            Cell::Missing(Some(_)) => "特殊缺失值",
+            Cell::Missing(None) => "缺失值",
+        };
+        let raw = cell.display();
+        let meta_hint = if raw != formatted {
+            Some(match spec_str {
+                Some(spec) => format!("{spec} · 原始 {raw}"),
+                None => format!("原始 {raw}"),
+            })
+        } else {
+            spec_str
+        };
+        return (Cow::Borrowed(formatted), type_label, meta_hint);
+    }
     match cell {
-        Cell::Text(s) => (Cow::Borrowed(s), "文本", None),
-        Cell::Number(v) => match fmt.and_then(|f| f.format_number(*v).map(|s| (f, s))) {
+        Cell::Text(s) => (Cow::Borrowed(s), "文本", spec_str),
+        Cell::Number(v) => match df.fmt.and_then(|f| f.format_number(*v).map(|s| (f, s))) {
             Some((f, formatted)) => (
                 Cow::Owned(formatted),
                 "数值",
                 Some(format!("{} · 原始 {}", f.spec(), v)),
             ),
-            None => (Cow::Owned(v.to_string()), "数值", fmt.map(SasFormat::spec)),
+            None => (Cow::Owned(v.to_string()), "数值", spec_str),
         },
-        Cell::Bytes(_) => (Cow::Owned(cell.display()), "原始字节", None),
-        Cell::Missing(_) => (Cow::Owned(cell.display()), "缺失值", fmt.map(SasFormat::spec)),
+        Cell::Bytes(_) => (Cow::Owned(cell.display()), "原始字节", spec_str),
+        Cell::Missing(_) => (Cow::Owned(cell.display()), "缺失值", spec_str),
     }
 }
 
 fn build_single_detail_side(
     cell: Option<&Cell>,
-    fmt: Option<&SasFormat>,
+    df: DetailFormat<'_>,
     mark_all_changed: bool,
     hex_mode: bool,
 ) -> DetailSide {
@@ -1852,7 +1979,9 @@ fn build_single_detail_side(
             meta_hint: None,
             segments: None,
         },
-        Some(Cell::Missing(tag)) => {
+        Some(cell_ref @ Cell::Missing(tag))
+            if effective_sas_formatted(cell_ref, df.sas_formatted).is_none() =>
+        {
             let type_label = if tag.is_some() {
                 "特殊缺失值"
             } else {
@@ -1862,9 +1991,15 @@ fn build_single_detail_side(
                 Some(t) => format!(".{t}"),
                 None => ".".into(),
             };
+            let meta_hint = df
+                .spec
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| df.fmt.map(SasFormat::spec));
             DetailSide {
                 type_label,
-                meta_hint: fmt.map(SasFormat::spec),
+                meta_hint,
                 segments: Some(vec![DetailSegment::MissingTag {
                     label,
                     changed: mark_all_changed,
@@ -1872,7 +2007,7 @@ fn build_single_detail_side(
             }
         }
         Some(other) => {
-            let (raw, type_label, meta_hint) = detail_text(other, fmt);
+            let (raw, type_label, meta_hint) = detail_text(other, df);
             let chars: Vec<_> = raw.chars().map(|ch| (ch, mark_all_changed)).collect();
             let segments = if hex_mode {
                 build_detail_hex_segments(&chars)
@@ -1892,14 +2027,18 @@ pub fn build_detail_sides(
     left: Option<&Cell>,
     right: Option<&Cell>,
     diff: CellDiff,
-    left_fmt: Option<&SasFormat>,
-    right_fmt: Option<&SasFormat>,
+    left_fmt: DetailFormat<'_>,
+    right_fmt: DetailFormat<'_>,
     hex_mode: bool,
 ) -> (DetailSide, DetailSide) {
     if diff == CellDiff::Changed
         && let (Some(l), Some(r)) = (left, right)
     {
-        if matches!(l, Cell::Missing(_)) || matches!(r, Cell::Missing(_)) {
+        let left_missing_tag = matches!(l, Cell::Missing(_))
+            && effective_sas_formatted(l, left_fmt.sas_formatted).is_none();
+        let right_missing_tag = matches!(r, Cell::Missing(_))
+            && effective_sas_formatted(r, right_fmt.sas_formatted).is_none();
+        if left_missing_tag || right_missing_tag {
             return (
                 build_single_detail_side(Some(l), left_fmt, true, hex_mode),
                 build_single_detail_side(Some(r), right_fmt, true, hex_mode),
@@ -1907,11 +2046,13 @@ pub fn build_detail_sides(
         }
         let (mut left_raw, left_type, left_meta) = detail_text(l, left_fmt);
         let (mut right_raw, right_type, right_meta) = detail_text(r, right_fmt);
-        if let (Cell::Number(a), Cell::Number(b)) = (l, r)
-            && left_raw == right_raw
-        {
-            left_raw = Cow::Owned(format!("{left_raw} ({a})"));
-            right_raw = Cow::Owned(format!("{right_raw} ({b})"));
+        if left_raw == right_raw {
+            let l_raw = l.display();
+            let r_raw = r.display();
+            if l_raw != r_raw {
+                left_raw = Cow::Owned(format!("{left_raw} ({l_raw})"));
+                right_raw = Cow::Owned(format!("{right_raw} ({r_raw})"));
+            }
         }
         let (left_chars, right_chars) = diff_chars(&left_raw, &right_raw);
         let left_segments = if hex_mode {
@@ -1966,6 +2107,7 @@ mod tests {
             .collect();
         let names = cols.iter().map(|(n, _, _)| (*n).to_string()).collect();
         let formats = vec![None; cols.len()];
+        let formatted_columns = vec![None; cols.len()];
         let columns = cols.into_iter().map(|(_, _, v)| v).collect();
         Dataset {
             lib: "WORK".into(),
@@ -1979,6 +2121,7 @@ mod tests {
             variables,
             names,
             formats,
+            formatted_columns,
             columns,
             rows,
         }
@@ -2082,5 +2225,149 @@ mod tests {
         let diff = DiffData::build(left, right);
         assert!(diff.properties.has_changes());
         assert_eq!(diff.properties.changed_variables, 1);
+    }
+
+    #[test]
+    fn custom_sas_formats_display_search_detail_and_disambiguate() {
+        let mut left = mk_ds(
+            "L",
+            vec![
+                ("ID", false, vec![Cell::Text("01".into()), Cell::Text("02".into()), Cell::Text("03".into())]),
+                ("FLAG", true, vec![Cell::Number(1.0), Cell::Number(1.0), Cell::Missing(None)]),
+                ("ARM", false, vec![Cell::Text("A".into()), Cell::Text("A1".into()), Cell::Text("C".into())]),
+            ],
+        );
+        let mut right = mk_ds(
+            "R",
+            vec![
+                ("ID", false, vec![Cell::Text("01".into()), Cell::Text("02".into()), Cell::Text("03".into())]),
+                ("FLAG", true, vec![Cell::Number(2.0), Cell::Number(3.0), Cell::Missing(None)]),
+                ("ARM", false, vec![Cell::Text("B".into()), Cell::Text("A2".into()), Cell::Text("C".into())]),
+            ],
+        );
+        left.variables[1].format = "STATUS.".into();
+        right.variables[1].format = "STATUS.".into();
+        left.variables[2].format = "$GROUP.".into();
+        right.variables[2].format = "$GROUP.".into();
+
+        left.formatted_columns = vec![
+            None,
+            Some(vec!["Yes".into(), "Low".into(), "Unknown".into()]),
+            Some(vec!["甲组".into(), "Active".into(), "丙组".into()]),
+        ];
+        right.formatted_columns = vec![
+            None,
+            Some(vec!["No".into(), "Low".into(), "".into()]),
+            Some(vec!["乙组".into(), "Active".into(), "丙组".into()]),
+        ];
+
+        let diff = DiffData::build_configured(left, right, 0.0, HashSet::new(), vec!["ID".into()]);
+        assert_eq!(diff.changed_cells, 4);
+
+        // Row 0: numeric custom format (1 -> Yes, 2 -> No) and char custom format (A -> 甲组, B -> 乙组)
+        assert_eq!(
+            diff.formatted_for(0, 1, CellDiff::Changed, Some(GridPane::Unified)),
+            (Some("Yes".into()), Some("No".into()))
+        );
+        assert_eq!(
+            diff.formatted_for(0, 2, CellDiff::Changed, Some(GridPane::SplitLeft)),
+            (Some("甲组".into()), Some("乙组".into()))
+        );
+        assert_eq!(diff.formatted_side_value(0, 1, GridPane::SplitLeft).as_deref(), Some("Yes"));
+        assert_eq!(diff.formatted_side_value(0, 1, GridPane::SplitRight).as_deref(), Some("No"));
+
+        // Row 1: differing raw values mapping to identical custom label must disambiguate
+        assert_eq!(
+            diff.formatted_for(1, 1, CellDiff::Changed, Some(GridPane::Unified)),
+            (Some("Low (1)".into()), Some("Low (3)".into()))
+        );
+        assert_eq!(
+            diff.formatted_for(1, 2, CellDiff::Changed, Some(GridPane::SplitLeft)),
+            (Some("Active (A1)".into()), Some("Active (A2)".into()))
+        );
+        assert_eq!(
+            diff.formatted_for(1, 2, CellDiff::Changed, Some(GridPane::SplitRight)),
+            (Some("Active (A1)".into()), Some("Active (A2)".into()))
+        );
+
+        // Row 2: left missing cell has custom label "Unknown"; right missing cell is blank -> falls back to "." / MissingTag
+        assert_eq!(
+            diff.formatted_for(2, 1, CellDiff::Same, Some(GridPane::Unified)),
+            (Some("Unknown".into()), None)
+        );
+        assert_eq!(diff.formatted_side_value(2, 1, GridPane::SplitRight).as_deref(), Some("."));
+        assert_eq!(
+            diff.formatted_for(2, 2, CellDiff::Same, Some(GridPane::Unified)),
+            (Some("丙组".into()), None)
+        );
+
+        // Search matches custom-formatted labels
+        let vis_rows = vec![0, 1, 2];
+        let vis_cols = vec![0, 1, 2];
+        assert_eq!(diff.search_matches("甲组", &vis_rows, &vis_cols), vec![(0, 2)]);
+        assert_eq!(diff.search_matches("Unknown", &vis_rows, &vis_cols), vec![(2, 1)]);
+
+        // Detail panel shows custom formatted text + format spec & raw value hint
+        let (lc, rc) = diff.cells(0, 1);
+        let (lf, rf) = diff.column_formats(1);
+        let (ls, rs) = diff.formatted_cells(0, 1);
+        let (lsp, rsp) = diff.column_format_specs(1);
+        let (lsd, rsd) = build_detail_sides(
+            lc,
+            rc,
+            CellDiff::Changed,
+            DetailFormat { fmt: lf, sas_formatted: ls, spec: lsp },
+            DetailFormat { fmt: rf, sas_formatted: rs, spec: rsp },
+            false,
+        );
+        assert_eq!(lsd.meta_hint.as_deref(), Some("STATUS. · 原始 1"));
+        assert_eq!(rsd.meta_hint.as_deref(), Some("STATUS. · 原始 2"));
+        assert!(matches!(
+            lsd.segments.as_deref(),
+            Some([DetailSegment::Text { text, .. }]) if text == "Yes"
+        ));
+
+        // Detail panel for custom-formatted missing vs unmapped blank missing
+        let (mlc, mrc) = diff.cells(2, 1);
+        let (mls, mrs) = diff.formatted_cells(2, 1);
+        let (mlsd, mrsd) = build_detail_sides(
+            mlc,
+            mrc,
+            CellDiff::Same,
+            DetailFormat { fmt: lf, sas_formatted: mls, spec: lsp },
+            DetailFormat { fmt: rf, sas_formatted: mrs, spec: rsp },
+            false,
+        );
+        assert_eq!(mlsd.meta_hint.as_deref(), Some("STATUS. · 原始 ."));
+        assert!(matches!(
+            mlsd.segments.as_deref(),
+            Some([DetailSegment::Text { text, .. }]) if text == "Unknown"
+        ));
+        assert!(matches!(
+            mrsd.segments.as_deref(),
+            Some([DetailSegment::MissingTag { label, .. }]) if label == "."
+        ));
+
+        // Detail panel disambiguates identical custom formatted labels when raw values differ
+        let (dlc, drc) = diff.cells(1, 2);
+        let (dlf, drf) = diff.column_formats(2);
+        let (dls, drs) = diff.formatted_cells(1, 2);
+        let (dlsp, drsp) = diff.column_format_specs(2);
+        let (dlsd, drsd) = build_detail_sides(
+            dlc,
+            drc,
+            CellDiff::Changed,
+            DetailFormat { fmt: dlf, sas_formatted: dls, spec: dlsp },
+            DetailFormat { fmt: drf, sas_formatted: drs, spec: drsp },
+            false,
+        );
+        assert!(matches!(
+            dlsd.segments.as_deref(),
+            Some([DetailSegment::Text { text, .. }]) if text == "Active (A1)"
+        ));
+        assert!(matches!(
+            drsd.segments.as_deref(),
+            Some([DetailSegment::Text { text, .. }]) if text == "Active (A2)"
+        ));
     }
 }

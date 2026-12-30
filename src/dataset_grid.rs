@@ -1,0 +1,878 @@
+//! SAS 数据集视图：多单元格矩形/非连续选择、TSV 复制格式化与服务端虚拟分页 LRU 缓存。
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
+
+pub const DATASET_PAGE_SIZE: usize = 1_000;
+pub const DATASET_MAX_CACHED_PAGES: usize = 32;
+pub const DATASET_MAX_COPY_CELLS: usize = 500_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CellCoord {
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRect {
+    pub start_row: usize,
+    pub end_row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+impl CellRect {
+    pub fn single(row: usize, col: usize) -> Self {
+        Self {
+            start_row: row,
+            end_row: row,
+            start_col: col,
+            end_col: col,
+        }
+    }
+
+    pub fn from_corners(a: CellCoord, b: CellCoord) -> Self {
+        Self {
+            start_row: a.row.min(b.row),
+            end_row: a.row.max(b.row),
+            start_col: a.col.min(b.col),
+            end_col: a.col.max(b.col),
+        }
+    }
+
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        row >= self.start_row
+            && row <= self.end_row
+            && col >= self.start_col
+            && col <= self.end_col
+    }
+
+    pub fn cell_count(&self) -> usize {
+        let rows = self.end_row.saturating_sub(self.start_row).saturating_add(1);
+        let cols = self.end_col.saturating_sub(self.start_col).saturating_add(1);
+        rows.saturating_mul(cols)
+    }
+
+    fn clamp_to(&self, total_rows: usize, total_cols: usize) -> Option<Self> {
+        if total_rows == 0 || total_cols == 0 {
+            return None;
+        }
+        let max_r = total_rows - 1;
+        let max_c = total_cols - 1;
+        if self.start_row > max_r || self.start_col > max_c {
+            return None;
+        }
+        Some(Self {
+            start_row: self.start_row,
+            end_row: self.end_row.min(max_r),
+            start_col: self.start_col,
+            end_col: self.end_col.min(max_c),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyResult {
+    pub text: String,
+    pub copied_cells: usize,
+    pub copied_rows: usize,
+    pub copied_cols: usize,
+    pub skipped_unloaded: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CellSelection {
+    pub ranges: Vec<CellRect>,
+    deselected: HashSet<CellCoord>,
+    anchor: Option<CellCoord>,
+    lead: Option<CellCoord>,
+    pub dragging: bool,
+}
+
+impl CellSelection {
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+        self.deselected.clear();
+        self.anchor = None;
+        self.lead = None;
+        self.dragging = false;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub fn lead(&self) -> Option<CellCoord> {
+        self.lead
+    }
+
+    #[allow(dead_code)]
+    pub fn anchor(&self) -> Option<CellCoord> {
+        self.anchor
+    }
+
+    pub fn is_lead(&self, row: usize, col: usize) -> bool {
+        self.lead == Some(CellCoord { row, col })
+    }
+
+    pub fn is_selected(&self, row: usize, col: usize) -> bool {
+        if self.deselected.contains(&CellCoord { row, col }) {
+            return false;
+        }
+        self.ranges.iter().any(|r| r.contains(row, col))
+    }
+
+    pub fn mouse_down(&mut self, row: usize, col: usize, shift: bool, ctrl: bool) {
+        let pos = CellCoord { row, col };
+        if shift && !ctrl {
+            let anchor = self.anchor.unwrap_or(pos);
+            self.anchor = Some(anchor);
+            self.lead = Some(pos);
+            let rect = CellRect::from_corners(anchor, pos);
+            if let Some(last) = self.ranges.last_mut() {
+                *last = rect;
+            } else {
+                self.ranges.push(rect);
+            }
+            self.deselected.retain(|c| !rect.contains(c.row, c.col));
+            self.dragging = true;
+            return;
+        }
+        if ctrl {
+            if self.is_selected(row, col) {
+                self.deselected.insert(pos);
+                self.lead = Some(pos);
+                self.anchor = Some(pos);
+                self.dragging = false;
+                if self.ranges.len() == 1
+                    && self.ranges[0] == CellRect::single(row, col)
+                {
+                    self.clear();
+                }
+            } else {
+                self.deselected.remove(&pos);
+                self.ranges.push(CellRect::single(row, col));
+                self.anchor = Some(pos);
+                self.lead = Some(pos);
+                self.dragging = true;
+            }
+            return;
+        }
+        self.ranges.clear();
+        self.deselected.clear();
+        self.ranges.push(CellRect::single(row, col));
+        self.anchor = Some(pos);
+        self.lead = Some(pos);
+        self.dragging = true;
+    }
+
+    pub fn drag_to(&mut self, row: usize, col: usize) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let pos = CellCoord { row, col };
+        if self.lead == Some(pos) {
+            return false;
+        }
+        let anchor = self.anchor.unwrap_or(pos);
+        let rect = CellRect::from_corners(anchor, pos);
+        if let Some(last) = self.ranges.last_mut() {
+            *last = rect;
+        } else {
+            self.ranges.push(rect);
+        }
+        self.deselected.retain(|c| !rect.contains(c.row, c.col));
+        self.lead = Some(pos);
+        true
+    }
+
+    pub fn stop_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    pub fn right_click(&mut self, row: usize, col: usize) {
+        if !self.is_selected(row, col) {
+            self.mouse_down(row, col, false, false);
+            self.stop_drag();
+        }
+    }
+
+    pub fn move_lead(
+        &mut self,
+        d_row: isize,
+        d_col: isize,
+        extend: bool,
+        total_rows: usize,
+        total_cols: usize,
+    ) -> Option<CellCoord> {
+        if total_rows == 0 || total_cols == 0 {
+            return None;
+        }
+        let cur = self.lead.unwrap_or(CellCoord { row: 0, col: 0 });
+        let next_row = (cur.row as isize + d_row).clamp(0, total_rows as isize - 1) as usize;
+        let next_col = (cur.col as isize + d_col).clamp(0, total_cols as isize - 1) as usize;
+        self.move_to(next_row, next_col, extend, total_rows, total_cols)
+    }
+
+    pub fn move_to(
+        &mut self,
+        row: usize,
+        col: usize,
+        extend: bool,
+        total_rows: usize,
+        total_cols: usize,
+    ) -> Option<CellCoord> {
+        if total_rows == 0 || total_cols == 0 {
+            return None;
+        }
+        let target = CellCoord {
+            row: row.min(total_rows - 1),
+            col: col.min(total_cols - 1),
+        };
+        if extend {
+            let anchor = self.anchor.unwrap_or(target);
+            self.anchor = Some(anchor);
+            self.lead = Some(target);
+            let rect = CellRect::from_corners(anchor, target);
+            if let Some(last) = self.ranges.last_mut() {
+                *last = rect;
+            } else {
+                self.ranges.push(rect);
+            }
+            self.deselected.retain(|c| !rect.contains(c.row, c.col));
+        } else {
+            self.ranges.clear();
+            self.deselected.clear();
+            self.ranges.push(CellRect::single(target.row, target.col));
+            self.anchor = Some(target);
+            self.lead = Some(target);
+        }
+        self.dragging = false;
+        Some(target)
+    }
+
+    pub fn select_all(&mut self, total_rows: usize, total_cols: usize) {
+        if total_rows == 0 || total_cols == 0 {
+            self.clear();
+            return;
+        }
+        self.ranges.clear();
+        self.deselected.clear();
+        self.ranges.push(CellRect {
+            start_row: 0,
+            end_row: total_rows - 1,
+            start_col: 0,
+            end_col: total_cols - 1,
+        });
+        if self.anchor.is_none() {
+            self.anchor = Some(CellCoord { row: 0, col: 0 });
+        }
+        if self.lead.is_none() {
+            self.lead = Some(CellCoord { row: 0, col: 0 });
+        }
+        self.dragging = false;
+    }
+
+    pub fn select_row(&mut self, row: usize, total_cols: usize) {
+        if total_cols == 0 {
+            return;
+        }
+        self.ranges.clear();
+        self.deselected.clear();
+        self.ranges.push(CellRect {
+            start_row: row,
+            end_row: row,
+            start_col: 0,
+            end_col: total_cols - 1,
+        });
+        self.anchor = Some(CellCoord { row, col: 0 });
+        self.lead = Some(CellCoord { row, col: 0 });
+        self.dragging = false;
+    }
+
+    pub fn select_col(&mut self, col: usize, total_rows: usize) {
+        if total_rows == 0 {
+            return;
+        }
+        self.ranges.clear();
+        self.deselected.clear();
+        self.ranges.push(CellRect {
+            start_row: 0,
+            end_row: total_rows - 1,
+            start_col: col,
+            end_col: col,
+        });
+        self.anchor = Some(CellCoord { row: 0, col });
+        self.lead = Some(CellCoord { row: 0, col });
+        self.dragging = false;
+    }
+
+    pub fn selected_count(&self, total_rows: usize, total_cols: usize) -> usize {
+        if self.ranges.is_empty() || total_rows == 0 || total_cols == 0 {
+            return 0;
+        }
+        if self.ranges.len() == 1 {
+            let Some(rect) = self.ranges[0].clamp_to(total_rows, total_cols) else {
+                return 0;
+            };
+            let removed = self
+                .deselected
+                .iter()
+                .filter(|c| rect.contains(c.row, c.col))
+                .count();
+            return rect.cell_count().saturating_sub(removed);
+        }
+        let mut total = 0usize;
+        let mut counted_rects: Vec<CellRect> = Vec::with_capacity(self.ranges.len());
+        for raw in &self.ranges {
+            let Some(rect) = raw.clamp_to(total_rows, total_cols) else {
+                continue;
+            };
+            let raw_cells = rect.cell_count();
+            if raw_cells > DATASET_MAX_COPY_CELLS {
+                return DATASET_MAX_COPY_CELLS;
+            }
+            for r in rect.start_row..=rect.end_row {
+                for c in rect.start_col..=rect.end_col {
+                    if self.deselected.contains(&CellCoord { row: r, col: c }) {
+                        continue;
+                    }
+                    if counted_rects.iter().any(|prev| prev.contains(r, c)) {
+                        continue;
+                    }
+                    total += 1;
+                    if total >= DATASET_MAX_COPY_CELLS {
+                        return total;
+                    }
+                }
+            }
+            counted_rects.push(rect);
+        }
+        total
+    }
+
+    pub fn summary_label(&self, total_rows: usize, total_cols: usize) -> Option<String> {
+        if self.ranges.is_empty() || total_rows == 0 || total_cols == 0 {
+            return None;
+        }
+        if self.ranges.len() == 1 && self.deselected.is_empty() {
+            let rect = self.ranges[0].clamp_to(total_rows, total_cols)?;
+            let r_cnt = rect.end_row - rect.start_row + 1;
+            let c_cnt = rect.end_col - rect.start_col + 1;
+            if r_cnt == 1 && c_cnt == 1 {
+                return Some(format!(
+                    "已选 1 个单元格 (行 {}, 列 {})",
+                    rect.start_row + 1,
+                    rect.start_col + 1
+                ));
+            }
+            return Some(format!("已选 {r_cnt} 行 × {c_cnt} 列"));
+        }
+        let count = self.selected_count(total_rows, total_cols);
+        if count == 0 {
+            None
+        } else if count >= DATASET_MAX_COPY_CELLS {
+            Some(format!("已选 {count}+ 个单元格"))
+        } else {
+            Some(format!("已选 {count} 个单元格"))
+        }
+    }
+
+    pub fn format_tsv<'a>(
+        &self,
+        total_rows: usize,
+        total_cols: usize,
+        include_headers: bool,
+        col_name: impl Fn(usize) -> &'a str,
+        cell_value: impl Fn(usize, usize) -> Option<&'a str>,
+    ) -> Option<CopyResult> {
+        if self.ranges.is_empty() || total_rows == 0 || total_cols == 0 {
+            return None;
+        }
+
+        let single_rect = if self.ranges.len() == 1 && self.deselected.is_empty() {
+            self.ranges[0].clamp_to(total_rows, total_cols)
+        } else {
+            None
+        };
+
+        // 单个单元格（不含表头）：直接返回原始值，不附加多余换行或引号。
+        if !include_headers
+            && let Some(rect) = single_rect
+            && rect.start_row == rect.end_row
+            && rect.start_col == rect.end_col
+        {
+            return match cell_value(rect.start_row, rect.start_col) {
+                Some(val) => Some(CopyResult {
+                    text: val.to_string(),
+                    copied_cells: 1,
+                    copied_rows: 1,
+                    copied_cols: 1,
+                    skipped_unloaded: 0,
+                    truncated: false,
+                }),
+                None => Some(CopyResult {
+                    text: String::new(),
+                    copied_cells: 0,
+                    copied_rows: 0,
+                    copied_cols: 0,
+                    skipped_unloaded: 1,
+                    truncated: false,
+                }),
+            };
+        }
+
+        let mut selected_rows = BTreeSet::new();
+        let mut selected_cols = BTreeSet::new();
+        let mut truncated = false;
+
+        if let Some(rect) = single_rect {
+            let cols_count = rect.end_col - rect.start_col + 1;
+            let max_rows = (DATASET_MAX_COPY_CELLS / cols_count.max(1)).max(1);
+            let total_rect_rows = rect.end_row - rect.start_row + 1;
+            let end_row = if total_rect_rows > max_rows {
+                truncated = true;
+                rect.start_row + max_rows - 1
+            } else {
+                rect.end_row
+            };
+            selected_rows.extend(rect.start_row..=end_row);
+            selected_cols.extend(rect.start_col..=rect.end_col);
+        } else {
+            for raw in &self.ranges {
+                let Some(rect) = raw.clamp_to(total_rows, total_cols) else {
+                    continue;
+                };
+                for c in rect.start_col..=rect.end_col {
+                    selected_cols.insert(c);
+                }
+                for r in rect.start_row..=rect.end_row {
+                    let row_has_cell = (rect.start_col..=rect.end_col)
+                        .any(|c| !self.deselected.contains(&CellCoord { row: r, col: c }));
+                    if row_has_cell {
+                        selected_rows.insert(r);
+                        if selected_rows.len().saturating_mul(selected_cols.len().max(1))
+                            > DATASET_MAX_COPY_CELLS
+                        {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+                if truncated {
+                    break;
+                }
+            }
+        }
+
+        if selected_rows.is_empty() || selected_cols.is_empty() {
+            return None;
+        }
+
+        let cols: Vec<usize> = selected_cols.into_iter().collect();
+        let mut text = String::new();
+        let mut copied_cells = 0usize;
+        let mut copied_rows = 0usize;
+        let mut skipped_unloaded = 0usize;
+
+        if include_headers {
+            for (i, &c) in cols.iter().enumerate() {
+                if i > 0 {
+                    text.push('\t');
+                }
+                push_tsv_field(&mut text, col_name(c));
+            }
+            text.push('\n');
+        }
+
+        let mut emitted_rows = 0usize;
+        for r in selected_rows {
+            if emitted_rows > 0 {
+                text.push('\n');
+            }
+            emitted_rows += 1;
+            copied_rows += 1;
+            for (i, &c) in cols.iter().enumerate() {
+                if i > 0 {
+                    text.push('\t');
+                }
+                if !self.is_selected(r, c) {
+                    continue;
+                }
+                match cell_value(r, c) {
+                    Some(val) => {
+                        push_tsv_field(&mut text, val);
+                        copied_cells += 1;
+                    }
+                    None => {
+                        skipped_unloaded += 1;
+                    }
+                }
+            }
+        }
+
+        Some(CopyResult {
+            text,
+            copied_cells,
+            copied_rows,
+            copied_cols: cols.len(),
+            skipped_unloaded,
+            truncated,
+        })
+    }
+}
+
+pub fn push_tsv_field(out: &mut String, field: &str) {
+    if field.contains(['\t', '\n', '\r', '"']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+pub fn format_tsv_row<'a>(col_count: usize, cell: impl Fn(usize) -> &'a str) -> String {
+    let mut out = String::new();
+    for c in 0..col_count {
+        if c > 0 {
+            out.push('\t');
+        }
+        push_tsv_field(&mut out, cell(c));
+    }
+    out
+}
+
+/// 服务端虚拟分页 LRU 缓存。第 0 页保存在 `DatasetTable::rows` 中以避免重复拷贝。
+#[derive(Clone, Debug)]
+pub struct VirtualPageCache {
+    pub page_size: usize,
+    total_rows: usize,
+    pub has_more_unknown_end: bool,
+    pages: HashMap<usize, Vec<Vec<String>>>,
+    page_lru: VecDeque<usize>,
+    loading_pages: HashSet<usize>,
+    visible_rows: Range<usize>,
+}
+
+impl Default for VirtualPageCache {
+    fn default() -> Self {
+        Self::new_complete(0)
+    }
+}
+
+impl VirtualPageCache {
+    pub fn new_complete(rows_len: usize) -> Self {
+        Self {
+            page_size: DATASET_PAGE_SIZE,
+            total_rows: rows_len,
+            has_more_unknown_end: false,
+            pages: HashMap::new(),
+            page_lru: VecDeque::new(),
+            loading_pages: HashSet::new(),
+            visible_rows: 0..0,
+        }
+    }
+
+    pub fn new_virtual(total_rows: usize, has_more_unknown_end: bool) -> Self {
+        Self {
+            page_size: DATASET_PAGE_SIZE,
+            total_rows,
+            has_more_unknown_end,
+            pages: HashMap::new(),
+            page_lru: VecDeque::new(),
+            loading_pages: HashSet::new(),
+            visible_rows: 0..0,
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn is_virtual(&self, page0_len: usize) -> bool {
+        self.total_rows > page0_len || self.has_more_unknown_end
+    }
+
+    pub fn cached_row_count(&self, page0_len: usize) -> usize {
+        page0_len + self.pages.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        !self.loading_pages.is_empty()
+    }
+
+    pub fn set_visible_range(&mut self, range: Range<usize>) {
+        self.visible_rows = range;
+        if self.pages.is_empty() {
+            return;
+        }
+        let start_p = self.visible_rows.start / self.page_size;
+        let end_p = self.visible_rows.end.saturating_sub(1) / self.page_size;
+        for p in start_p..=end_p {
+            if p >= 1 && self.pages.contains_key(&p) {
+                self.touch_lru(p);
+            }
+        }
+    }
+
+    pub fn row_slice<'a>(&'a self, page0: &'a [Vec<String>], source_row: usize) -> Option<&'a [String]> {
+        if source_row < page0.len() {
+            return page0.get(source_row).map(Vec::as_slice);
+        }
+        let page_idx = source_row / self.page_size;
+        let inner_idx = source_row % self.page_size;
+        if page_idx == 0 {
+            return None;
+        }
+        self.pages
+            .get(&page_idx)
+            .and_then(|rows| rows.get(inner_idx))
+            .map(Vec::as_slice)
+    }
+
+    pub fn missing_pages_for_visible(&self, page0_len: usize) -> Vec<usize> {
+        if !self.is_virtual(page0_len) || self.total_rows == 0 || self.visible_rows.is_empty() {
+            return Vec::new();
+        }
+        let max_page = self.total_rows.saturating_sub(1) / self.page_size;
+        let start_page = (self.visible_rows.start / self.page_size).saturating_sub(1);
+        let end_page = (self.visible_rows.end.saturating_sub(1) / self.page_size)
+            .saturating_add(1)
+            .min(max_page);
+        let mut missing = Vec::new();
+        for p in start_page..=end_page {
+            if p == 0 {
+                continue;
+            }
+            if !self.pages.contains_key(&p) && !self.loading_pages.contains(&p) {
+                missing.push(p);
+            }
+        }
+        missing
+    }
+
+    pub fn mark_loading(&mut self, page_idx: usize) {
+        if page_idx >= 1 {
+            self.loading_pages.insert(page_idx);
+        }
+    }
+
+    pub fn clear_loading(&mut self, page_idx: usize) {
+        self.loading_pages.remove(&page_idx);
+    }
+
+    pub fn insert_page(
+        &mut self,
+        page0_len: usize,
+        offset: usize,
+        mut rows: Vec<Vec<String>>,
+        col_count: usize,
+        has_more: bool,
+        total_rows: Option<u64>,
+    ) {
+        let page_idx = offset / self.page_size;
+        self.loading_pages.remove(&page_idx);
+        for row in &mut rows {
+            row.resize(col_count, String::new());
+        }
+        let fetched_len = rows.len();
+        if page_idx >= 1 {
+            self.pages.insert(page_idx, rows);
+            self.touch_lru(page_idx);
+            self.evict_if_needed();
+        }
+
+        if let Some(total) = total_rows {
+            self.total_rows = (usize::try_from(total).unwrap_or(usize::MAX)).max(page0_len);
+            self.has_more_unknown_end = false;
+        } else if self.has_more_unknown_end {
+            let end_pos = offset.saturating_add(fetched_len);
+            if has_more {
+                self.total_rows = self
+                    .total_rows
+                    .max(end_pos.saturating_add(self.page_size));
+            } else {
+                self.total_rows = end_pos.max(page0_len);
+                self.has_more_unknown_end = false;
+            }
+        }
+    }
+
+    fn touch_lru(&mut self, page_idx: usize) {
+        self.page_lru.retain(|&p| p != page_idx);
+        self.page_lru.push_back(page_idx);
+    }
+
+    fn evict_if_needed(&mut self) {
+        let vis_start = self.visible_rows.start / self.page_size;
+        let vis_end = self.visible_rows.end.saturating_sub(1) / self.page_size;
+        let mut attempts = self.page_lru.len();
+        while self.pages.len() > DATASET_MAX_CACHED_PAGES && attempts > 0 {
+            attempts -= 1;
+            let Some(oldest) = self.page_lru.pop_front() else {
+                break;
+            };
+            let is_visible = !self.visible_rows.is_empty() && oldest >= vis_start && oldest <= vis_end;
+            if is_visible {
+                self.page_lru.push_back(oldest);
+                continue;
+            }
+            self.pages.remove(&oldest);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_selection_supports_drag_shift_ctrl_keyboard_and_select_all() {
+        let mut sel = CellSelection::default();
+        sel.mouse_down(1, 1, false, false);
+        assert!(sel.is_selected(1, 1));
+        assert_eq!(sel.selected_count(10, 10), 1);
+
+        // 反向拖拽矩形
+        assert!(sel.drag_to(3, 0));
+        assert!(!sel.drag_to(3, 0));
+        assert!(sel.is_selected(1, 0));
+        assert!(sel.is_selected(2, 1));
+        assert!(sel.is_selected(3, 0));
+        assert!(!sel.is_selected(0, 0));
+        assert_eq!(sel.selected_count(10, 10), 6);
+        assert_eq!(
+            sel.summary_label(10, 10).as_deref(),
+            Some("已选 3 行 × 2 列")
+        );
+        sel.stop_drag();
+        assert!(!sel.drag_to(5, 5));
+
+        // Ctrl+Click 取消单格，再 Ctrl+Click 添加另一格
+        sel.mouse_down(2, 1, false, true);
+        assert!(!sel.is_selected(2, 1));
+        assert_eq!(sel.selected_count(10, 10), 5);
+        sel.mouse_down(7, 4, false, true);
+        assert!(sel.is_selected(7, 4));
+        assert_eq!(sel.selected_count(10, 10), 6);
+
+        // 右键选中区域内保持多选，区域外重置为单格
+        sel.right_click(1, 0);
+        assert_eq!(sel.selected_count(10, 10), 6);
+        sel.right_click(9, 9);
+        assert_eq!(sel.selected_count(10, 10), 1);
+        assert!(sel.is_selected(9, 9));
+
+        // Shift+Arrow 扩展选区
+        assert_eq!(
+            sel.move_lead(-1, -2, true, 10, 10),
+            Some(CellCoord { row: 8, col: 7 })
+        );
+        assert_eq!(sel.selected_count(10, 10), 6);
+
+        // 百万级 Ctrl+A 为 O(1)
+        sel.select_all(1_000_000, 50);
+        assert!(sel.is_selected(500_000, 25));
+        assert_eq!(sel.selected_count(1_000_000, 50), 50_000_000);
+        assert_eq!(
+            sel.summary_label(1_000_000, 50).as_deref(),
+            Some("已选 1000000 行 × 50 列")
+        );
+    }
+
+    #[test]
+    fn format_tsv_handles_single_rect_non_contiguous_headers_and_unloaded() {
+        let cols = ["ID", "Name", "Note"];
+        let data = [
+            ["1", "Alice", "ok"],
+            ["2", "Bob\tB", "line1\nline2"],
+            ["3", "Say \"Hi\"", "end"],
+        ];
+        let mut sel = CellSelection::default();
+        // 单格不带表头返回原值
+        sel.mouse_down(1, 1, false, false);
+        let one = sel
+            .format_tsv(3, 3, false, |c| cols[c], |r, c| Some(data[r][c]))
+            .unwrap();
+        assert_eq!(one.text, "Bob\tB");
+        assert_eq!(one.copied_cells, 1);
+
+        // 矩形带表头与特殊字符转义
+        sel.drag_to(2, 2);
+        let rect = sel
+            .format_tsv(3, 3, true, |c| cols[c], |r, c| Some(data[r][c]))
+            .unwrap();
+        assert_eq!(
+            rect.text,
+            "Name\tNote\n\"Bob\tB\"\t\"line1\nline2\"\n\"Say \"\"Hi\"\"\"\tend"
+        );
+        assert_eq!(rect.copied_cells, 4);
+        assert_eq!(rect.copied_rows, 2);
+        assert_eq!(rect.copied_cols, 2);
+
+        // 非连续多选 + 未加载分页统计
+        sel.mouse_down(0, 0, false, false);
+        sel.mouse_down(2, 2, false, true);
+        let multi = sel
+            .format_tsv(
+                3,
+                3,
+                false,
+                |c| cols[c],
+                |r, c| if r == 2 { None } else { Some(data[r][c]) },
+            )
+            .unwrap();
+        assert_eq!(multi.text, "1\t\n\t");
+        assert_eq!(multi.copied_cells, 1);
+        assert_eq!(multi.skipped_unloaded, 1);
+    }
+
+    #[test]
+    fn virtual_page_cache_tracks_visible_prefetch_lru_and_unknown_end() {
+        let page0: Vec<Vec<String>> = (0..DATASET_PAGE_SIZE)
+            .map(|i| vec![i.to_string()])
+            .collect();
+        let mut cache = VirtualPageCache::new_virtual(100_000, false);
+        cache.set_visible_range(0..20);
+        // 预取第 1 页（跳过已加载的第 0 页）
+        assert_eq!(cache.missing_pages_for_visible(page0.len()), vec![1]);
+        cache.set_visible_range(50_000..50_030);
+        assert_eq!(
+            cache.missing_pages_for_visible(page0.len()),
+            vec![49, 50, 51]
+        );
+        cache.mark_loading(50);
+        assert_eq!(cache.missing_pages_for_visible(page0.len()), vec![49, 51]);
+        let page50: Vec<Vec<String>> = (50_000..51_000).map(|i| vec![i.to_string()]).collect();
+        cache.insert_page(page0.len(), 50_000, page50, 1, true, None);
+        assert_eq!(
+            cache.row_slice(&page0, 50_042),
+            Some(&["50042".to_string()][..])
+        );
+        assert_eq!(cache.row_slice(&page0, 12), Some(&["12".to_string()][..]));
+        assert!(cache.row_slice(&page0, 49_000).is_none());
+
+        // LRU 淘汰保留当前可见页 50
+        for p in 1..=(DATASET_MAX_CACHED_PAGES + 5) {
+            if p == 50 {
+                continue;
+            }
+            cache.insert_page(page0.len(), p * DATASET_PAGE_SIZE, vec![vec![p.to_string()]], 1, true, None);
+        }
+        assert!(cache.pages.len() <= DATASET_MAX_CACHED_PAGES);
+        assert!(cache.pages.contains_key(&50));
+
+        // 未知总行数（筛选模式）：渐进增长并在 !has_more 时收口
+        let mut filt = VirtualPageCache::new_virtual(DATASET_PAGE_SIZE * 2, true);
+        filt.insert_page(DATASET_PAGE_SIZE, DATASET_PAGE_SIZE, vec![vec!["x".into()]; 500], 1, false, None);
+        assert_eq!(filt.total_rows(), 1_500);
+        assert!(!filt.has_more_unknown_end);
+    }
+}

@@ -54,6 +54,8 @@ gpui_kit::actions!(
         WorkspaceFind,
         WorkspaceReplace,
         GoToLine,
+        GoToMacroDefinition,
+        NavigateBack,
         SelectColorTheme,
         CommentLines,
         UncommentLines,
@@ -66,7 +68,11 @@ gpui_kit::actions!(
         ExplorerCopyPath,
         ExplorerCopyRelativePath,
         ExplorerRename,
-        ExplorerDelete
+        ExplorerDelete,
+        DatasetCopy,
+        DatasetCopyWithHeaders,
+        DatasetExtendLeft,
+        DatasetExtendRight
     ]
 );
 
@@ -215,7 +221,7 @@ const MATCH_BG: Swatch = Swatch([0x604621, 0xffedab, 0x584525, 0xffec97, 0x493d0
 const CURRENT_MATCH_BG: Swatch = Swatch([0x784211, 0xffca70, 0x6a3618, 0xffcd77, 0x632900, 0xffc45e, 0xd19a6644]);
 const MATCH_FILL: Swatch = Swatch([0xd99737, 0xffcf46, 0xd19a66, 0xffcd33, 0xe7cb00, 0xffda00, 0xffffff22]);
 const MATCH_OUTLINE: Swatch = Swatch([0xffb454, 0x9b4a00, 0xe5c07b, 0x8a4b00, 0xffff00, 0x6a2800, 0xffffff5a]);
-const MAX_DATASET_ROWS: u64 = 50_000;
+const MAX_DATASET_ROWS: u64 = crate::dataset_grid::DATASET_PAGE_SIZE as u64;
 const MAX_DIFF_ROWS: u64 = 50_000;
 
 static APP_LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLock::new(|| {
@@ -438,6 +444,7 @@ fn apply_color_theme(choice: &ColorTheme, appearance: WindowAppearance, cx: &mut
         syntax.preproc = token(Swatch([0xc586c0, 0x871094, 0x56b6c2, 0xa62c68, 0xff91ff, 0x630063, 0xd19a66]));
         syntax.variable_special = if palette == Palette::OneDarkPro { syntax.preproc } else { syntax.variable };
         syntax.operator = token(FG);
+        syntax.link_text = token(LINK);
         theme.highlight_theme = Arc::new(hl);
     });
 }
@@ -976,7 +983,7 @@ fn group_drop_preview(side: Option<DropSide>, external: bool) -> AnyElement {
 
 enum DatasetStatus {
     Loading,
-    Ready { loaded: usize },
+    Ready { loaded: usize, truncated: bool },
     Error(String),
 }
 
@@ -986,12 +993,21 @@ enum TabContent {
         info: DatasetInfo,
         status: DatasetStatus,
         table: Entity<TableState<DatasetTable>>,
+        filter_input: Entity<InputState>,
+        applied_filter: Option<String>,
+        filter_error: Option<String>,
+        filter_loading: bool,
+        filter_request_seq: u64,
+        _filter_sub: Subscription,
     },
     Diff(Entity<DiffView>),
     RtfPreview(Entity<crate::rtf::RtfPreviewView>),
 }
 
 struct Tab {
+    nav_id: u64,
+    nav_path: Arc<std::sync::RwLock<Option<PathBuf>>>,
+    remote_source: Option<String>,
     path: Option<PathBuf>,
     title: String,
     dirty: bool,
@@ -1081,26 +1097,56 @@ impl DatasetSelection {
     }
 }
 
-#[derive(Clone, Default)]
+struct DatasetPageCtx {
+    lib: String,
+    name: String,
+    filter: Option<String>,
+    request_seq: u64,
+    tx: Arc<std::sync::RwLock<crate::sas::engine::CommandSender>>,
+}
+
 struct DatasetTable {
     columns: Vec<String>,
     widths: Vec<f32>,
     numeric: Vec<bool>,
+    /// 第 0 页（或完整小数据集）的行数据；后续页存放在 `pages` LRU 缓存中。
     rows: Vec<Vec<String>>,
-    order: Vec<usize>,
+    /// 未排序时保持 `None`，避免为百万行数据集分配索引数组。
+    order: Option<Vec<usize>>,
+    pages: crate::dataset_grid::VirtualPageCache,
+    selection: crate::dataset_grid::CellSelection,
+    right_clicked_cell: Option<crate::dataset_grid::CellCoord>,
+    page_ctx: Option<DatasetPageCtx>,
+    page_fetch_task: Task<()>,
+}
+
+impl Default for DatasetTable {
+    fn default() -> Self {
+        Self {
+            columns: Vec::new(),
+            widths: Vec::new(),
+            numeric: Vec::new(),
+            rows: Vec::new(),
+            order: None,
+            pages: crate::dataset_grid::VirtualPageCache::default(),
+            selection: crate::dataset_grid::CellSelection::default(),
+            right_clicked_cell: None,
+            page_ctx: None,
+            page_fetch_task: Task::ready(()),
+        }
+    }
 }
 
 impl DatasetTable {
-    fn from_payload(payload: &DatasetPayload) -> Self {
-        Self::from_rows(payload.columns.clone(), payload.rows.clone())
-    }
-
     fn from_rows(columns: Vec<String>, mut rows: Vec<Vec<String>>) -> Self {
         let col_count = columns.len();
         let mut widths: Vec<f32> = columns.iter().map(|c| cell_width(c)).collect();
         let mut numeric = vec![true; col_count];
         for row in rows.iter_mut() {
             row.resize(col_count, String::new());
+        }
+        // 仅采样前 200 行计算列宽与数值对齐，避免大数据集阻塞 UI 线程。
+        for row in rows.iter().take(200) {
             for (i, cell) in row.iter().enumerate() {
                 let w = cell_width(cell);
                 if w > widths[i] {
@@ -1111,14 +1157,150 @@ impl DatasetTable {
                 }
             }
         }
-        let order = (0..rows.len()).collect();
+        let len = rows.len();
         Self {
             columns,
             widths,
             numeric,
             rows,
-            order,
+            order: None,
+            pages: crate::dataset_grid::VirtualPageCache::new_complete(len),
+            selection: crate::dataset_grid::CellSelection::default(),
+            right_clicked_cell: None,
+            page_ctx: None,
+            page_fetch_task: Task::ready(()),
         }
+    }
+
+    fn from_virtual_page0(
+        payload: &DatasetPayload,
+        total_rows: usize,
+        has_more_unknown_end: bool,
+        page_ctx: DatasetPageCtx,
+    ) -> Self {
+        let mut table = Self::from_rows(payload.columns.clone(), payload.rows.clone());
+        if payload.truncated {
+            let effective_total = total_rows.max(
+                table
+                    .rows
+                    .len()
+                    .saturating_add(crate::dataset_grid::DATASET_PAGE_SIZE),
+            );
+            table.pages = crate::dataset_grid::VirtualPageCache::new_virtual(
+                effective_total,
+                has_more_unknown_end,
+            );
+            table.page_ctx = Some(page_ctx);
+        }
+        table
+    }
+
+    fn is_fully_loaded(&self) -> bool {
+        !self.pages.is_virtual(self.rows.len())
+    }
+
+    fn is_virtual(&self) -> bool {
+        self.pages.is_virtual(self.rows.len())
+    }
+
+    fn total_rows(&self) -> usize {
+        self.order
+            .as_ref()
+            .map_or_else(|| self.pages.total_rows(), Vec::len)
+    }
+
+    fn cached_rows(&self) -> usize {
+        self.pages.cached_row_count(self.rows.len())
+    }
+
+    fn cell_value(&self, display_row_ix: usize, col_ix: usize) -> Option<&str> {
+        let source_row = match &self.order {
+            Some(ord) => *ord.get(display_row_ix)?,
+            None => display_row_ix,
+        };
+        let row = self.pages.row_slice(&self.rows, source_row)?;
+        row.get(col_ix).map(String::as_str)
+    }
+
+    fn insert_virtual_page(
+        &mut self,
+        offset: usize,
+        rows: Vec<Vec<String>>,
+        has_more: bool,
+        total_rows: Option<u64>,
+    ) {
+        let col_count = self.columns.len();
+        self.pages
+            .insert_page(self.rows.len(), offset, rows, col_count, has_more, total_rows);
+    }
+
+    fn clear_loading_page(&mut self, offset: usize) {
+        let page_idx = offset / self.pages.page_size;
+        self.pages.clear_loading(page_idx);
+    }
+
+    fn dispatch_needed_pages(&mut self) {
+        let Some(ctx) = self.page_ctx.as_ref() else {
+            return;
+        };
+        let missing = self.pages.missing_pages_for_visible(self.rows.len());
+        if missing.is_empty() {
+            return;
+        }
+        let Ok(tx) = ctx.tx.read() else {
+            return;
+        };
+        let limit = self.pages.page_size as u64;
+        for page_idx in missing {
+            self.pages.mark_loading(page_idx);
+            let offset = (page_idx * self.pages.page_size) as u64;
+            tx.load_dataset_page(
+                &ctx.lib,
+                &ctx.name,
+                ctx.filter.clone(),
+                offset,
+                limit,
+                ctx.request_seq,
+            );
+        }
+    }
+
+    fn copy_selection(&self, include_headers: bool) -> Option<crate::dataset_grid::CopyResult> {
+        let total_rows = self.total_rows();
+        let total_cols = self.columns.len();
+        self.selection.format_tsv(
+            total_rows,
+            total_cols,
+            include_headers,
+            |c| self.columns.get(c).map_or("", String::as_str),
+            |r, c| self.cell_value(r, c),
+        )
+    }
+
+    fn copy_row(&self, row_ix: usize) -> Option<String> {
+        if row_ix >= self.total_rows() || self.columns.is_empty() {
+            return None;
+        }
+        Some(crate::dataset_grid::format_tsv_row(
+            self.columns.len(),
+            |c| self.cell_value(row_ix, c).unwrap_or(""),
+        ))
+    }
+
+    fn copy_col(&self, col_ix: usize) -> Option<String> {
+        let total_rows = self.total_rows();
+        if col_ix >= self.columns.len() || total_rows == 0 {
+            return None;
+        }
+        let limit = total_rows.min(crate::dataset_grid::DATASET_MAX_COPY_CELLS);
+        let mut out = String::new();
+        for r in 0..limit {
+            if r > 0 {
+                out.push('\n');
+            }
+            crate::dataset_grid::push_tsv_field(&mut out, self.cell_value(r, col_ix).unwrap_or(""));
+        }
+        Some(out)
     }
 }
 
@@ -1128,20 +1310,39 @@ impl TableDelegate for DatasetTable {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.order.len()
+        self.total_rows()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let name = self.columns.get(col_ix).cloned().unwrap_or_default();
         let width = self.widths.get(col_ix).copied().unwrap_or(120.);
-        let col = Column::new(format!("ds-col-{col_ix}"), name)
+        let mut col = Column::new(format!("ds-col-{col_ix}"), name)
             .width(px(width))
-            .sortable();
+            .paddings(Edges::all(px(0.)));
+        if self.is_fully_loaded() {
+            col = col.sortable();
+        }
         if self.numeric.get(col_ix).copied().unwrap_or(false) {
             col.text_right()
         } else {
             col
         }
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let name = self.columns.get(col_ix).cloned().unwrap_or_default();
+        let is_num = self.numeric.get(col_ix).copied().unwrap_or(false);
+        div()
+            .w_full()
+            .px_2()
+            .truncate()
+            .when(is_num, |el| el.text_right())
+            .child(name)
     }
 
     fn perform_sort(
@@ -1151,10 +1352,15 @@ impl TableDelegate for DatasetTable {
         _window: &mut Window,
         _cx: &mut Context<TableState<Self>>,
     ) {
-        self.order = (0..self.rows.len()).collect();
-        if matches!(sort, ColumnSort::Default) {
+        if !self.is_fully_loaded() {
             return;
         }
+        self.selection.clear();
+        if matches!(sort, ColumnSort::Default) {
+            self.order = None;
+            return;
+        }
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
         let numeric = self.numeric.get(col_ix).copied().unwrap_or(false);
         let desc = matches!(sort, ColumnSort::Descending);
         let rows = &self.rows;
@@ -1164,7 +1370,7 @@ impl TableDelegate for DatasetTable {
                 .map(String::as_str)
                 .unwrap_or("")
         };
-        self.order.sort_by(|&a, &b| {
+        order.sort_by(|&a, &b| {
             let va = value(a);
             let vb = value(b);
             let ma = va.is_empty() || va == ".";
@@ -1192,6 +1398,7 @@ impl TableDelegate for DatasetTable {
                 ord
             }
         });
+        self.order = Some(order);
     }
 
     fn render_td(
@@ -1201,28 +1408,410 @@ impl TableDelegate for DatasetTable {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let text = self
-            .order
-            .get(row_ix)
-            .and_then(|&r| self.rows.get(r))
-            .and_then(|row| row.get(col_ix))
-            .cloned()
-            .unwrap_or_default();
+        let cell_opt = self.cell_value(row_ix, col_ix).map(str::to_string);
+        let is_unloaded = cell_opt.is_none();
+        let text = cell_opt.unwrap_or_else(|| "…".to_string());
+        let is_num = self.numeric.get(col_ix).copied().unwrap_or(false);
+        let selected = self.selection.is_selected(row_ix, col_ix);
+        let is_lead = self.selection.is_lead(row_ix, col_ix);
         let mono = cx.theme().mono_font_family.clone();
+
         div()
+            .id(("ds-cell", (row_ix as u64) << 20 | (col_ix as u64)))
+            .relative()
+            .size_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .when(is_num, |el| el.justify_end())
+            .border_r_1()
+            .border_color(hsla(BORDER))
             .font_family(mono)
             .text_size(px(13.))
-            .text_color(hsla(FG))
-            .child(text)
+            .text_color(hsla(if is_unloaded { MUTED_DIM } else { FG }))
+            .when(selected, |el| el.bg(hsla(SELECTION)))
+            .when(is_lead, |el| el.border_1().border_color(hsla(ACCENT)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, e: &MouseDownEvent, window, cx| {
+                    table.focus_handle(cx).focus(window, cx);
+                    let mods = e.modifiers;
+                    table.delegate_mut().selection.mouse_down(
+                        row_ix,
+                        col_ix,
+                        mods.shift,
+                        mods.control || mods.platform,
+                    );
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |table, e: &MouseMoveEvent, _window, cx| {
+                if e.pressed_button == Some(MouseButton::Left)
+                    && table.delegate_mut().selection.drag_to(row_ix, col_ix)
+                {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _e: &MouseDownEvent, window, cx| {
+                    table.focus_handle(cx).focus(window, cx);
+                    let d = table.delegate_mut();
+                    d.right_clicked_cell = Some(crate::dataset_grid::CellCoord {
+                        row: row_ix,
+                        col: col_ix,
+                    });
+                    d.selection.right_click(row_ix, col_ix);
+                    cx.notify();
+                }),
+            )
+            .child(div().truncate().child(text))
+    }
+
+    fn visible_rows_changed(
+        &mut self,
+        visible_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.pages.set_visible_range(visible_range);
+        if self.page_ctx.is_none() || self.pages.missing_pages_for_visible(self.rows.len()).is_empty()
+        {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        self.page_fetch_task = cx.spawn_in(window, async move |table, cx| {
+            executor.timer(std::time::Duration::from_millis(50)).await;
+            let _ = table.update(cx, |state, cx| {
+                state.delegate_mut().dispatch_needed_pages();
+                cx.notify();
+            });
+        });
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        menu: PopupMenu,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let col_ix = self
+            .right_clicked_cell
+            .map(|c| c.col)
+            .or_else(|| self.selection.lead().map(|c| c.col))
+            .unwrap_or(0);
+        let has_sel = !self.selection.is_empty();
+        let table = cx.entity().downgrade();
+        let table_row_copy = table.clone();
+        let table_col_copy = table.clone();
+        let table_sel_row = table.clone();
+        let table_sel_col = table;
+        menu.menu_with_disabled("复制", Box::new(DatasetCopy), !has_sel)
+            .menu_with_disabled("复制（含列名）", Box::new(DatasetCopyWithHeaders), !has_sel)
+            .item(PopupMenuItem::new("复制整行").on_click(move |_, _, cx| {
+                if let Some(table) = table_row_copy.upgrade() {
+                    let text = table.read(cx).delegate().copy_row(row_ix);
+                    if let Some(text) = text {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }))
+            .item(PopupMenuItem::new("复制整列").on_click(move |_, _, cx| {
+                if let Some(table) = table_col_copy.upgrade() {
+                    let text = table.read(cx).delegate().copy_col(col_ix);
+                    if let Some(text) = text {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+            }))
+            .separator()
+            .item(PopupMenuItem::new("选中整行").on_click(move |_, _, cx| {
+                if let Some(table) = table_sel_row.upgrade() {
+                    table.update(cx, |state, cx| {
+                        let cols = state.delegate().columns.len();
+                        state.delegate_mut().selection.select_row(row_ix, cols);
+                        cx.notify();
+                    });
+                }
+            }))
+            .item(PopupMenuItem::new("选中整列").on_click(move |_, _, cx| {
+                if let Some(table) = table_sel_col.upgrade() {
+                    table.update(cx, |state, cx| {
+                        let rows = state.delegate().total_rows();
+                        state.delegate_mut().selection.select_col(col_ix, rows);
+                        cx.notify();
+                    });
+                }
+            }))
+            .menu("全选", Box::new(input::SelectAll))
+            .menu_with_disabled("清除选择", Box::new(gpui_kit::base::actions::Cancel), !has_sel)
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _cx: &App) -> Option<SharedString> {
-        self.order
-            .get(row_ix)
-            .and_then(|&r| self.rows.get(r))
-            .and_then(|row| row.get(col_ix))
-            .map(|s| SharedString::from(s.clone()))
+        self.cell_value(row_ix, col_ix)
+            .map(|s| SharedString::from(s.to_string()))
     }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, _cx: &App) -> String {
+        self.cell_value(row_ix, col_ix).unwrap_or("").to_string()
+    }
+}
+
+fn copy_dataset_table_selection(
+    table: &Entity<TableState<DatasetTable>>,
+    app: &WeakEntity<IdeApp>,
+    include_headers: bool,
+    cx: &mut App,
+) {
+    let copied = table.read(cx).delegate().copy_selection(include_headers);
+    let Some(res) = copied else {
+        return;
+    };
+    if res.copied_cells > 0 {
+        cx.write_to_clipboard(ClipboardItem::new_string(res.text));
+    }
+    let msg = if res.copied_cells == 0 && res.skipped_unloaded > 0 {
+        format!("所选 {} 个单元格尚未加载，请滚动至该位置后重试", res.skipped_unloaded)
+    } else if res.copied_cells == 1 && res.skipped_unloaded == 0 && !include_headers {
+        "已复制 1 个单元格".to_string()
+    } else {
+        let mut s = format!(
+            "已复制 {} 个单元格（{} 行 × {} 列）",
+            res.copied_cells, res.copied_rows, res.copied_cols
+        );
+        if include_headers {
+            s.push_str("，含列名");
+        }
+        if res.skipped_unloaded > 0 {
+            s.push_str(&format!("，{} 个未加载单元格已留空", res.skipped_unloaded));
+        }
+        if res.truncated {
+            s.push_str("，已达复制上限截断");
+        }
+        s
+    };
+    let _ = app.update(cx, |this, cx| {
+        this.status_detail = msg;
+        cx.notify();
+    });
+}
+
+fn move_dataset_cell(
+    table: &Entity<TableState<DatasetTable>>,
+    d_row: isize,
+    d_col: isize,
+    extend: bool,
+    cx: &mut App,
+) {
+    table.update(cx, |state, cx| {
+        let (rows, cols) = {
+            let d = state.delegate();
+            (d.total_rows(), d.columns.len())
+        };
+        if let Some(target) = state
+            .delegate_mut()
+            .selection
+            .move_lead(d_row, d_col, extend, rows, cols)
+        {
+            state.scroll_to_row(target.row, cx);
+            state.scroll_to_col(target.col, cx);
+            cx.notify();
+        }
+    });
+}
+
+fn move_dataset_cell_to(
+    table: &Entity<TableState<DatasetTable>>,
+    row: usize,
+    col: usize,
+    extend: bool,
+    cx: &mut App,
+) {
+    table.update(cx, |state, cx| {
+        let (rows, cols) = {
+            let d = state.delegate();
+            (d.total_rows(), d.columns.len())
+        };
+        if let Some(target) = state
+            .delegate_mut()
+            .selection
+            .move_to(row, col, extend, rows, cols)
+        {
+            state.scroll_to_row(target.row, cx);
+            state.scroll_to_col(target.col, cx);
+            cx.notify();
+        }
+    });
+}
+
+fn wrap_dataset_table_element(
+    el: Stateful<Div>,
+    table: Entity<TableState<DatasetTable>>,
+    app: WeakEntity<IdeApp>,
+    child: impl IntoElement,
+) -> Stateful<Div> {
+    use gpui_kit::base::actions::{
+        Cancel, ExtendSelectionDown, ExtendSelectionPageDown, ExtendSelectionPageUp,
+        ExtendSelectionToFirst, ExtendSelectionToLast, ExtendSelectionUp, SelectDown, SelectFirst,
+        SelectLast, SelectNextColumn, SelectPageDown, SelectPageUp, SelectPrevColumn, SelectUp,
+    };
+
+    let t_up = table.clone();
+    let t_up_out = table.clone();
+    let t_copy = table.clone();
+    let a_copy = app.clone();
+    let t_copy_hdr = table.clone();
+    let a_copy_hdr = app;
+    let t_all = table.clone();
+    let t_cancel = table.clone();
+    let t_nav_up = table.clone();
+    let t_nav_dn = table.clone();
+    let t_nav_lt = table.clone();
+    let t_nav_rt = table.clone();
+    let t_nav_pgup = table.clone();
+    let t_nav_pgdn = table.clone();
+    let t_nav_home = table.clone();
+    let t_nav_end = table.clone();
+    let t_ext_up = table.clone();
+    let t_ext_dn = table.clone();
+    let t_ext_lt = table.clone();
+    let t_ext_rt = table.clone();
+    let t_ext_pgup = table.clone();
+    let t_ext_pgdn = table.clone();
+    let t_ext_home = table.clone();
+    let t_ext_end = table;
+
+    el.on_mouse_up(MouseButton::Left, move |_, _, cx| {
+        t_up.update(cx, |state, _| state.delegate_mut().selection.stop_drag());
+    })
+    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+        t_up_out.update(cx, |state, _| state.delegate_mut().selection.stop_drag());
+    })
+    .capture_action(move |_: &DatasetCopy, _, cx| {
+        copy_dataset_table_selection(&t_copy, &a_copy, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &DatasetCopyWithHeaders, _, cx| {
+        copy_dataset_table_selection(&t_copy_hdr, &a_copy_hdr, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &input::SelectAll, _, cx| {
+        t_all.update(cx, |state, cx| {
+            let (rows, cols) = {
+                let d = state.delegate();
+                (d.total_rows(), d.columns.len())
+            };
+            state.delegate_mut().selection.select_all(rows, cols);
+            cx.notify();
+        });
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &Cancel, _, cx| {
+        let had_selection = t_cancel.update(cx, |state, cx| {
+            if state.delegate().selection.is_empty() {
+                false
+            } else {
+                state.delegate_mut().selection.clear();
+                cx.notify();
+                true
+            }
+        });
+        if had_selection {
+            cx.stop_propagation();
+        }
+    })
+    .capture_action(move |_: &SelectUp, _, cx| {
+        move_dataset_cell(&t_nav_up, -1, 0, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectDown, _, cx| {
+        move_dataset_cell(&t_nav_dn, 1, 0, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectPrevColumn, _, cx| {
+        move_dataset_cell(&t_nav_lt, 0, -1, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectNextColumn, _, cx| {
+        move_dataset_cell(&t_nav_rt, 0, 1, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectPageUp, _, cx| {
+        move_dataset_cell(&t_nav_pgup, -20, 0, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectPageDown, _, cx| {
+        move_dataset_cell(&t_nav_pgdn, 20, 0, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectFirst, _, cx| {
+        let col = t_nav_home
+            .read(cx)
+            .delegate()
+            .selection
+            .lead()
+            .map_or(0, |c| c.col);
+        move_dataset_cell_to(&t_nav_home, 0, col, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &SelectLast, _, cx| {
+        let (last_row, col) = {
+            let d = t_nav_end.read(cx).delegate();
+            (
+                d.total_rows().saturating_sub(1),
+                d.selection.lead().map_or(0, |c| c.col),
+            )
+        };
+        move_dataset_cell_to(&t_nav_end, last_row, col, false, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &ExtendSelectionUp, _, cx| {
+        move_dataset_cell(&t_ext_up, -1, 0, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &ExtendSelectionDown, _, cx| {
+        move_dataset_cell(&t_ext_dn, 1, 0, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &DatasetExtendLeft, _, cx| {
+        move_dataset_cell(&t_ext_lt, 0, -1, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &DatasetExtendRight, _, cx| {
+        move_dataset_cell(&t_ext_rt, 0, 1, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &ExtendSelectionPageUp, _, cx| {
+        move_dataset_cell(&t_ext_pgup, -20, 0, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &ExtendSelectionPageDown, _, cx| {
+        move_dataset_cell(&t_ext_pgdn, 20, 0, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &ExtendSelectionToFirst, _, cx| {
+        let col = t_ext_home
+            .read(cx)
+            .delegate()
+            .selection
+            .lead()
+            .map_or(0, |c| c.col);
+        move_dataset_cell_to(&t_ext_home, 0, col, true, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &ExtendSelectionToLast, _, cx| {
+        let (last_row, col) = {
+            let d = t_ext_end.read(cx).delegate();
+            (
+                d.total_rows().saturating_sub(1),
+                d.selection.lead().map_or(0, |c| c.col),
+            )
+        };
+        move_dataset_cell_to(&t_ext_end, last_row, col, true, cx);
+        cx.stop_propagation();
+    })
+    .child(child)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2061,10 +2650,23 @@ pub struct IdeApp {
     explorer_delete_modal: Option<ExplorerDeleteModal>,
     explorer_rename_seq: u64,
     explorer_op_seq: u64,
+    macro_nav: Arc<std::sync::RwLock<crate::macro_nav::MacroNavState>>,
+    nav_back_stack: Vec<NavLocation>,
+    macro_fetch_seq: u64,
+    macro_nav_seq: u64,
     #[cfg(test)]
     last_revealed_paths: Vec<PathBuf>,
     #[cfg(test)]
     last_default_opened_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct NavLocation {
+    nav_id: u64,
+    path: Option<PathBuf>,
+    remote_source: Option<String>,
+    line: u32,
+    col: u32,
 }
 
 struct ExplorerClipboard {
@@ -2328,6 +2930,20 @@ struct ExplorerRenameState {
     f2_cycle: u8,
 }
 
+fn encode_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn cmp_windows_explorer_name_wide(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    use windows::Win32::UI::Shell::StrCmpLogicalW;
+    use windows::core::PCWSTR;
+    // SAFETY: Both slices are NUL-terminated UTF-16 buffers produced by `encode_wide_nul`.
+    unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0)
+}
+
 struct FileTree {
     rows: Vec<FileRow>,
     focused: Option<PathBuf>,
@@ -2387,9 +3003,21 @@ impl FileTree {
             };
             rows.push(FileRow { path: entry.path(), depth, kind });
         }
-        rows.sort_by_cached_key(|row| {
-            (!matches!(row.kind, FileKind::Folder { .. }), file_title(&row.path).to_lowercase())
+        let mut keyed: Vec<(bool, String, Vec<u16>, FileRow)> = rows
+            .into_iter()
+            .map(|row| {
+                let is_not_folder = !matches!(row.kind, FileKind::Folder { .. });
+                let title = file_title(&row.path);
+                let wide = encode_wide_nul(&title);
+                (is_not_folder, title, wide, row)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| cmp_windows_explorer_name_wide(&a.2, &b.2))
+                .then_with(|| a.1.cmp(&b.1))
         });
+        let mut rows: Vec<FileRow> = keyed.into_iter().map(|(_, _, _, row)| row).collect();
         if incomplete {
             rows.push(hint("部分条目无法读取"));
         } else if rows.is_empty() {
@@ -2488,10 +3116,24 @@ fn read_editor_text(path: &Path) -> std::io::Result<String> {
     if bytes.len() as u64 > LIMIT || bytes.contains(&0) {
         return Err(Error::other("文件过大或包含二进制数据"));
     }
-    String::from_utf8(bytes).map_err(|_| Error::other("不是有效的 UTF-8 文本"))
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(err) if is_sas_path(path) => Ok(crate::macro_nav::decode_sas_bytes(err.as_bytes())),
+        Err(_) => Err(Error::other("不是有效的 UTF-8 文本")),
+    }
 }
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn startup_iom_fallback(
+    env_conn: &ConnectionConfig,
+    persisted_iom: Option<&crate::iom_config::IomConfig>,
+) -> Option<ConnectionConfig> {
+    if !env_conn.is_local_default() {
+        return None;
+    }
+    persisted_iom.and_then(crate::iom_config::IomConfig::to_connection_config)
+}
 
 fn editor_save_bytes(path: &Path, text: &str, is_new_tab: bool) -> Vec<u8> {
     let add_bom = is_sas_path(path)
@@ -2714,6 +3356,7 @@ impl IdeApp {
                 Err(e) => (None, Some(e)),
             }
         };
+        let startup_fallback = startup_iom_fallback(&env_conn, persisted_iom.as_ref());
         let (initial_host, initial_port, initial_user, initial_password) =
             if !cfg!(test) && !env_conn.is_local_default() {
                 (
@@ -2823,6 +3466,9 @@ impl IdeApp {
         let initial_snippets = crate::snippets::load_from(&snippets_path)
             .unwrap_or_else(|_| crate::snippets::default_snippets());
 
+        let macro_nav = Arc::new(std::sync::RwLock::new(
+            crate::macro_nav::MacroNavState::new(workspace_dir.clone()),
+        ));
         let mut this = Self {
             engine,
             status: EngineStatus::Connecting,
@@ -2964,6 +3610,10 @@ impl IdeApp {
             explorer_delete_modal: None,
             explorer_rename_seq: 0,
             explorer_op_seq: 0,
+            macro_nav,
+            nav_back_stack: Vec::new(),
+            macro_fetch_seq: 0,
+            macro_nav_seq: 0,
             #[cfg(test)]
             last_revealed_paths: Vec::new(),
             #[cfg(test)]
@@ -2972,7 +3622,7 @@ impl IdeApp {
         if let Some(e) = iom_config_error {
             this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
         }
-        this.engine.start();
+        this.engine.start_with_fallback(startup_fallback);
         this.spawn_engine_listener(window, cx);
         this.refresh_project_statuses(cx);
         this.scan_detected_projects(cx, ProjectScanNotice::Silent);
@@ -3083,6 +3733,7 @@ impl IdeApp {
                 self.clear_workspace_data(cx);
                 self.apply_libraries(libraries, cx);
                 if self.auto_preload_catalog {
+                    self.engine.query_sasautos();
                     if self.iom_slow_disk_accel {
                         self.engine.apply_io_tuning(true);
                     }
@@ -3106,9 +3757,31 @@ impl IdeApp {
             }
             EngineEvent::WorkspaceFailed(e) => {
                 self.clear_workspace_data(cx);
+                if let Ok(mut nav) = self.macro_nav.write() {
+                    nav.clear_iom_sasautos();
+                }
                 self.status = EngineStatus::Failed(e.clone());
                 self.status_detail = "SAS 工作区连接失败".to_string();
                 self.push_error(format!("SAS 工作区连接失败: {e}"));
+            }
+            EngineEvent::AutoConnectingIom {
+                host,
+                port,
+                local_error,
+            } => {
+                self.iom_connecting = true;
+                self.iom_error = None;
+                self.iom_error_from_engine = false;
+                self.iom_eg_notice = None;
+                self.status = EngineStatus::Connecting;
+                self.status_detail = format!("本地 SAS 不可用，正在自动连接 IOM {host}:{port}...");
+                let summary = local_error.lines().next().unwrap_or(&local_error).trim();
+                self.push_log_lines(
+                    LogKind::Note,
+                    &format!(
+                        "NOTE: [SASIDE] 本地 SAS 不可用（{summary}），正在使用已保存配置自动连接 IOM {host}:{port}..."
+                    ),
+                );
             }
             EngineEvent::ConnectFailed {
                 error,
@@ -3122,6 +3795,9 @@ impl IdeApp {
                     self.status_detail = info;
                 } else {
                     self.clear_workspace_data(cx);
+                    if let Ok(mut nav) = self.macro_nav.write() {
+                        nav.clear_iom_sasautos();
+                    }
                     self.status = EngineStatus::Failed(error.clone());
                     self.status_detail = "SAS 工作区连接失败".to_string();
                 }
@@ -3388,6 +4064,9 @@ impl IdeApp {
                     if rtf_mismatch { Some(RunIssue::Error) } else { issue }
                 });
                 self.finish_run(issue, cx);
+                if self.auto_preload_catalog {
+                    self.engine.query_sasautos();
+                }
             }
             EngineEvent::RunFailed(e) => {
                 let scope = self
@@ -3407,12 +4086,23 @@ impl IdeApp {
                 });
                 self.finish_run(Some(RunIssue::Error), cx);
             }
-            EngineEvent::DatasetLoaded { lib, name, result } => {
+            EngineEvent::DatasetLoaded {
+                lib,
+                name,
+                filter,
+                request_seq,
+                result,
+            } => {
                 for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
                     let TabContent::Dataset {
                         info,
                         status,
                         table,
+                        applied_filter,
+                        filter_error,
+                        filter_loading,
+                        filter_request_seq,
+                        ..
                     } = &mut tab.content
                     else {
                         continue;
@@ -3420,6 +4110,9 @@ impl IdeApp {
                     if !info.lib.eq_ignore_ascii_case(&lib)
                         || !info.name.eq_ignore_ascii_case(&name)
                     {
+                        continue;
+                    }
+                    if request_seq != 0 && request_seq != *filter_request_seq {
                         continue;
                     }
                     match &result {
@@ -3440,17 +4133,106 @@ impl IdeApp {
                                 }
                             }
                             let loaded = payload.rows.len();
-                            let delegate = DatasetTable::from_payload(payload);
+                            let truncated = payload.truncated;
+                            let has_more_unknown_end =
+                                truncated && (filter.is_some() || info.nobs <= loaded as u64);
+                            let total_rows = if has_more_unknown_end {
+                                loaded.saturating_add(crate::dataset_grid::DATASET_PAGE_SIZE)
+                            } else {
+                                info.nobs.max(loaded as u64) as usize
+                            };
+                            let page_ctx = DatasetPageCtx {
+                                lib: lib.clone(),
+                                name: name.clone(),
+                                filter: filter.clone(),
+                                request_seq: *filter_request_seq,
+                                tx: self.catalog_engine_tx.clone(),
+                            };
+                            let delegate = DatasetTable::from_virtual_page0(
+                                payload,
+                                total_rows,
+                                has_more_unknown_end,
+                                page_ctx,
+                            );
                             table.update(cx, |state, cx| {
                                 *state.delegate_mut() = delegate;
                                 state.refresh(cx);
                             });
-                            *status = DatasetStatus::Ready { loaded };
+                            *status = DatasetStatus::Ready { loaded, truncated };
+                            *applied_filter = filter.clone();
+                            *filter_error = None;
+                            *filter_loading = false;
                         }
                         Err(e) => {
-                            *status = DatasetStatus::Error(e.clone());
+                            *filter_loading = false;
+                            if filter.is_some() && matches!(status, DatasetStatus::Ready { .. }) {
+                                *filter_error = Some(e.clone());
+                            } else {
+                                *status = DatasetStatus::Error(e.clone());
+                                if filter.is_some() {
+                                    *filter_error = Some(e.clone());
+                                }
+                            }
                         }
                     }
+                }
+            }
+            EngineEvent::DatasetPageLoaded {
+                lib,
+                name,
+                filter,
+                offset,
+                request_seq,
+                result,
+            } => {
+                let mut warning_msg: Option<String> = None;
+                for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
+                    let TabContent::Dataset {
+                        info,
+                        table,
+                        applied_filter,
+                        filter_request_seq,
+                        ..
+                    } = &mut tab.content
+                    else {
+                        continue;
+                    };
+                    if !info.lib.eq_ignore_ascii_case(&lib)
+                        || !info.name.eq_ignore_ascii_case(&name)
+                    {
+                        continue;
+                    }
+                    if request_seq != 0 && request_seq != *filter_request_seq {
+                        continue;
+                    }
+                    if *applied_filter != filter {
+                        continue;
+                    }
+                    match &result {
+                        Ok(page) => {
+                            table.update(cx, |state, cx| {
+                                state.delegate_mut().insert_virtual_page(
+                                    offset,
+                                    page.rows.clone(),
+                                    page.has_more,
+                                    page.total_rows,
+                                );
+                                cx.notify();
+                            });
+                        }
+                        Err(e) => {
+                            table.update(cx, |state, cx| {
+                                state.delegate_mut().clear_loading_page(offset);
+                                cx.notify();
+                            });
+                            warning_msg = Some(format!(
+                                "[SASIDE] 读取数据集分页失败 ({lib}.{name}, offset={offset}): {e}"
+                            ));
+                        }
+                    }
+                }
+                if let Some(msg) = warning_msg {
+                    self.push_log_lines(LogKind::IdeWarning, &msg);
                 }
             }
             EngineEvent::LibrariesRefreshed(result) => {
@@ -3487,6 +4269,7 @@ impl IdeApp {
                 }
                 if ok && self.auto_preload_catalog {
                     self.engine.load_completion_catalog(None);
+                    self.engine.query_sasautos();
                 }
             }
             EngineEvent::LibraryMembers { lib, result } => {
@@ -3529,6 +4312,40 @@ impl IdeApp {
                     }
                 }
                 return;
+            }
+            EngineEvent::SasautosLoaded(result) => {
+                if let Ok(info) = result {
+                    if let Ok(mut nav) = self.macro_nav.write() {
+                        nav.set_iom_sasautos(info.dirs, info.remote_files);
+                    }
+                }
+                return;
+            }
+            EngineEvent::RemoteMacroFetched {
+                seq,
+                macro_name,
+                remote_path,
+                result,
+            } => {
+                if seq != self.macro_fetch_seq {
+                    return;
+                }
+                match result {
+                    Ok(source) => {
+                        self.open_or_reuse_remote_macro_tab(
+                            &macro_name,
+                            remote_path,
+                            source,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("读取远程宏 %{macro_name} 失败 ({remote_path}): {e}");
+                        self.status_detail = msg.clone();
+                        self.push_error(msg);
+                    }
+                }
             }
             EngineEvent::IoTuningApplied { enabled, result } => {
                 match result {
@@ -3810,6 +4627,9 @@ impl IdeApp {
         self.tab_drag_source = None;
         self.pending_external_paths = None;
         self.split_drag_active = None;
+        if let Ok(mut nav) = self.macro_nav.write() {
+            nav.clear_open_tabs();
+        }
     }
 
     fn focus_tab_editor(
@@ -4197,16 +5017,26 @@ impl IdeApp {
         }
     }
 
-    fn new_editor(&self, text: &str, sas: bool, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+    fn new_editor(
+        &self,
+        text: &str,
+        sas: bool,
+        nav_id: u64,
+        doc_path: Arc<std::sync::RwLock<Option<PathBuf>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
         let catalog = self.dataset_catalog.clone();
         let snippets = self.snippets.clone();
         let tx_cell = self.catalog_engine_tx.clone();
+        let macro_nav = self.macro_nav.clone();
+        let weak_app = cx.entity().downgrade();
         cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .searchable(false)
                 .tab_size(input::TabSize {
                     tab_size: 4,
-                    hard_tabs: false,
+                    hard_tabs: true,
                 })
                 .default_value(text.to_string());
             if sas {
@@ -4226,6 +5056,32 @@ impl IdeApp {
                 lsp.completion_provider = Some(std::rc::Rc::new(
                     crate::completion::SasCompletionProvider::new(catalog, snippets, Some(fetcher)),
                 ));
+                lsp.definition_provider = Some(std::rc::Rc::new(
+                    crate::macro_nav::SasDefinitionProvider::new(
+                        macro_nav.clone(),
+                        nav_id,
+                        doc_path.clone(),
+                    ),
+                ));
+                lsp.hover_provider = Some(std::rc::Rc::new(
+                    crate::macro_nav::SasHoverProvider::new(macro_nav, nav_id, doc_path),
+                ));
+                lsp.show_document = Some(std::rc::Rc::new(move |params, window, cx| {
+                    if params.uri.scheme().map(|s| s.as_str()) != Some("saside") {
+                        return false;
+                    }
+                    let params = params.clone();
+                    let weak_app = weak_app.clone();
+                    let handle = window.window_handle();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = weak_app.update(cx, |this, cx| {
+                                this.handle_show_macro_document(params, window, cx);
+                            });
+                        });
+                    });
+                    true
+                }));
                 lsp.set_completion_highlighter(std::rc::Rc::new(
                     crate::completion::sas_completion_highlighter,
                 ));
@@ -4233,6 +5089,381 @@ impl IdeApp {
             }
             state
         })
+    }
+
+    fn sync_tab_macro_index(
+        &self,
+        nav_id: u64,
+        path: Option<&Path>,
+        remote_source: Option<&str>,
+        title: &str,
+        text: &str,
+    ) {
+        if let Ok(mut nav) = self.macro_nav.write() {
+            nav.upsert_open_tab(
+                nav_id,
+                path.map(Path::to_path_buf),
+                remote_source.map(str::to_string),
+                title.to_string(),
+                text,
+            );
+        }
+    }
+
+    fn record_nav_back(&mut self, cx: &App) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let Some(editor) = tab.editor() else {
+            return;
+        };
+        let pos = editor.read(cx).cursor_position();
+        let loc = NavLocation {
+            nav_id: tab.nav_id,
+            path: tab.path.clone(),
+            remote_source: tab.remote_source.clone(),
+            line: pos.line,
+            col: pos.character,
+        };
+        let same_as_top = self.nav_back_stack.last().is_some_and(|top| {
+            top.nav_id == loc.nav_id && top.line == loc.line && top.col == loc.col
+        });
+        if !same_as_top {
+            if self.nav_back_stack.len() >= 64 {
+                self.nav_back_stack.remove(0);
+            }
+            self.nav_back_stack.push(loc);
+        }
+    }
+
+    fn select_lsp_range_in_editor(
+        editor: &Entity<EditorState>,
+        range: lsp_types::Range,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::base::input::RopeExt as _;
+        editor.update(cx, |state, cx| {
+            let start = state.text().position_to_offset(&range.start);
+            let end = state.text().position_to_offset(&range.end);
+            state.set_selected_range(start..end, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    fn find_tab_by_nav_id(&self, nav_id: u64) -> Option<(u64, usize)> {
+        self.groups.iter().find_map(|g| {
+            g.tabs
+                .iter()
+                .position(|t| t.nav_id == nav_id)
+                .map(|ti| (g.id, ti))
+        })
+    }
+
+    fn find_tab_by_remote_source(&self, remote_path: &str) -> Option<(u64, usize)> {
+        self.groups.iter().find_map(|g| {
+            g.tabs
+                .iter()
+                .position(|t| t.remote_source.as_deref() == Some(remote_path))
+                .map(|ti| (g.id, ti))
+        })
+    }
+
+    fn go_to_macro_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((nav_id, path, remote_source, title, editor)) = self.active_tab().and_then(|t| {
+            if !t.is_sas() {
+                return None;
+            }
+            Some((
+                t.nav_id,
+                t.path.clone(),
+                t.remote_source.clone(),
+                t.title.clone(),
+                t.editor()?.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let (text, offset) = {
+            let state = editor.read(cx);
+            (state.text().to_string(), state.cursor())
+        };
+        let Some(mref) = crate::macro_nav::extract_macro_ref_at(&text, offset, true) else {
+            self.status_detail = "光标处不是可导航的 SAS 宏调用".to_string();
+            cx.notify();
+            return;
+        };
+        self.sync_tab_macro_index(
+            nav_id,
+            path.as_deref(),
+            remote_source.as_deref(),
+            &title,
+            &text,
+        );
+        self.macro_nav_seq = self.macro_nav_seq.wrapping_add(1);
+        let seq = self.macro_nav_seq;
+        let nav_state = self.macro_nav.clone();
+        let macro_name = mref.name;
+        let macro_lower = mref.name_lower;
+        let task = cx.background_executor().spawn(async move {
+            crate::macro_nav::resolve_macro_definition(
+                &nav_state,
+                nav_id,
+                path.as_deref(),
+                &text,
+                &macro_lower,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let results = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.macro_nav_seq != seq {
+                    return;
+                }
+                if let Some(first) = results.first() {
+                    this.navigate_to_resolved_macro(&macro_name, first, window, cx);
+                } else {
+                    this.status_detail = format!("未找到宏 %{macro_name} 的定义");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn navigate_to_resolved_macro(
+        &mut self,
+        macro_name: &str,
+        resolved: &crate::macro_nav::ResolvedMacro,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = resolved.target_selection_range();
+        let label = resolved.source_label.clone();
+        self.record_nav_back(cx);
+        match &resolved.target {
+            crate::macro_nav::ResolvedMacroTarget::Current => {
+                if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                    Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                    self.status_detail = format!("已跳转到宏 %{macro_name} 定义（当前文件）");
+                    cx.notify();
+                }
+            }
+            crate::macro_nav::ResolvedMacroTarget::OpenTab { nav_id, .. } => {
+                if let Some((gid, ti)) = self.find_tab_by_nav_id(*nav_id) {
+                    self.activate_tab(gid, ti, window, cx);
+                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                        Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                    }
+                    self.status_detail = format!("已跳转到宏 %{macro_name} 定义（{label}）");
+                    cx.notify();
+                }
+            }
+            crate::macro_nav::ResolvedMacroTarget::LocalFile(path) => {
+                let target_path = path.clone();
+                let name = macro_name.to_string();
+                let action = Box::new(
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        if let Some(editor) = this.active_tab().and_then(Tab::editor).cloned() {
+                            Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                        }
+                        this.status_detail = format!("已跳转到宏 %{name} 定义（{label}）");
+                        cx.notify();
+                    },
+                );
+                self.open_paths_with(&[target_path], None, None, Some(action), window, cx);
+            }
+            crate::macro_nav::ResolvedMacroTarget::RemoteFile {
+                macro_name: remote_macro,
+                remote_path,
+            } => {
+                if let Some((gid, ti)) = self.find_tab_by_remote_source(remote_path) {
+                    self.activate_tab(gid, ti, window, cx);
+                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                        let source = editor.read(cx).text().to_string();
+                        let sel = crate::macro_nav::find_macro_definitions(&source)
+                            .into_iter()
+                            .find(|d| d.name_lower.eq_ignore_ascii_case(remote_macro))
+                            .map_or(range, |d| d.selection_range());
+                        Self::select_lsp_range_in_editor(&editor, sel, window, cx);
+                    }
+                    self.status_detail = format!("已跳转到远程宏 %{macro_name}（{remote_path}）");
+                    cx.notify();
+                    return;
+                }
+                self.macro_fetch_seq = self.macro_fetch_seq.wrapping_add(1);
+                let seq = self.macro_fetch_seq;
+                self.status_detail = format!("正在读取远程宏 %{macro_name} 源文件…");
+                if let Err(e) = self.engine.fetch_remote_macro_source(
+                    seq,
+                    remote_macro.clone(),
+                    remote_path.clone(),
+                ) {
+                    self.status_detail = e.clone();
+                    self.push_error(e);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_show_macro_document(
+        &mut self,
+        params: lsp_types::ShowDocumentParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = crate::macro_nav::parse_nav_uri(&params.uri) else {
+            return;
+        };
+        let range = params.selection.unwrap_or_else(|| {
+            lsp_types::Range::new(lsp_types::Position::new(0, 0), lsp_types::Position::new(0, 0))
+        });
+        self.record_nav_back(cx);
+        match target {
+            crate::macro_nav::NavUriTarget::Current => {
+                if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                    Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                    self.status_detail = "已跳转到宏定义（当前文件）".to_string();
+                    cx.notify();
+                }
+            }
+            crate::macro_nav::NavUriTarget::OpenTab(nav_id) => {
+                if let Some((gid, ti)) = self.find_tab_by_nav_id(nav_id) {
+                    self.activate_tab(gid, ti, window, cx);
+                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                        Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                    }
+                    self.status_detail = "已跳转到宏定义".to_string();
+                    cx.notify();
+                }
+            }
+            crate::macro_nav::NavUriTarget::LocalFile(path) => {
+                let display = path.display().to_string();
+                let action = Box::new(
+                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        if let Some(editor) = this.active_tab().and_then(Tab::editor).cloned() {
+                            Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                        }
+                        this.status_detail = format!("已跳转到宏定义（{display}）");
+                        cx.notify();
+                    },
+                );
+                self.open_paths_with(&[path], None, None, Some(action), window, cx);
+            }
+            crate::macro_nav::NavUriTarget::RemoteFile {
+                macro_name,
+                remote_path,
+            } => {
+                if let Some((gid, ti)) = self.find_tab_by_remote_source(&remote_path) {
+                    self.activate_tab(gid, ti, window, cx);
+                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                        let source = editor.read(cx).text().to_string();
+                        let sel = crate::macro_nav::find_macro_definitions(&source)
+                            .into_iter()
+                            .find(|d| d.name_lower.eq_ignore_ascii_case(&macro_name))
+                            .map_or(range, |d| d.selection_range());
+                        Self::select_lsp_range_in_editor(&editor, sel, window, cx);
+                    }
+                    self.status_detail = format!("已跳转到远程宏 %{macro_name}（{remote_path}）");
+                    cx.notify();
+                    return;
+                }
+                self.macro_fetch_seq = self.macro_fetch_seq.wrapping_add(1);
+                let seq = self.macro_fetch_seq;
+                self.status_detail = format!("正在读取远程宏 %{macro_name} 源文件…");
+                if let Err(e) = self.engine.fetch_remote_macro_source(
+                    seq,
+                    macro_name,
+                    remote_path,
+                ) {
+                    self.status_detail = e.clone();
+                    self.push_error(e);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_or_reuse_remote_macro_tab(
+        &mut self,
+        macro_name: &str,
+        remote_path: String,
+        source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = crate::macro_nav::find_macro_definitions(&source)
+            .into_iter()
+            .find(|d| d.name_lower.eq_ignore_ascii_case(macro_name))
+            .map_or_else(
+                || lsp_types::Range::new(lsp_types::Position::new(0, 0), lsp_types::Position::new(0, 0)),
+                |d| d.selection_range(),
+            );
+        if let Some((gid, ti)) = self.find_tab_by_remote_source(&remote_path) {
+            self.activate_tab(gid, ti, window, cx);
+            if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                editor.update(cx, |state, cx| {
+                    state.set_value(source.clone(), window, cx);
+                });
+                Self::select_lsp_range_in_editor(&editor, sel, window, cx);
+            }
+            self.status_detail = format!("已跳转到远程宏 %{macro_name}（{remote_path}）");
+            cx.notify();
+            return;
+        }
+        let file_name = remote_path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&remote_path);
+        let title = format!("{file_name} [远程]");
+        self.push_tab_with_remote(None, Some(remote_path.clone()), title, &source, None, window, cx);
+        if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+            Self::select_lsp_range_in_editor(&editor, sel, window, cx);
+        }
+        self.status_detail = format!("已打开远程宏源文件：{remote_path}");
+        cx.notify();
+    }
+
+    fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(loc) = self.nav_back_stack.pop() else {
+            return;
+        };
+        let target_pos = lsp_types::Position::new(loc.line, loc.col);
+        let target_range = lsp_types::Range::new(target_pos, target_pos);
+        if let Some((gid, ti)) = self.find_tab_by_nav_id(loc.nav_id) {
+            self.activate_tab(gid, ti, window, cx);
+            if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                Self::select_lsp_range_in_editor(&editor, target_range, window, cx);
+            }
+            self.status_detail = "已返回上一位置".to_string();
+            cx.notify();
+            return;
+        }
+        if let Some(remote) = loc.remote_source.as_deref()
+            && let Some((gid, ti)) = self.find_tab_by_remote_source(remote)
+        {
+            self.activate_tab(gid, ti, window, cx);
+            if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+                Self::select_lsp_range_in_editor(&editor, target_range, window, cx);
+            }
+            self.status_detail = "已返回上一位置".to_string();
+            cx.notify();
+            return;
+        }
+        if let Some(path) = loc.path {
+            let action = Box::new(
+                move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    if let Some(editor) = this.active_tab().and_then(Tab::editor).cloned() {
+                        Self::select_lsp_range_in_editor(&editor, target_range, window, cx);
+                    }
+                    this.status_detail = "已返回上一位置".to_string();
+                    cx.notify();
+                },
+            );
+            self.open_paths_with(&[path], None, None, Some(action), window, cx);
+        }
     }
 
     fn push_tab(
@@ -4244,18 +5475,44 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = self.new_editor(text, path.as_deref().is_none_or(is_sas_path), window, cx);
+        self.push_tab_with_remote(path, None, title, text, target, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tab_with_remote(
+        &mut self,
+        path: Option<PathBuf>,
+        remote_source: Option<String>,
+        title: String,
+        text: &str,
+        target: Option<TabDropTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nav_id = self.alloc_id();
+        let nav_path = Arc::new(std::sync::RwLock::new(path.clone()));
+        let is_sas = path.as_deref().is_none_or(is_sas_path);
+        let editor = self.new_editor(text, is_sas, nav_id, nav_path.clone(), window, cx);
+        if is_sas {
+            self.sync_tab_macro_index(
+                nav_id,
+                path.as_deref(),
+                remote_source.as_deref(),
+                &title,
+                text,
+            );
+        }
         let sub = cx.subscribe(
             &editor,
-            |this: &mut IdeApp,
-             entity: Entity<EditorState>,
-             event: &InputEvent,
-             cx: &mut Context<IdeApp>| {
+            move |this: &mut IdeApp,
+                  entity: Entity<EditorState>,
+                  event: &InputEvent,
+                  cx: &mut Context<IdeApp>| {
                 if matches!(event, InputEvent::Change) {
                     if this.find.target == Some(FindTarget::Editor(entity.entity_id())) {
                         this.refresh_find(false, cx);
                     }
-                    if let Some(tab) = this
+                    let sync_info = this
                         .groups
                         .iter_mut()
                         .flat_map(|g| g.tabs.iter_mut())
@@ -4264,9 +5521,27 @@ impl IdeApp {
                                 .map(|e| e.entity_id() == entity.entity_id())
                                 .unwrap_or(false)
                         })
-                    {
-                        if !tab.dirty {
-                            tab.dirty = true;
+                        .map(|tab| {
+                            let became_dirty = !tab.dirty;
+                            if became_dirty {
+                                tab.dirty = true;
+                            }
+                            let macro_sync = tab.is_sas().then(|| {
+                                (
+                                    tab.nav_id,
+                                    tab.path.clone(),
+                                    tab.remote_source.clone(),
+                                    tab.title.clone(),
+                                )
+                            });
+                            (became_dirty, macro_sync)
+                        });
+                    if let Some((became_dirty, macro_sync)) = sync_info {
+                        if let Some((nid, p, rs, title)) = macro_sync {
+                            let text = entity.read(cx).text().to_string();
+                            this.sync_tab_macro_index(nid, p.as_deref(), rs.as_deref(), &title, &text);
+                        }
+                        if became_dirty {
                             cx.notify();
                         }
                     }
@@ -4309,6 +5584,9 @@ impl IdeApp {
             },
         );
         let tab = Tab {
+            nav_id,
+            nav_path,
+            remote_source,
             path,
             title,
             dirty: false,
@@ -4696,11 +5974,30 @@ impl IdeApp {
                                 .editor()
                                 .map_or(true, |editor| editor.read(cx).value().as_str() == text);
                             tab.dirty = !unchanged;
-                            tab.path = Some(normalized);
+                            tab.path = Some(normalized.clone());
                             tab.title = file_title(&path);
+                            if let Ok(mut np) = tab.nav_path.write() {
+                                *np = Some(normalized.clone());
+                            }
                             let new_scope = tab_output_scope(tab);
                             if let (Some(old), Some(new)) = (old_scope, new_scope) {
                                 migrated = Some((old, new));
+                            }
+                            if tab.is_sas() {
+                                let cur_text = tab
+                                    .editor()
+                                    .map(|e| e.read(cx).text().to_string())
+                                    .unwrap_or_default();
+                                if let Ok(mut nav) = this.macro_nav.write() {
+                                    nav.invalidate_file(&normalized);
+                                    nav.upsert_open_tab(
+                                        tab.nav_id,
+                                        Some(normalized),
+                                        tab.remote_source.clone(),
+                                        tab.title.clone(),
+                                        &cur_text,
+                                    );
+                                }
                             }
                         }
                         if let Some((old, new)) = migrated {
@@ -4735,8 +6032,12 @@ impl IdeApp {
         if self.search.replacing || idx >= self.groups[gi].tabs.len() {
             return;
         }
+        let closed_nav_id = self.groups[gi].tabs[idx].nav_id;
         let closed_scope = tab_output_scope(&self.groups[gi].tabs[idx]);
         self.groups[gi].tabs.remove(idx);
+        if let Ok(mut nav) = self.macro_nav.write() {
+            nav.remove_open_tab(closed_nav_id);
+        }
         {
             let g = &mut self.groups[gi];
             if idx < g.active_tab {
@@ -5285,7 +6586,10 @@ impl IdeApp {
                         crate::explorer_ops::remap_path_after_move(old_path, moves)
                 {
                     tab.title = file_title(&new_path);
-                    tab.path = Some(new_path);
+                    tab.path = Some(new_path.clone());
+                    if let Ok(mut np) = tab.nav_path.write() {
+                        *np = Some(new_path);
+                    }
                 }
             }
         }
@@ -6003,6 +7307,8 @@ impl IdeApp {
             .on_action(|_: &NewFile, _, _| {})
             .on_action(|_: &OpenFile, _, _| {})
             .on_action(|_: &GoToLine, _, _| {})
+            .on_action(|_: &GoToMacroDefinition, _, _| {})
+            .on_action(|_: &NavigateBack, _, _| {})
             .on_action(|_: &EditorFind, _, _| {})
             .on_action(|_: &EditorReplace, _, _| {})
             .on_action(|_: &WorkspaceFind, _, _| {})
@@ -6463,6 +7769,8 @@ impl IdeApp {
             .on_action(|_: &NewFile, _, _| {})
             .on_action(|_: &OpenFile, _, _| {})
             .on_action(|_: &GoToLine, _, _| {})
+            .on_action(|_: &GoToMacroDefinition, _, _| {})
+            .on_action(|_: &NavigateBack, _, _| {})
             .on_action(|_: &EditorFind, _, _| {})
             .on_action(|_: &EditorReplace, _, _| {})
             .on_action(|_: &WorkspaceFind, _, _| {})
@@ -7094,7 +8402,13 @@ impl IdeApp {
                 this.clear_output(cx);
                 this.active_output_scope = ProgramScope::Global;
                 this.search = WorkspaceSearch::new(window, cx);
-                this.workspace_dir = workspace_dir;
+                this.workspace_dir = workspace_dir.clone();
+                if let Ok(mut nav) = this.macro_nav.write() {
+                    nav.set_workspace_dir(workspace_dir);
+                }
+                this.nav_back_stack.clear();
+                this.macro_fetch_seq = this.macro_fetch_seq.wrapping_add(1);
+                this.macro_nav_seq = this.macro_nav_seq.wrapping_add(1);
                 this.explorer = FileTree::from_rows(rows);
                 this.explorer.collapsed = collapsed;
                 this.explorer_delete_modal = None;
@@ -8111,6 +9425,78 @@ impl IdeApp {
         }
     }
 
+    fn leading_space_backspace_len(before_cursor: &str, tab_size: usize) -> usize {
+        if tab_size <= 1 || before_cursor.is_empty() {
+            return 0;
+        }
+        if !before_cursor.bytes().all(|b| b == b' ' || b == b'\t') {
+            return 0;
+        }
+        let trailing_spaces = before_cursor
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b' ')
+            .count();
+        if trailing_spaces <= 1 {
+            0
+        } else {
+            trailing_spaces.min(tab_size)
+        }
+    }
+
+    fn try_smart_backspace_in_editor(
+        &self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.snippet_modal.is_some()
+            || self.file_properties.is_some()
+            || self.explorer_delete_modal.is_some()
+            || self.theme_picker.is_some()
+            || self.iom_open
+            || self.picker_open
+            || self.save_project_open
+            || self.update_modal_open
+        {
+            return false;
+        }
+        let utf16_delete_range = {
+            use gpui_kit::component::input::RopeExt as _;
+            let state = editor.read(cx);
+            if !state.focus_handle(cx).is_focused(window)
+                || !state.is_editable()
+                || state.is_composing()
+                || state.selections().len() > 1
+                || !state.selected_range().is_empty()
+            {
+                return false;
+            }
+            let cursor = state.selected_range().end;
+            let rope = state.text();
+            let row = rope.offset_to_point(cursor).row;
+            let line_start = rope.line_start_offset(row);
+            let before_cursor = rope.slice(line_start..cursor).to_string();
+            let delete_len = Self::leading_space_backspace_len(&before_cursor, 4);
+            if delete_len == 0 {
+                return false;
+            }
+            let start_utf16 = rope.offset_to_offset_utf16(cursor - delete_len);
+            let end_utf16 = rope.offset_to_offset_utf16(cursor);
+            start_utf16..end_utf16
+        };
+        editor.update(cx, |state, cx| {
+            gpui_kit::EntityInputHandler::replace_text_in_range(
+                state,
+                Some(utf16_delete_range),
+                "",
+                window,
+                cx,
+            );
+        });
+        true
+    }
+
     fn try_expand_snippet_in_editor(
         &mut self,
         editor: &Entity<EditorState>,
@@ -8624,6 +10010,8 @@ impl IdeApp {
             .on_action(|_: &NewFile, _, _| {})
             .on_action(|_: &OpenFile, _, _| {})
             .on_action(|_: &GoToLine, _, _| {})
+            .on_action(|_: &GoToMacroDefinition, _, _| {})
+            .on_action(|_: &NavigateBack, _, _| {})
             .on_action(|_: &EditorFind, _, _| {})
             .on_action(|_: &EditorReplace, _, _| {})
             .on_action(|_: &WorkspaceFind, _, _| {})
@@ -9832,14 +11220,13 @@ impl IdeApp {
         let full = editor.read(cx).value().to_string();
         let sel_range = editor.read(cx).selected_range();
         let selected = editor.read(cx).selected_text().to_string();
-        let is_full_file = selected.trim().is_empty() || selected == full;
         let code = if selected.trim().is_empty() {
             full
         } else {
             crate::annotations::prepend_adjacent_annotations(&full, sel_range.start, &selected)
         };
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, is_full_file, debug, cx);
+        self.submit_code(code, path, true, debug, cx);
     }
 
     fn cancel_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -9903,9 +11290,13 @@ impl IdeApp {
         let view = cx.new(|cx| {
             crate::rtf::RtfPreviewView::new(local_path, display_key, file_name, window, cx)
         });
+        let nav_id = self.alloc_id();
         let gi = self.ensure_active_group();
         let group = &mut self.groups[gi];
         group.tabs.push(Tab {
+            nav_id,
+            nav_path: Arc::new(std::sync::RwLock::new(None)),
+            remote_source: None,
             path: None,
             title,
             dirty: false,
@@ -9994,9 +11385,18 @@ impl IdeApp {
     }
 
     fn refresh_open_dataset_tabs(&mut self) {
-        let mut requests: Vec<(String, String)> = Vec::new();
+        let mut requests: Vec<(String, String, Option<String>, u64)> = Vec::new();
+        let mut next_seq = self.next_id;
         for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
-            let TabContent::Dataset { info, status, .. } = &mut tab.content else {
+            let TabContent::Dataset {
+                info,
+                status,
+                applied_filter,
+                filter_loading,
+                filter_request_seq,
+                ..
+            } = &mut tab.content
+            else {
                 continue;
             };
             let Some(fresh) = self
@@ -10018,11 +11418,132 @@ impl IdeApp {
                 if matches!(status, DatasetStatus::Error(_)) {
                     *status = DatasetStatus::Loading;
                 }
-                requests.push((info.lib.clone(), info.name.clone()));
+                let req_seq = next_seq;
+                next_seq += 1;
+                *filter_request_seq = req_seq;
+                *filter_loading = applied_filter.is_some();
+                requests.push((
+                    info.lib.clone(),
+                    info.name.clone(),
+                    applied_filter.clone(),
+                    req_seq,
+                ));
             }
         }
-        for (lib, name) in requests {
-            self.engine.load_dataset(&lib, &name, MAX_DATASET_ROWS);
+        self.next_id = next_seq;
+        for (lib, name, filter, req_seq) in requests {
+            self.engine
+                .load_dataset_filtered(&lib, &name, MAX_DATASET_ROWS, filter, req_seq);
+        }
+    }
+
+    fn apply_dataset_filter_by_input(&mut self, input_id: EntityId, cx: &mut Context<Self>) {
+        let mut request: Option<(String, String, Option<String>, u64)> = None;
+        let next_seq = self.next_id;
+        for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
+            let TabContent::Dataset {
+                info,
+                status,
+                filter_input,
+                filter_error,
+                filter_loading,
+                filter_request_seq,
+                ..
+            } = &mut tab.content
+            else {
+                continue;
+            };
+            if filter_input.entity_id() != input_id {
+                continue;
+            }
+            let raw = filter_input.read(cx).value().to_string();
+            let trimmed = raw.trim();
+            let filter = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            *filter_request_seq = next_seq;
+            *filter_error = None;
+            *filter_loading = true;
+            if matches!(status, DatasetStatus::Error(_)) {
+                *status = DatasetStatus::Loading;
+            }
+            request = Some((info.lib.clone(), info.name.clone(), filter, next_seq));
+            break;
+        }
+        if let Some((lib, name, filter, req_seq)) = request {
+            self.next_id = next_seq + 1;
+            self.engine
+                .load_dataset_filtered(&lib, &name, MAX_DATASET_ROWS, filter, req_seq);
+            cx.notify();
+        }
+    }
+
+    fn clear_dataset_filter_by_input(
+        &mut self,
+        input_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut request: Option<(String, String, u64)> = None;
+        let mut cleared_input: Option<Entity<InputState>> = None;
+        let mut changed = false;
+        let next_seq = self.next_id;
+        for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
+            let TabContent::Dataset {
+                info,
+                status,
+                filter_input,
+                applied_filter,
+                filter_error,
+                filter_loading,
+                filter_request_seq,
+                ..
+            } = &mut tab.content
+            else {
+                continue;
+            };
+            if filter_input.entity_id() != input_id {
+                continue;
+            }
+            changed = true;
+            cleared_input = Some(filter_input.clone());
+            *filter_error = None;
+            if applied_filter.is_some() || matches!(status, DatasetStatus::Error(_)) {
+                *filter_request_seq = next_seq;
+                *filter_loading = true;
+                request = Some((info.lib.clone(), info.name.clone(), next_seq));
+            }
+            break;
+        }
+        if let Some(input) = cleared_input {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if let Some((lib, name, req_seq)) = request {
+            self.next_id = next_seq + 1;
+            self.engine
+                .load_dataset_filtered(&lib, &name, MAX_DATASET_ROWS, None, req_seq);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn dismiss_dataset_filter_error_by_input(&mut self, input_id: EntityId, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
+            let TabContent::Dataset {
+                filter_input,
+                filter_error,
+                ..
+            } = &mut tab.content
+            else {
+                continue;
+            };
+            if filter_input.entity_id() == input_id && filter_error.take().is_some() {
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -10042,15 +11563,27 @@ impl IdeApp {
         let count = properties.rows.len();
         if count == 0 { return; }
         let width = properties.widths.iter().sum::<f32>() + 72.;
-        let table = cx.new(|cx| TableState::new(properties, window, cx).cell_selectable(true));
+        let table = cx.new(|cx| {
+            TableState::new(properties, window, cx)
+                .cell_selectable(false)
+                .row_selectable(false)
+                .col_selectable(false)
+        });
+        let app = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, _| {
             let height = px(54. + 30. * count as f32).min(window.viewport_size().height * 0.6);
             dialog.title(format!("数据集属性 ({count})"))
                 .width(px(width))
-                .child(div().id("dataset-properties").test_support().w_full().h(height).child(
-                    DataTable::new(&table).small().stripe(true)
-                        .scroll_bounce(false).scrollbar_visible(true, true),
-                ))
+                .child(
+                    wrap_dataset_table_element(
+                        div().id("dataset-properties").w_full().h(height),
+                        table.clone(),
+                        app.clone(),
+                        DataTable::new(&table).small().stripe(true)
+                            .scroll_bounce(false).scrollbar_visible(true, true),
+                    )
+                    .test_support(),
+                )
         });
     }
 
@@ -10071,37 +11604,81 @@ impl IdeApp {
             let gid = self.groups[gi].id;
             self.groups[gi].active_tab = ti;
             self.active_group_id = gid;
+            let req_seq = self.alloc_id();
             let mut table_to_focus = None;
+            let mut reload_filter = None;
             if let TabContent::Dataset {
                 info: tab_info,
                 status,
                 table,
+                applied_filter,
+                filter_loading,
+                filter_request_seq,
+                ..
             } = &mut self.groups[gi].tabs[ti].content
             {
                 *tab_info = info.clone();
                 if matches!(status, DatasetStatus::Error(_)) {
                     *status = DatasetStatus::Loading;
                 }
+                *filter_request_seq = req_seq;
+                *filter_loading = applied_filter.is_some();
+                reload_filter = applied_filter.clone();
                 table_to_focus = Some(table.clone());
             }
-            self.engine.load_dataset(&info.lib, &info.name, MAX_DATASET_ROWS);
+            self.engine.load_dataset_filtered(
+                &info.lib,
+                &info.name,
+                MAX_DATASET_ROWS,
+                reload_filter,
+                req_seq,
+            );
             if let Some(table) = table_to_focus {
                 table.update(cx, |state, cx| {
-                state.focus_handle(cx).focus(window, cx);
-            });
+                    state.focus_handle(cx).focus(window, cx);
+                });
             }
             cx.notify();
             return;
         }
 
         let table = cx.new(|cx| {
-            TableState::new(DatasetTable::default(), window, cx).cell_selectable(true)
+            TableState::new(DatasetTable::default(), window, cx)
+                .cell_selectable(false)
+                .row_selectable(false)
+                .col_selectable(false)
         });
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入 SAS 筛选代码，例如：sex = 'F' and age > 12（回车应用）")
+        });
+        let filter_sub = cx.subscribe_in(
+            &filter_input,
+            window,
+            |this: &mut IdeApp,
+             input: &Entity<InputState>,
+             event: &InputEvent,
+             _window: &mut Window,
+             cx: &mut Context<IdeApp>| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.apply_dataset_filter_by_input(input.entity_id(), cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let req_seq = self.alloc_id();
+        let nav_id = self.alloc_id();
         let lib = info.lib.clone();
         let name = info.name.clone();
         let gi = self.ensure_active_group();
         let group = &mut self.groups[gi];
         group.tabs.push(Tab {
+            nav_id,
+            nav_path: Arc::new(std::sync::RwLock::new(None)),
+            remote_source: None,
             path: None,
             title: format!("{}.{}", info.lib, info.name),
             dirty: false,
@@ -10109,6 +11686,12 @@ impl IdeApp {
                 info,
                 status: DatasetStatus::Loading,
                 table: table.clone(),
+                filter_input,
+                applied_filter: None,
+                filter_error: None,
+                filter_loading: false,
+                filter_request_seq: req_seq,
+                _filter_sub: filter_sub,
             },
             cursor_line: 1,
             cursor_col: 1,
@@ -10116,10 +11699,11 @@ impl IdeApp {
             _cursor_sub: None,
         });
         group.active_tab = group.tabs.len() - 1;
-        self.engine.load_dataset(&lib, &name, MAX_DATASET_ROWS);
+        self.engine
+            .load_dataset_filtered(&lib, &name, MAX_DATASET_ROWS, None, req_seq);
         table.update(cx, |state, cx| {
-                state.focus_handle(cx).focus(window, cx);
-            });
+            state.focus_handle(cx).focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -10292,9 +11876,13 @@ impl IdeApp {
             )
         });
 
+        let nav_id = self.alloc_id();
         let gi = self.ensure_active_group();
         let group = &mut self.groups[gi];
         group.tabs.push(Tab {
+            nav_id,
+            nav_path: Arc::new(std::sync::RwLock::new(None)),
+            remote_source: None,
             path: None,
             title,
             dirty: false,
@@ -13563,6 +15151,8 @@ impl IdeApp {
                 .on_action(|_: &NewFile, _, _| {})
                 .on_action(|_: &OpenFile, _, _| {})
                 .on_action(|_: &GoToLine, _, _| {})
+                .on_action(|_: &GoToMacroDefinition, _, _| {})
+                .on_action(|_: &NavigateBack, _, _| {})
                 .on_action(|_: &EditorFind, _, _| {})
                 .on_action(|_: &EditorReplace, _, _| {})
                 .on_action(|_: &input::Search, _, _| {})
@@ -14252,8 +15842,27 @@ impl IdeApp {
             .unwrap_or_else(|| self.workspace_dir.display().to_string());
         let editor = match &tab.content {
             TabContent::Editor(editor) => editor,
-            TabContent::Dataset { info, status, table } => {
-                return self.render_dataset_pane(&ws_name, info, status, table);
+            TabContent::Dataset {
+                info,
+                status,
+                table,
+                filter_input,
+                applied_filter,
+                filter_error,
+                filter_loading,
+                ..
+            } => {
+                return self.render_dataset_pane(
+                    &ws_name,
+                    info,
+                    status,
+                    table,
+                    filter_input,
+                    applied_filter.as_deref(),
+                    filter_error.as_deref(),
+                    *filter_loading,
+                    cx,
+                );
             }
             TabContent::Diff(view) => {
                 return view.clone().into_any_element();
@@ -14304,10 +15913,28 @@ impl IdeApp {
                     .overflow_hidden()
                     .capture_action(cx.listener({
                         let editor = editor.clone();
+                        move |this, _: &input::Backspace, window, cx| {
+                            if this.try_smart_backspace_in_editor(&editor, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    }))
+                    .capture_action(cx.listener({
+                        let editor = editor.clone();
                         move |this, _: &input::IndentInline, window, cx| {
                             if this.try_expand_snippet_in_editor(&editor, window, cx) {
                                 cx.stop_propagation();
                             }
+                        }
+                    }))
+                    .capture_action(cx.listener({
+                        let editor = editor.clone();
+                        move |_, _: &input::ShowCompletions, window, cx| {
+                            editor.update(cx, |state, cx| {
+                                state.dismiss_completion_overlay(cx);
+                                state.show_completions(window, cx);
+                            });
+                            cx.stop_propagation();
                         }
                     }))
                     .child(
@@ -14318,12 +15945,25 @@ impl IdeApp {
                             .gutter_style(gutter)
                             .context_menu({
                                 let editor = editor.clone();
+                                let is_sas = tab.is_sas();
+                                let can_nav_back = !self.nav_back_stack.is_empty();
                                 move |menu, _, cx| {
                                     let state = editor.read(cx);
                                     let caps = state.context_menu_capabilities();
                                     let has_selection = !state.selected_range().is_empty();
-                                    input::default_context_menu(menu, caps)
-                                        .separator()
+                                    let menu = input::default_context_menu(menu, caps);
+                                    let menu = if is_sas {
+                                        menu.separator()
+                                            .menu("转到宏定义", Box::new(GoToMacroDefinition))
+                                            .menu_with_disabled(
+                                                "返回上一位置",
+                                                !can_nav_back,
+                                                Box::new(NavigateBack),
+                                            )
+                                    } else {
+                                        menu
+                                    };
+                                    menu.separator()
                                         .menu_with_disabled(
                                             "添加到代码片段…",
                                             !has_selection,
@@ -14382,13 +16022,25 @@ impl IdeApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_dataset_pane(
         &self,
         ws_name: &str,
         info: &DatasetInfo,
         status: &DatasetStatus,
         table: &Entity<TableState<DatasetTable>>,
+        filter_input: &Entity<InputState>,
+        applied_filter: Option<&str>,
+        filter_error: Option<&str>,
+        filter_loading: bool,
+        cx: &mut Context<IdeApp>,
     ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let input_id = filter_input.entity_id();
+        let has_input = !filter_input.read(cx).value().trim().is_empty();
+        let is_applied = applied_filter.is_some();
+        let show_clear = is_applied || has_input || filter_error.is_some();
+
         let crumbs = h_flex()
             .h(px(24.))
             .flex_none()
@@ -14441,35 +16093,200 @@ impl IdeApp {
                     .child(info.label.clone()),
             );
         }
-        info_bar = info_bar
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(hsla(MUTED))
-                    .child(format!("{} 行", info.nobs)),
-            )
-            .child(
+        if is_applied
+            && let DatasetStatus::Ready { loaded, truncated } = status
+        {
+            let text = if *truncated {
+                format!("已筛选：前 {loaded} 行 / 共 {} 行", info.nobs)
+            } else {
+                format!("已筛选：{loaded} / {} 行", info.nobs)
+            };
+            info_bar = info_bar.child(
+                h_flex()
+                    .id("dataset-filter-badge")
+                    .test_support()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(hsla(INFO_BG))
+                    .text_size(px(11.5))
+                    .text_color(hsla(INFO_FG))
+                    .child(text),
+            );
+            info_bar = info_bar.child(
                 div()
                     .text_size(px(12.))
                     .text_color(hsla(MUTED))
                     .child(format!("{} 列", info.nvar)),
             );
-        if let DatasetStatus::Ready { loaded } = status {
-            if (*loaded as u64) < info.nobs {
-                info_bar = info_bar.child(
+        } else {
+            info_bar = info_bar
+                .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(hsla(WARNING_FG))
-                        .child(format!("仅加载前 {loaded} 行")),
+                        .text_color(hsla(MUTED))
+                        .child(format!("{} 行", info.nobs)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(hsla(MUTED))
+                        .child(format!("{} 列", info.nvar)),
                 );
+            if let DatasetStatus::Ready { loaded, truncated } = status {
+                let (is_virt, cached, total, loading_pages) = {
+                    let d = table.read(cx).delegate();
+                    (d.is_virtual(), d.cached_rows(), d.total_rows(), d.pages.is_loading())
+                };
+                if is_virt {
+                    let msg = if loading_pages {
+                        format!("按需虚拟分页 · 正在加载…（已缓存 {cached} / {total} 行）")
+                    } else {
+                        format!("按需虚拟分页 · 已缓存 {cached} / {total} 行")
+                    };
+                    info_bar = info_bar.child(
+                        div()
+                            .id("dataset-virtual-badge")
+                            .test_support()
+                            .text_size(px(12.))
+                            .text_color(hsla(INFO_FG))
+                            .child(msg),
+                    );
+                } else if *truncated || (*loaded as u64) < info.nobs {
+                    info_bar = info_bar.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(hsla(WARNING_FG))
+                            .child(format!("仅加载前 {loaded} 行")),
+                    );
+                }
             }
+        }
+        let sel_summary = {
+            let d = table.read(cx).delegate();
+            d.selection.summary_label(d.total_rows(), d.columns.len())
+        };
+        if let Some(summary) = sel_summary {
+            info_bar = info_bar.child(
+                div()
+                    .id("dataset-selection-badge")
+                    .test_support()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(hsla(INFO_BG))
+                    .text_size(px(11.5))
+                    .text_color(hsla(INFO_FG))
+                    .child(summary),
+            );
         }
         info_bar = info_bar.child(div().flex_1()).child(
             div()
                 .text_size(px(11.5))
                 .text_color(hsla(MUTED_DIM))
-                .child("点击列头的排序图标可排序，拖动列边界可调整宽度"),
+                .child("拖动 / Shift / Ctrl 多选单元格，Ctrl+C 复制，Ctrl+Shift+C 含列名复制"),
         );
+
+        let filter_bar = h_flex()
+            .id("dataset-filter-bar")
+            .h(px(36.))
+            .flex_none()
+            .px(px(14.))
+            .gap_2()
+            .items_center()
+            .bg(hsla(CHROME_BG))
+            .border_b_1()
+            .border_color(hsla(BORDER))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(if is_applied { ACCENT } else { MUTED }))
+                    .bg(hsla(if is_applied { INFO_BG } else { HOVER_BG }))
+                    .child("WHERE"),
+            )
+            .child(
+                div()
+                    .id("dataset-filter-input")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(filter_input).small().w_full()),
+            )
+            .child(
+                Button::new("dataset-filter-apply")
+                    .ghost()
+                    .label(if filter_loading { "筛选中…" } else { "筛选" })
+                    .h(px(24.))
+                    .px_2()
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .text_color(hsla(if is_applied || has_input {
+                        FG_BRIGHT
+                    } else {
+                        MUTED
+                    }))
+                    .disabled(filter_loading)
+                    .tooltip("应用 SAS 筛选条件 (Enter)")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_dataset_filter_by_input(input_id, cx);
+                    })),
+            )
+            .when(show_clear, |bar| {
+                bar.child(
+                    Button::new("dataset-filter-clear")
+                        .ghost()
+                        .label("清除")
+                        .h(px(24.))
+                        .px_2()
+                        .rounded(px(5.))
+                        .text_size(px(12.))
+                        .text_color(hsla(MUTED))
+                        .tooltip("清除筛选并显示全部数据")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.clear_dataset_filter_by_input(input_id, window, cx);
+                        })),
+                )
+            });
+
+        let error_bar = filter_error.map(|err| {
+            h_flex()
+                .id("dataset-filter-error")
+                .test_support()
+                .flex_none()
+                .px(px(14.))
+                .py(px(5.))
+                .gap_2()
+                .items_center()
+                .bg(hsla(ERROR_BG))
+                .border_b_1()
+                .border_color(hsla(BORDER))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono.clone())
+                        .text_size(px(11.5))
+                        .text_color(hsla(ERROR_FG))
+                        .child(err.to_string()),
+                )
+                .child(
+                    Button::new("dataset-filter-error-close")
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .icon(IconName::Close)
+                        .tooltip("关闭错误提示")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_dataset_filter_error_by_input(input_id, cx);
+                        })),
+                )
+        });
 
         let body: AnyElement = match status {
             DatasetStatus::Loading => v_flex()
@@ -14502,17 +16319,18 @@ impl IdeApp {
                         .child(e.clone()),
                 )
                 .into_any_element(),
-            DatasetStatus::Ready { .. } => div()
-                .size_full()
-                .child(
-                    DataTable::new(table)
-                        .small()
-                        .stripe(true)
-                        .bordered(false)
-                        .scroll_bounce(false)
-                        .scrollbar_visible(true, true),
-                )
-                .into_any_element(),
+            DatasetStatus::Ready { .. } => wrap_dataset_table_element(
+                div().id("dataset-table-wrap").size_full(),
+                table.clone(),
+                cx.entity().downgrade(),
+                DataTable::new(table)
+                    .small()
+                    .stripe(true)
+                    .bordered(false)
+                    .scroll_bounce(false)
+                    .scrollbar_visible(true, true),
+            )
+            .into_any_element(),
         };
 
         v_flex()
@@ -14520,6 +16338,8 @@ impl IdeApp {
             .bg(hsla(EDITOR_BG))
             .child(crumbs)
             .child(info_bar)
+            .child(filter_bar)
+            .children(error_bar)
             .child(
                 div()
                     .flex_1()
@@ -16445,6 +18265,26 @@ impl Render for IdeApp {
             .on_action(
                 cx.listener(
                     |this: &mut IdeApp,
+                     _: &GoToMacroDefinition,
+                     window: &mut Window,
+                     cx: &mut Context<IdeApp>| {
+                        this.go_to_macro_definition(window, cx);
+                    },
+                ),
+            )
+            .on_action(
+                cx.listener(
+                    |this: &mut IdeApp,
+                     _: &NavigateBack,
+                     window: &mut Window,
+                     cx: &mut Context<IdeApp>| {
+                        this.navigate_back(window, cx);
+                    },
+                ),
+            )
+            .on_action(
+                cx.listener(
+                    |this: &mut IdeApp,
                      _: &Escape,
                      window: &mut Window,
                      cx: &mut Context<IdeApp>| {
@@ -16804,8 +18644,9 @@ mod search_tests {
             }, w, cx);
             app.on_engine_event(EngineEvent::DatasetLoaded {
                 lib: "WORK".into(), name: "TEST".into(),
+                filter: None, request_seq: 0,
                 result: Ok(super::DatasetPayload {
-                    columns: vec!["ID".into()], rows: vec![vec!["0001".into()]],
+                    columns: vec!["ID".into()], rows: vec![vec!["0001".into()]], truncated: false,
                 }),
             }, w, cx);
             app.update_appearance(WindowAppearance::Light, cx);
@@ -20245,7 +22086,7 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
-    fn full_file_run_clears_log_while_partial_selection_appends(cx: &mut TestAppContext) {
+    fn every_program_run_clears_log(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let sas_path = dir.path().join("demo.sas");
         fs::write(&sas_path, "data a;\nrun;\nquit;").unwrap();
@@ -20259,7 +22100,7 @@ mod search_tests {
             })
         });
 
-        // 1. 仅运行选中片段时，保留已有日志并追加。
+        // 1. 仅运行选中片段时，同样先清空旧日志。
         cx.update(|_, cx| {
             view.update(cx, |app, _| {
                 app.push_log_lines(super::LogKind::Note, "NOTE: old log");
@@ -20270,13 +22111,29 @@ mod search_tests {
         assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data a;"));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
-            assert!(texts.contains(&"NOTE: old log"), "{texts:?}");
-            assert!(texts.iter().any(|t| t.contains("提交 1 行 SAS 代码")), "{texts:?}");
+            assert_eq!(texts, vec!["──── 提交 1 行 SAS 代码 ────"]);
+        });
+
+        // 1b. 调试运行选中片段时，同样先清空旧日志。
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                app.finish_run(None, cx);
+                app.push_log_lines(super::LogKind::Note, "NOTE: stale before debug");
+                app.submit_selection(true, cx);
+            });
+        });
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: true }) if code == "data a;"));
+        cx.update(|_, cx| {
+            let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts, vec!["──── 提交 1 行 SAS 代码 ────"]);
         });
 
         // 2. 未选中文本按 F3 运行整份文件时，先清空旧日志。
         cx.update(|_, cx| {
-            view.update(cx, |app, cx| app.finish_run(None, cx));
+            view.update(cx, |app, cx| {
+                app.finish_run(None, cx);
+                app.push_log_lines(super::LogKind::Note, "NOTE: stale before full f3");
+            });
             editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
         });
         press(cx, "f3");
@@ -20452,6 +22309,7 @@ mod search_tests {
             ],
             names: vec!["ID".into(), "X".into()],
             formats: vec![None, None],
+            formatted_columns: vec![None, None],
             columns: vec![
                 vec![crate::diff::Cell::Text("001".into())],
                 vec![crate::diff::Cell::Number(val)],
@@ -20693,6 +22551,7 @@ mod search_tests {
                 variables,
                 names,
                 formats: vec![None; col_count],
+                formatted_columns: vec![None; col_count],
                 columns,
                 rows: row_count,
             }
@@ -20885,6 +22744,7 @@ mod search_tests {
                 variables,
                 names,
                 formats: vec![None; 30],
+                formatted_columns: vec![None; 30],
                 columns: (0..30)
                     .map(|c| {
                         (0..10)
@@ -21040,6 +22900,7 @@ mod search_tests {
             ],
             names: vec!["ID".into(), "X".into()],
             formats: vec![None, None],
+            formatted_columns: vec![None, None],
             columns: vec![
                 vec![crate::diff::Cell::Text("001".into()), crate::diff::Cell::Text("002".into())],
                 vec![
@@ -21525,7 +23386,7 @@ mod search_tests {
             assert_eq!(editor.read(cx).value().as_ref(), "    sql");
         });
 
-        // 7. 非片段词按 Tab 仍正常插入 4 个空格
+        // 7. 非片段词按 Tab 插入真实制表符 \t
         cx.update(|w, cx| {
             editor.update(cx, |state, cx| {
                 state.set_value("hello", w, cx);
@@ -21536,7 +23397,7 @@ mod search_tests {
             w.dispatch_action(Box::new(gpui_kit::component::input::IndentInline), cx);
         });
         cx.update(|_, cx| {
-            assert_eq!(editor.read(cx).value().as_ref(), "hello    ");
+            assert_eq!(editor.read(cx).value().as_ref(), "hello\t");
         });
     }
 
@@ -22104,5 +23965,1274 @@ mod search_tests {
                 vec![rtf_path.clone(), rtf_path]
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn dataset_filter_input_submits_where_shows_errors_clears_and_preserves_on_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        let info = DatasetInfo {
+            lib: "WORK".into(),
+            name: "CLASS".into(),
+            nobs: 19,
+            nvar: 5,
+            ..Default::default()
+        };
+        let init_seq = cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_dataset(info.clone(), w, cx);
+                let super::TabContent::Dataset {
+                    filter_request_seq, ..
+                } = &app.active_tab().unwrap().content
+                else {
+                    panic!("expected Dataset tab");
+                };
+                *filter_request_seq
+            })
+        });
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::LoadDataset { lib, name, filter: None, request_seq, .. })
+                if lib == "WORK" && name == "CLASS" && request_seq == init_seq
+        ));
+
+        // 初始数据加载
+        events
+            .try_send(EngineEvent::DatasetLoaded {
+                lib: "WORK".into(),
+                name: "CLASS".into(),
+                filter: None,
+                request_seq: init_seq,
+                result: Ok(super::DatasetPayload {
+                    columns: vec!["Name".into(), "Sex".into(), "Age".into()],
+                    rows: vec![
+                        vec!["Alice".into(), "F".into(), "13".into()],
+                        vec!["Bob".into(), "M".into(), "12".into()],
+                        vec!["Carol".into(), "F".into(), "14".into()],
+                        vec!["Jane".into(), "F".into(), "12".into()],
+                    ],
+                    truncated: false,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("dataset-filter-input").is_some());
+            assert!(w.try_find("dataset-filter-badge").is_none());
+            assert!(w.try_find("dataset-filter-error").is_none());
+            assert!(w.try_find("dataset-filter-clear").is_none());
+        });
+
+        // 输入 SAS 筛选条件并回车应用
+        let filter_input = cx.update(|_, cx| {
+            let super::TabContent::Dataset { filter_input, .. } =
+                &view.read(cx).active_tab().unwrap().content
+            else {
+                panic!("expected Dataset tab");
+            };
+            filter_input.clone()
+        });
+        cx.update(|w, cx| {
+            filter_input.update(cx, |state, cx| {
+                state.focus(w, cx);
+                state.set_value("sex = 'F' and age > 12", w, cx);
+            });
+            w.render_frame(cx);
+        });
+        press(cx, "enter");
+        cx.run_until_parked();
+
+        let flt_seq = match commands.try_recv() {
+            Ok(Command::LoadDataset {
+                lib,
+                name,
+                filter,
+                request_seq,
+                ..
+            }) => {
+                assert_eq!(lib, "WORK");
+                assert_eq!(name, "CLASS");
+                assert_eq!(filter.as_deref(), Some("sex = 'F' and age > 12"));
+                request_seq
+            }
+            other => panic!("expected filtered LoadDataset, got {:?}", other.is_ok()),
+        };
+
+        events
+            .try_send(EngineEvent::DatasetLoaded {
+                lib: "WORK".into(),
+                name: "CLASS".into(),
+                filter: Some("sex = 'F' and age > 12".into()),
+                request_seq: flt_seq,
+                result: Ok(super::DatasetPayload {
+                    columns: vec!["Name".into(), "Sex".into(), "Age".into()],
+                    rows: vec![
+                        vec!["Alice".into(), "F".into(), "13".into()],
+                        vec!["Carol".into(), "F".into(), "14".into()],
+                    ],
+                    truncated: false,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("dataset-filter-badge").is_some());
+            assert!(w.try_find("dataset-filter-clear").is_some());
+            assert!(w.try_find("dataset-filter-error").is_none());
+            let super::TabContent::Dataset {
+                table,
+                applied_filter,
+                ..
+            } = &view.read(cx).active_tab().unwrap().content
+            else {
+                panic!();
+            };
+            assert_eq!(applied_filter.as_deref(), Some("sex = 'F' and age > 12"));
+            assert_eq!(table.read(cx).delegate().rows.len(), 2);
+        });
+
+        // 输入错误筛选条件：保留现有筛选表格并展示内联错误条
+        cx.update(|w, cx| {
+            filter_input.update(cx, |state, cx| {
+                state.focus(w, cx);
+                state.set_value("bad_var = 1", w, cx);
+            });
+            w.render_frame(cx);
+            w.click("dataset-filter-apply", cx);
+        });
+        cx.run_until_parked();
+        let bad_seq = match commands.try_recv() {
+            Ok(Command::LoadDataset {
+                filter,
+                request_seq,
+                ..
+            }) => {
+                assert_eq!(filter.as_deref(), Some("bad_var = 1"));
+                request_seq
+            }
+            other => panic!("expected bad LoadDataset, got {:?}", other.is_ok()),
+        };
+        events
+            .try_send(EngineEvent::DatasetLoaded {
+                lib: "WORK".into(),
+                name: "CLASS".into(),
+                filter: Some("bad_var = 1".into()),
+                request_seq: bad_seq,
+                result: Err("筛选条件执行失败：ERROR: Variable BAD_VAR is not on file.".into()),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("dataset-filter-error").is_some());
+            let super::TabContent::Dataset {
+                table,
+                applied_filter,
+                ..
+            } = &view.read(cx).active_tab().unwrap().content
+            else {
+                panic!();
+            };
+            assert_eq!(applied_filter.as_deref(), Some("sex = 'F' and age > 12"));
+            assert_eq!(table.read(cx).delegate().rows.len(), 2);
+        });
+
+        // 数据集更新后自动重跑时保留已应用的筛选条件
+        events
+            .try_send(EngineEvent::RunFinished {
+                log: String::new(),
+                listing: String::new(),
+                elapsed: std::time::Duration::from_millis(10),
+                datasets: Ok(vec![DatasetInfo {
+                    updated: true,
+                    ..info.clone()
+                }]),
+                libraries: Ok(vec![]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::LoadDataset { lib, name, filter, .. })
+                if lib == "WORK" && name == "CLASS" && filter.as_deref() == Some("sex = 'F' and age > 12")
+        ));
+
+        // 点击清除按钮恢复全部数据
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("dataset-filter-clear", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| filter_input.read(cx).value().to_string()),
+            ""
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::LoadDataset { lib, name, filter: None, .. })
+                if lib == "WORK" && name == "CLASS"
+        ));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("dataset-filter-error").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn macro_nav_same_file_and_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.sas");
+        let code = "%macro helper(x=1);\n    %put &x;\n%mend;\n\n%helper(x=2);\n";
+        fs::write(&main_path, code).unwrap();
+
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(main_path.clone(), w, cx));
+        });
+        cx.run_until_parked();
+
+        let call_offset = code.find("%helper").unwrap() + 3;
+        let def_start = code.find("helper(x=1)").unwrap();
+        let def_end = def_start + "helper".len();
+
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(call_offset..call_offset, cx);
+                state.focus(w, cx);
+            });
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap();
+            assert_eq!(editor.read(cx).selected_range(), def_start..def_end);
+        });
+
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.navigate_back(w, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap();
+            assert_eq!(editor.read(cx).cursor(), call_offset);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn macro_nav_cross_file_and_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mac_dir = dir.path().join("macros");
+        fs::create_dir_all(&mac_dir).unwrap();
+        let main_path = dir.path().join("main.sas");
+        let mac_path = mac_dir.join("m_chklog.sas");
+        let main_code = "%m_chklog(pgm_type=Tables, pgm_name=T1);\n";
+        let mac_code = "/* 检查日志 */\n%macro m_chklog(pgm_type=, pgm_name=);\n%mend;\n";
+        fs::write(&main_path, main_code).unwrap();
+        fs::write(&mac_path, mac_code).unwrap();
+
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(main_path.clone(), w, cx));
+        });
+        cx.run_until_parked();
+
+        let call_offset = main_code.find("%m_chklog").unwrap() + 4;
+        let def_start = mac_code.find("m_chklog").unwrap();
+        let def_end = def_start + "m_chklog".len();
+
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(call_offset..call_offset, cx);
+                state.focus(w, cx);
+            });
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.path.as_deref(), Some(mac_path.as_path()));
+            let editor = tab.editor().unwrap();
+            assert_eq!(editor.read(cx).selected_range(), def_start..def_end);
+        });
+
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.navigate_back(w, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.path.as_deref(), Some(main_path.as_path()));
+            assert_eq!(tab.editor().unwrap().read(cx).cursor(), call_offset);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn macro_nav_external_sasautos_and_provider_link(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        let main_path = ws.path().join("caller.sas");
+        let ext_mac = ext.path().join("m_global.sas");
+        let main_code = "%m_global(x=42);\n";
+        let ext_code = "%macro m_global(x=);\n%mend;\n";
+        fs::write(&main_path, main_code).unwrap();
+        fs::write(&ext_mac, ext_code).unwrap();
+
+        let (engine, _commands, events) = EngineHandle::channels();
+        let (view, cx) = open_workspace(cx, ws.path());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.engine = engine;
+                app.spawn_engine_listener(w, cx);
+                app.open_path(main_path.clone(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        events
+            .try_send(EngineEvent::SasautosLoaded(Ok(
+                crate::sas::engine::SasautosInfo {
+                    dirs: vec![ext.path().display().to_string()],
+                    remote_files: std::collections::HashMap::new(),
+                },
+            )))
+            .unwrap();
+        cx.run_until_parked();
+
+        // 验证 LSP DefinitionProvider 返回正确的 origin_selection_range（含 % 前缀）
+        let call_offset = main_code.find("%m_global").unwrap() + 3;
+        let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let out_slot = out.clone();
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            let (provider, text) = {
+                let state = editor.read(cx);
+                (
+                    state.lsp().definition_provider.clone().unwrap(),
+                    state.text().clone(),
+                )
+            };
+            let task = provider.definitions(&text, call_offset, w, cx);
+            cx.spawn(async move |_| {
+                *out_slot.lock().unwrap() = Some(task.await.unwrap());
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        let links = out.lock().unwrap().take().unwrap();
+        assert_eq!(links.len(), 1);
+        let origin = links[0].origin_selection_range.unwrap();
+        assert_eq!(origin.start.line, 0);
+        assert_eq!(origin.start.character, 0);
+        assert_eq!(origin.end.character, "%m_global".len() as u32);
+        assert_eq!(
+            crate::macro_nav::parse_nav_uri(&links[0].target_uri),
+            Some(crate::macro_nav::NavUriTarget::LocalFile(ext_mac.clone()))
+        );
+
+        // 通过 GoToMacroDefinition 打开外部源目录文件
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(call_offset..call_offset, cx);
+                state.focus(w, cx);
+            });
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.path.as_deref(), Some(ext_mac.as_path()));
+            let def_start = ext_code.find("m_global").unwrap();
+            assert_eq!(
+                tab.editor().unwrap().read(cx).selected_range(),
+                def_start..def_start + "m_global".len()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn macro_nav_remote_sasautos_fetch_and_tab_reuse(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let main_path = ws.path().join("run.sas");
+        let main_code = "%m_remote(a=1);\n";
+        fs::write(&main_path, main_code).unwrap();
+
+        let (engine, commands, events) = EngineHandle::channels();
+        let (view, cx) = open_workspace(cx, ws.path());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.engine = engine;
+                app.spawn_engine_listener(w, cx);
+                app.open_path(main_path.clone(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let remote_path = "/opt/sas/autocall/m_remote.sas".to_string();
+        let mut remote_files = std::collections::HashMap::new();
+        remote_files.insert("m_remote".to_string(), vec![remote_path.clone()]);
+        events
+            .try_send(EngineEvent::SasautosLoaded(Ok(
+                crate::sas::engine::SasautosInfo {
+                    dirs: vec!["/opt/sas/autocall".to_string()],
+                    remote_files,
+                },
+            )))
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(3..3, cx);
+                state.focus(w, cx);
+            });
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+        });
+        cx.run_until_parked();
+
+        let fetch_seq = match commands.try_recv() {
+            Ok(Command::FetchRemoteMacroSource {
+                seq,
+                macro_name,
+                remote_path: rp,
+            }) => {
+                assert_eq!(macro_name, "m_remote");
+                assert_eq!(rp, remote_path);
+                seq
+            }
+            other => panic!("expected FetchRemoteMacroSource, got {:?}", other.is_ok()),
+        };
+
+        let remote_src = "%macro m_remote(a=);\n%mend;\n".to_string();
+        events
+            .try_send(EngineEvent::RemoteMacroFetched {
+                seq: fetch_seq,
+                macro_name: "m_remote".to_string(),
+                remote_path: remote_path.clone(),
+                result: Ok(remote_src.clone()),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert_eq!(tab.title, "m_remote.sas [远程]");
+            assert_eq!(tab.remote_source.as_deref(), Some(remote_path.as_str()));
+            let def_start = remote_src.find("m_remote").unwrap();
+            assert_eq!(
+                tab.editor().unwrap().read(cx).selected_range(),
+                def_start..def_start + "m_remote".len()
+            );
+        });
+
+        // 返回原文件并再次跳转，应复用已打开的远程标签页而不重复请求
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.navigate_back(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+        });
+        cx.run_until_parked();
+
+        assert!(commands.try_recv().is_err(), "should reuse existing remote tab");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            let count = app
+                .groups
+                .iter()
+                .flat_map(|g| &g.tabs)
+                .filter(|t| t.remote_source.as_deref() == Some(remote_path.as_str()))
+                .count();
+            assert_eq!(count, 1);
+            assert_eq!(
+                app.active_tab().unwrap().remote_source.as_deref(),
+                Some(remote_path.as_str())
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_space_opens_all_snippets_even_when_menu_already_open(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("snippets_ctrl_space.sas");
+        fs::write(&main_path, "").unwrap();
+
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                let mut list = crate::snippets::default_snippets();
+                list.push(crate::snippets::CodeSnippet {
+                    trigger: "%custom_mac".into(),
+                    description: "自定义宏".into(),
+                    body: "%custom_mac();".into(),
+                });
+                list.push(crate::snippets::CodeSnippet {
+                    trigger: "@hdr".into(),
+                    description: "文件头".into(),
+                    body: "/** header */".into(),
+                });
+                *app.snippets.write().unwrap() = list;
+                app.open_path(main_path.clone(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let expected_count = crate::snippets::default_snippets().len() + 2;
+
+        // 空文件按 Ctrl+Space：顶部展示全部代码片段
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| state.focus(w, cx));
+            w.render_frame(cx);
+            w.press("ctrl-space", cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap();
+            let menu = editor.read(cx).completion_menu_state();
+            assert!(menu.open, "completion menu should open on Ctrl+Space");
+            let top_snips: Vec<&str> = menu
+                .items
+                .iter()
+                .take_while(|i| i.kind == Some(lsp_types::CompletionItemKind::SNIPPET))
+                .map(|i| i.label.as_str())
+                .collect();
+            assert_eq!(top_snips.len(), expected_count);
+            assert!(top_snips.contains(&"%custom_mac"));
+            assert!(top_snips.contains(&"@hdr"));
+            assert!(menu.items.len() > expected_count);
+        });
+
+        // 模拟自动补全弹窗已打开（无代码片段），在 `proc ` 后再次按 Ctrl+Space 应刷新并置顶全部片段
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.set_value("proc ".to_string(), w, cx);
+                state.set_selected_range(5..5, cx);
+                state.present_completion_items(
+                    5,
+                    "",
+                    vec![lsp_types::CompletionItem {
+                        label: "compare".into(),
+                        kind: Some(lsp_types::CompletionItemKind::CLASS),
+                        ..Default::default()
+                    }],
+                    cx,
+                );
+                state.focus(w, cx);
+            });
+            w.render_frame(cx);
+            w.press("ctrl-space", cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap();
+            let menu = editor.read(cx).completion_menu_state();
+            assert!(menu.open);
+            let top_snips = menu
+                .items
+                .iter()
+                .take_while(|i| i.kind == Some(lsp_types::CompletionItemKind::SNIPPET))
+                .count();
+            assert_eq!(top_snips, expected_count);
+            assert!(
+                menu.items
+                    .iter()
+                    .skip(expected_count)
+                    .any(|i| i.label == "compare"),
+                "PROC completion items should remain below snippets"
+            );
+        });
+    }
+
+    #[test]
+    fn startup_iom_fallback_respects_env_override_and_saved_config() {
+        let local_env = super::ConnectionConfig {
+            host: "localhost".into(),
+            protocol: 0,
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+        };
+        let remote_env =
+            super::ConnectionConfig::iom("env-sas.example.com".into(), 8591, "u".into(), "p".into());
+        let saved = crate::iom_config::IomConfig::new("saved-sas.example.com", 8591, "alice", "secret").unwrap();
+        let empty = crate::iom_config::IomConfig::default();
+
+        let fallback = super::startup_iom_fallback(&local_env, Some(&saved)).expect("should fall back");
+        assert_eq!(fallback.host, "saved-sas.example.com");
+        assert_eq!(fallback.protocol, 2);
+        assert_eq!(fallback.port, 8591);
+        assert_eq!(fallback.user, "alice");
+        assert_eq!(fallback.password, "secret");
+
+        assert!(super::startup_iom_fallback(&remote_env, Some(&saved)).is_none());
+        assert!(super::startup_iom_fallback(&local_env, Some(&empty)).is_none());
+        assert!(super::startup_iom_fallback(&local_env, None).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn startup_auto_connect_iom_transitions_on_success_and_failure(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, _commands, events) = EngineHandle::channels();
+        let (view, cx) = open_workspace(cx, ws.path());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.auto_preload_catalog = false;
+                app.engine = engine;
+                app.spawn_engine_listener(w, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // 1. 本地 SAS 失败后自动发起 IOM 连接
+        events
+            .try_send(EngineEvent::AutoConnectingIom {
+                host: "sas.corp.local".into(),
+                port: 8591,
+                local_error: "Class not registered\n详细信息".into(),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(matches!(app.status, super::EngineStatus::Connecting));
+            assert!(app.iom_connecting);
+            assert!(app.status_detail.contains("sas.corp.local:8591"));
+            assert!(app.log_lines.iter().any(|l| {
+                l.kind == super::LogKind::Note
+                    && l.text.contains("自动连接 IOM sas.corp.local:8591")
+            }));
+            assert!(!app.log_lines.iter().any(|l| l.kind == super::LogKind::IdeError));
+        });
+
+        // 2. 自动连接成功 -> Ready + 清除 iom_connecting + 加载逻辑库
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "SAS 9.4 工作区已连接（IOM sas.corp.local:8591）".into(),
+                libraries: Ok(vec![LibraryInfo {
+                    name: "WORK".into(),
+                }]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(matches!(app.status, super::EngineStatus::Ready));
+            assert!(!app.iom_connecting);
+            assert!(app.iom_error.is_none());
+            assert_eq!(app.libraries.len(), 1);
+            assert_eq!(app.libraries[0].name, "WORK");
+        });
+
+        // 3. 自动连接失败 -> Failed + 记录 iom_error + 清除 iom_connecting
+        events
+            .try_send(EngineEvent::AutoConnectingIom {
+                host: "sas.corp.local".into(),
+                port: 8591,
+                local_error: "local unavailable".into(),
+            })
+            .unwrap();
+        events
+            .try_send(EngineEvent::ConnectFailed {
+                error: "无法连接 sas.corp.local:8591".into(),
+                still_connected: None,
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.iom_connecting);
+            assert!(matches!(app.status, super::EngineStatus::Failed(_)));
+            assert_eq!(
+                app.iom_error.as_deref(),
+                Some("无法连接 sas.corp.local:8591")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dataset_table_multi_cell_select_and_copy(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, _commands, events) = EngineHandle::channels();
+        let (view, cx) = open_workspace(cx, ws.path());
+        let info = DatasetInfo {
+            lib: "WORK".into(),
+            name: "CLASS".into(),
+            nobs: 3,
+            nvar: 3,
+            ..Default::default()
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.auto_preload_catalog = false;
+                app.engine = engine;
+                *app.catalog_engine_tx.write().unwrap() = app.engine.command_sender();
+                app.spawn_engine_listener(w, cx);
+                app.open_dataset(info.clone(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        events
+            .try_send(EngineEvent::DatasetLoaded {
+                lib: "WORK".into(),
+                name: "CLASS".into(),
+                filter: None,
+                request_seq: 0,
+                result: Ok(super::DatasetPayload {
+                    columns: vec!["Name".into(), "Sex".into(), "Age".into()],
+                    rows: vec![
+                        vec!["Alice".into(), "F".into(), "13".into()],
+                        vec!["Bob".into(), "M".into(), "14".into()],
+                        vec!["Carol".into(), "F".into(), "15".into()],
+                    ],
+                    truncated: false,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let table = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let super::TabContent::Dataset { table, .. } =
+                &view.read(cx).active_tab().unwrap().content
+            else {
+                panic!();
+            };
+            table.clone()
+        });
+
+        // 1. 单击单元格并键盘 Shift+Right / Shift+Down 扩展矩形选区
+        cx.update(|w, cx| {
+            table.update(cx, |state, cx| {
+                state.delegate_mut().selection.mouse_down(0, 0, false, false);
+                state.delegate_mut().selection.stop_drag();
+                state.focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.press("shift-right", cx);
+            w.press("shift-down", cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|_, cx| table.read(cx).delegate().selection.selected_count(3, 3)),
+            4
+        );
+        // Ctrl+C 复制 2×2 矩形 TSV
+        assert_eq!(copy_text(cx).as_deref(), Some("Alice\tF\nBob\tM"));
+
+        // Ctrl+Shift+C 复制含列名 TSV
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.press("ctrl-shift-c", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("Name\tSex\nAlice\tF\nBob\tM")
+        );
+
+        // 2. Ctrl+Click 追加非连续单元格并复制
+        cx.update(|w, cx| {
+            table.update(cx, |state, cx| {
+                state.delegate_mut().selection.mouse_down(2, 2, false, true);
+                state.delegate_mut().selection.stop_drag();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.press("ctrl-c", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("Alice\tF\t\nBob\tM\t\n\t\t15")
+        );
+
+        // 3. Ctrl+A 全选，Escape 清除
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.press("ctrl-a", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| table.read(cx).delegate().selection.selected_count(3, 3)),
+            9
+        );
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.press("escape", cx);
+        });
+        assert!(cx.update(|_, cx| table.read(cx).delegate().selection.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn dataset_table_virtual_paging_handles_large_dataset(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, commands, events) = EngineHandle::channels();
+        let (view, cx) = open_workspace(cx, ws.path());
+        let info = DatasetInfo {
+            lib: "BIG".into(),
+            name: "MILLION".into(),
+            nobs: 1_000_000,
+            nvar: 2,
+            ..Default::default()
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.auto_preload_catalog = false;
+                app.engine = engine;
+                *app.catalog_engine_tx.write().unwrap() = app.engine.command_sender();
+                app.spawn_engine_listener(w, cx);
+                app.open_dataset(info.clone(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+        let req_seq = match commands.try_recv() {
+            Ok(Command::LoadDataset { request_seq, .. }) => request_seq,
+            other => panic!("expected LoadDataset, got {:?}", other.is_ok()),
+        };
+
+        let page0: Vec<Vec<String>> = (0..crate::dataset_grid::DATASET_PAGE_SIZE)
+            .map(|i| vec![i.to_string(), format!("r{i}")])
+            .collect();
+        events
+            .try_send(EngineEvent::DatasetLoaded {
+                lib: "BIG".into(),
+                name: "MILLION".into(),
+                filter: None,
+                request_seq: req_seq,
+                result: Ok(super::DatasetPayload {
+                    columns: vec!["ID".into(), "VAL".into()],
+                    rows: page0,
+                    truncated: true,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let table = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let super::TabContent::Dataset { table, .. } =
+                &view.read(cx).active_tab().unwrap().content
+            else {
+                panic!();
+            };
+            assert!(w.try_find("dataset-virtual-badge").is_some());
+            assert_eq!(table.read(cx).delegate().total_rows(), 1_000_000);
+            assert!(table.read(cx).delegate().order.is_none());
+            assert!(table.read(cx).delegate().is_virtual());
+            table.clone()
+        });
+
+        // 滚动到第 500,000 行附近，触发 50ms 防抖后应请求 offset=500_000 的分页
+        cx.update(|w, cx| {
+            table.update(cx, |state, cx| {
+                use gpui_kit::component::table::TableDelegate as _;
+                state.delegate_mut().visible_rows_changed(500_000..500_020, w, cx);
+            });
+        });
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(80));
+        cx.run_until_parked();
+
+        let mut seen_offsets = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let Command::LoadDatasetPage {
+                lib,
+                name,
+                offset,
+                limit,
+                request_seq: seq,
+                ..
+            } = cmd
+            {
+                assert_eq!(lib, "BIG");
+                assert_eq!(name, "MILLION");
+                assert_eq!(limit, crate::dataset_grid::DATASET_PAGE_SIZE as u64);
+                assert_eq!(seq, req_seq);
+                seen_offsets.push(offset);
+            }
+        }
+        assert!(
+            seen_offsets.contains(&500_000),
+            "expected page fetch for 500_000, got {seen_offsets:?}"
+        );
+
+        let page500: Vec<Vec<String>> = (500_000..501_000)
+            .map(|i| vec![i.to_string(), format!("r{i}")])
+            .collect();
+        events
+            .try_send(EngineEvent::DatasetPageLoaded {
+                lib: "BIG".into(),
+                name: "MILLION".into(),
+                filter: None,
+                offset: 500_000,
+                request_seq: req_seq,
+                result: Ok(crate::sas::engine::DatasetPagePayload {
+                    rows: page500,
+                    has_more: true,
+                    total_rows: None,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            let d = table.read(cx).delegate();
+            assert_eq!(d.cell_value(500_005, 0), Some("500005"));
+            assert_eq!(d.cell_value(500_005, 1), Some("r500005"));
+            table.update(cx, |state, cx| {
+                state.delegate_mut().selection.mouse_down(500_005, 0, false, false);
+                state.delegate_mut().selection.drag_to(500_005, 1);
+                state.delegate_mut().selection.stop_drag();
+                state.focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.press("ctrl-c", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("500005\tr500005")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn diff_table_displays_custom_sas_formats_and_detail_panel(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+
+        let req = crate::diff::CompareRequest {
+            base_lib: "WORK".into(),
+            base_name: "FMT_A".into(),
+            comp_lib: "WORK".into(),
+            comp_name: "FMT_B".into(),
+            keys: vec!["ID".into()],
+            tolerance: 0.0,
+        };
+
+        let mk = |name: &str, flag_val: Option<f64>, flag_fmt: &str, arm_val: &str, arm_fmt: &str| {
+            crate::diff::Dataset {
+                lib: "WORK".into(),
+                name: name.into(),
+                metadata: Some(crate::diff::DatasetMetadata {
+                    name: format!("WORK.{name}"),
+                    row_count: 2,
+                    column_count: 3,
+                    ..Default::default()
+                }),
+                variables: vec![
+                    crate::diff::ColumnMeta { name: "ID".into(), is_numeric: false, length: 8, varnum: 1, ..Default::default() },
+                    crate::diff::ColumnMeta { name: "FLAG".into(), is_numeric: true, length: 8, format: "STATUS.".into(), varnum: 2, ..Default::default() },
+                    crate::diff::ColumnMeta { name: "ARM".into(), is_numeric: false, length: 8, format: "$GROUP.".into(), varnum: 3, ..Default::default() },
+                ],
+                names: vec!["ID".into(), "FLAG".into(), "ARM".into()],
+                formats: vec![None, None, None],
+                formatted_columns: vec![
+                    None,
+                    Some(vec![flag_fmt.into(), "Unknown".into()]),
+                    Some(vec![arm_fmt.into(), "丙组".into()]),
+                ],
+                columns: vec![
+                    vec![crate::diff::Cell::Text("001".into()), crate::diff::Cell::Text("002".into())],
+                    vec![
+                        match flag_val {
+                            Some(v) => crate::diff::Cell::Number(v),
+                            None => crate::diff::Cell::Missing(None),
+                        },
+                        crate::diff::Cell::Missing(None),
+                    ],
+                    vec![crate::diff::Cell::Text(arm_val.into()), crate::diff::Cell::Text("C".into())],
+                ],
+                rows: 2,
+            }
+        };
+
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_diff_tab(Some(req.clone()), w, cx));
+        });
+        cx.run_until_parked();
+        let seq = cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            match &tab.content {
+                super::TabContent::Diff(dv) => dv.read(cx).seq,
+                _ => panic!("expected Diff tab"),
+            }
+        });
+        events
+            .try_send(EngineEvent::DiffLoaded {
+                seq,
+                req,
+                result: Ok((
+                    mk("FMT_A", Some(1.0), "Yes", "A", "甲组"),
+                    mk("FMT_B", Some(2.0), "No", "B", "乙组"),
+                )),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let dv = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::Diff(dv) = &tab.content else {
+                panic!("expected Diff tab");
+            };
+            let d = dv.read(cx).diff.as_ref().unwrap();
+            assert_eq!(d.changed_cells, 2);
+            assert_eq!(
+                d.formatted_for(0, 1, crate::diff::engine::CellDiff::Changed, Some(crate::diff::engine::GridPane::Unified)),
+                (Some("Yes".into()), Some("No".into()))
+            );
+            assert_eq!(
+                d.search_matches("甲组", &[0, 1], &[0, 1, 2]),
+                vec![(0, 2)]
+            );
+            assert_eq!(
+                d.search_matches("Unknown", &[0, 1], &[0, 1, 2]),
+                vec![(1, 1)]
+            );
+            dv.clone()
+        });
+
+        // Switch to Split view and back to Unified, ensuring both render cleanly.
+        cx.update(|w, cx| {
+            w.click("diff-mode-split", cx);
+            w.render_frame(cx);
+            assert!(dv.read(cx).is_split_mode());
+            w.click("diff-mode-unified", cx);
+            w.render_frame(cx);
+            assert!(!dv.read(cx).is_split_mode());
+        });
+
+        // First changed cell (FLAG) is auto-selected on load; copy left & right values.
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("diff-copy-left", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("Yes")
+        );
+        cx.update(|w, cx| {
+            w.click("diff-copy-right", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("No")
+        );
+
+        // Advance to the next changed cell (ARM, custom character format) and copy left & right values.
+        cx.update(|w, cx| {
+            w.click("diff-next", cx);
+            w.render_frame(cx);
+            w.click("diff-copy-left", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("甲组")
+        );
+        cx.update(|w, cx| {
+            w.click("diff-copy-right", cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).as_deref(),
+            Some("乙组")
+        );
+    }
+
+    #[test]
+    fn leading_space_backspace_len_rules() {
+        let len = IdeApp::leading_space_backspace_len;
+        assert_eq!(len("", 4), 0);
+        assert_eq!(len("\t", 4), 0);
+        assert_eq!(len("    \t", 4), 0);
+        assert_eq!(len("data a;\t", 4), 0);
+        assert_eq!(len("data a;    ", 4), 0);
+        assert_eq!(len(" ", 4), 0);
+        assert_eq!(len("  ", 4), 2);
+        assert_eq!(len("   ", 4), 3);
+        assert_eq!(len("    ", 4), 4);
+        assert_eq!(len("      ", 4), 4);
+        assert_eq!(len("\t    ", 4), 4);
+        assert_eq!(len("\t   ", 4), 3);
+    }
+
+    #[gpui_kit::test]
+    fn editor_tab_and_smart_backspace_behavior(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|_, cx| {
+            view.read(cx).active_tab().unwrap().editor().unwrap().clone()
+        });
+
+        let set_and_focus = |cx: &mut VisualTestContext, text: &'static str, range: std::ops::Range<usize>| {
+            cx.update(|w, cx| {
+                editor.update(cx, |state, cx| {
+                    state.set_value(text, w, cx);
+                    state.set_selected_range(range, cx);
+                    state.focus(w, cx);
+                });
+                w.render_frame(cx);
+            });
+        };
+
+        // 1. Tab inserts real '\t'; Backspace deletes the single '\t'.
+        set_and_focus(cx, "data a;", 7..7);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::IndentInline), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "data a;\t");
+            assert_eq!(editor.read(cx).selected_range(), 8..8);
+        });
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "data a;");
+            assert_eq!(editor.read(cx).selected_range(), 7..7);
+        });
+
+        // 2. Mid-line 4 spaces: Backspace deletes only 1 space.
+        set_and_focus(cx, "data a;    ", 11..11);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "data a;   ");
+            assert_eq!(editor.read(cx).selected_range(), 10..10);
+        });
+
+        // 3. Leading 4 spaces: Backspace deletes all 4 spaces; Undo restores collapsed cursor at 4.
+        set_and_focus(cx, "    x = 1;", 4..4);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "x = 1;");
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+        });
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "    x = 1;");
+            assert_eq!(editor.read(cx).selected_range(), 4..4);
+        });
+
+        // 4. Leading 6 spaces: Backspace deletes 4 -> 2, second Backspace deletes remaining 2 -> 0.
+        set_and_focus(cx, "      ", 6..6);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "  ");
+            assert_eq!(editor.read(cx).selected_range(), 2..2);
+        });
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "");
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+        });
+
+        // 5. Leading 3 spaces: Backspace deletes back to line start (0).
+        set_and_focus(cx, "   ", 3..3);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "");
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+        });
+
+        // 6. Multi-byte CJK previous line: UTF-16 offset stays accurate.
+        let cjk = "/* 中文注释 */\n    x = 1;";
+        let caret = "/* 中文注释 */\n    ".len();
+        set_and_focus(cx, cjk, caret..caret);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            let line2_start = "/* 中文注释 */\n".len();
+            assert_eq!(editor.read(cx).value().as_ref(), "/* 中文注释 */\nx = 1;");
+            assert_eq!(editor.read(cx).selected_range(), line2_start..line2_start);
+        });
+
+        // 7. Non-empty selection inside leading spaces: deletes only selected range.
+        set_and_focus(cx, "    ", 2..4);
+        cx.update(|w, cx| {
+            w.dispatch_action(Box::new(gpui_kit::component::input::Backspace), cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_ref(), "  ");
+            assert_eq!(editor.read(cx).selected_range(), 2..2);
+        });
+    }
+
+    #[test]
+    fn explorer_children_uses_windows_logical_sort_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["T14_10_1", "T14_9_1", "T14_8_1", "T14_2_1"] {
+            fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        for file in [
+            "T14_10_1.sas",
+            "T14_9_1.sas",
+            "T14_8_1.sas",
+            "T14_1_1.sas",
+            "T14_10_2.sas",
+            "T14_9_10.sas",
+            "T14_9_2.sas",
+            "a10.sas",
+            "a2.sas",
+            "B1.sas",
+        ] {
+            fs::write(dir.path().join(file), "").unwrap();
+        }
+
+        let rows = super::FileTree::children(dir.path(), 0);
+        let names: Vec<String> = rows.iter().map(|r| super::file_title(&r.path)).collect();
+        assert_eq!(
+            names,
+            [
+                "T14_2_1",
+                "T14_8_1",
+                "T14_9_1",
+                "T14_10_1",
+                "a2.sas",
+                "a10.sas",
+                "B1.sas",
+                "T14_1_1.sas",
+                "T14_8_1.sas",
+                "T14_9_1.sas",
+                "T14_9_2.sas",
+                "T14_9_10.sas",
+                "T14_10_1.sas",
+                "T14_10_2.sas",
+            ]
+        );
     }
 }

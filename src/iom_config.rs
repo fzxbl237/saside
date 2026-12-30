@@ -72,6 +72,19 @@ impl IomConfig {
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default()
     }
+
+    pub fn to_connection_config(&self) -> Option<crate::sas::engine::ConnectionConfig> {
+        let host = self.host.trim();
+        if host.is_empty() || host.chars().any(char::is_whitespace) || self.port == 0 {
+            return None;
+        }
+        Some(crate::sas::engine::ConnectionConfig::iom(
+            host.to_string(),
+            i32::from(self.port),
+            self.user.trim().to_string(),
+            self.password(),
+        ))
+    }
 }
 
 pub fn load() -> Result<IomConfig, String> {
@@ -256,5 +269,35 @@ mod tests {
         let reparsed: IomConfig = serde_json::from_str(&text).unwrap();
         assert!(!reparsed.slow_disk_accel);
         assert!(reparsed.fast_ods_staging);
+    }
+
+    #[test]
+    fn to_connection_config_validates_host_and_port_and_decrypts_password() {
+        let cfg = IomConfig::new("  sas.example.com  ", 8591, "  alice ", "S3cr3t!").unwrap();
+        let conn = cfg.to_connection_config().expect("valid config");
+        assert_eq!(conn.host, "sas.example.com");
+        assert_eq!(conn.protocol, 2);
+        assert_eq!(conn.port, 8591);
+        assert_eq!(conn.user, "alice");
+        assert_eq!(conn.password, "S3cr3t!");
+
+        let sso = IomConfig::new("sas.example.com", 8591, "", "").unwrap();
+        let sso_conn = sso.to_connection_config().expect("SSO config allowed");
+        assert_eq!(sso_conn.user, "");
+        assert_eq!(sso_conn.password, "");
+
+        assert!(IomConfig::default().to_connection_config().is_none());
+        assert!(
+            IomConfig::new("bad host", 8591, "alice", "")
+                .unwrap()
+                .to_connection_config()
+                .is_none()
+        );
+        assert!(
+            IomConfig::new("sas.example.com", 0, "alice", "")
+                .unwrap()
+                .to_connection_config()
+                .is_none()
+        );
     }
 }
