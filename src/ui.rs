@@ -1105,6 +1105,24 @@ struct DatasetPageCtx {
     tx: Arc<std::sync::RwLock<crate::sas::engine::CommandSender>>,
 }
 
+fn dataset_cell_selected_bg() -> Hsla {
+    let alpha = if matches!(ACTIVE_PALETTE.get().mode(), ThemeMode::Dark) {
+        0.22
+    } else {
+        0.10
+    };
+    hsla(EDITOR_BG).blend(hsla(ACCENT).opacity(alpha))
+}
+
+fn dataset_copy_flash_overlay(intensity: f32) -> Hsla {
+    let peak = if matches!(ACTIVE_PALETTE.get().mode(), ThemeMode::Dark) {
+        0.44
+    } else {
+        0.32
+    };
+    hsla(ACCENT).opacity(peak * intensity.clamp(0.0, 1.0))
+}
+
 struct DatasetTable {
     columns: Vec<String>,
     widths: Vec<f32>,
@@ -1115,6 +1133,8 @@ struct DatasetTable {
     order: Option<Vec<usize>>,
     pages: crate::dataset_grid::VirtualPageCache,
     selection: crate::dataset_grid::CellSelection,
+    copy_flash: Option<crate::dataset_grid::CopyFlash>,
+    copy_flash_scheduled: bool,
     right_clicked_cell: Option<crate::dataset_grid::CellCoord>,
     page_ctx: Option<DatasetPageCtx>,
     page_fetch_task: Task<()>,
@@ -1130,6 +1150,8 @@ impl Default for DatasetTable {
             order: None,
             pages: crate::dataset_grid::VirtualPageCache::default(),
             selection: crate::dataset_grid::CellSelection::default(),
+            copy_flash: None,
+            copy_flash_scheduled: false,
             right_clicked_cell: None,
             page_ctx: None,
             page_fetch_task: Task::ready(()),
@@ -1166,6 +1188,8 @@ impl DatasetTable {
             order: None,
             pages: crate::dataset_grid::VirtualPageCache::new_complete(len),
             selection: crate::dataset_grid::CellSelection::default(),
+            copy_flash: None,
+            copy_flash_scheduled: false,
             right_clicked_cell: None,
             page_ctx: None,
             page_fetch_task: Task::ready(()),
@@ -1265,6 +1289,19 @@ impl DatasetTable {
         }
     }
 
+    fn trigger_copy_flash(&mut self, target: crate::dataset_grid::CellSelection, cx: &App) {
+        self.copy_flash = Some(crate::dataset_grid::CopyFlash::new(
+            target,
+            cx.background_executor().now(),
+        ));
+    }
+
+    fn copy_flash_intensity(&self, row_ix: usize, col_ix: usize, now: std::time::Instant) -> f32 {
+        self.copy_flash
+            .as_ref()
+            .map_or(0.0, |flash| flash.cell_intensity(row_ix, col_ix, now))
+    }
+
     fn copy_selection(&self, include_headers: bool) -> Option<crate::dataset_grid::CopyResult> {
         let total_rows = self.total_rows();
         let total_cols = self.columns.len();
@@ -1356,6 +1393,7 @@ impl TableDelegate for DatasetTable {
             return;
         }
         self.selection.clear();
+        self.copy_flash = None;
         if matches!(sort, ColumnSort::Default) {
             self.order = None;
             return;
@@ -1401,6 +1439,45 @@ impl TableDelegate for DatasetTable {
         self.order = Some(order);
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        if let Some(flash) = &self.copy_flash {
+            let now = cx.background_executor().now();
+            if flash.is_finished(now) {
+                self.copy_flash = None;
+            } else if !self.copy_flash_scheduled {
+                self.copy_flash_scheduled = true;
+                let table = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    if let Some(table) = table.upgrade() {
+                        table.update(cx, |state, cx| {
+                            state.delegate_mut().copy_flash_scheduled = false;
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        }
+        div()
+            .id(("row", row_ix))
+            .relative()
+            .border_b_0()
+            .when(row_ix % 2 != 0, |el| el.bg(hsla(ROW_ALT)))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(hsla(BORDER)),
+            )
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -1412,25 +1489,38 @@ impl TableDelegate for DatasetTable {
         let is_unloaded = cell_opt.is_none();
         let text = cell_opt.unwrap_or_else(|| "…".to_string());
         let is_num = self.numeric.get(col_ix).copied().unwrap_or(false);
-        let selected = self.selection.is_selected(row_ix, col_ix);
-        let is_lead = self.selection.is_lead(row_ix, col_ix);
+        let edges = self
+            .selection
+            .cell_edges(row_ix, col_ix, self.total_rows(), self.columns.len());
+        let flash_intensity =
+            self.copy_flash_intensity(row_ix, col_ix, cx.background_executor().now());
+        let cell_bg: Option<Hsla> = if edges.selected {
+            let base = dataset_cell_selected_bg();
+            Some(if flash_intensity > 0.0 {
+                base.blend(dataset_copy_flash_overlay(flash_intensity))
+            } else {
+                base
+            })
+        } else if flash_intensity > 0.0 {
+            Some(dataset_copy_flash_overlay(flash_intensity))
+        } else {
+            None
+        };
         let mono = cx.theme().mono_font_family.clone();
 
         div()
             .id(("ds-cell", (row_ix as u64) << 20 | (col_ix as u64)))
+            .test_support()
             .relative()
             .size_full()
             .px_2()
             .flex()
             .items_center()
             .when(is_num, |el| el.justify_end())
-            .border_r_1()
-            .border_color(hsla(BORDER))
             .font_family(mono)
             .text_size(px(13.))
             .text_color(hsla(if is_unloaded { MUTED_DIM } else { FG }))
-            .when(selected, |el| el.bg(hsla(SELECTION)))
-            .when(is_lead, |el| el.border_1().border_color(hsla(ACCENT)))
+            .when_some(cell_bg, |el, bg| el.bg(bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, e: &MouseDownEvent, window, cx| {
@@ -1466,6 +1556,105 @@ impl TableDelegate for DatasetTable {
                 }),
             )
             .child(div().truncate().child(text))
+            .when(!edges.selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(1.))
+                        .bg(hsla(BORDER)),
+                )
+            })
+            .when(edges.top, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.bottom, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.left, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.right, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.corner_tl, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(2.))
+                        .h(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.corner_tr, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(2.))
+                        .h(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.corner_bl, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(2.))
+                        .h(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
+            .when(edges.corner_br, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(2.))
+                        .h(px(2.))
+                        .bg(hsla(ACCENT)),
+                )
+            })
     }
 
     fn visible_rows_changed(
@@ -1514,6 +1703,15 @@ impl TableDelegate for DatasetTable {
                     let text = table.read(cx).delegate().copy_row(row_ix);
                     if let Some(text) = text {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        table.update(cx, |state, cx| {
+                            let cols = state.delegate().columns.len();
+                            if let Some(target) =
+                                crate::dataset_grid::CellSelection::from_row(row_ix, cols)
+                            {
+                                state.delegate_mut().trigger_copy_flash(target, cx);
+                                cx.notify();
+                            }
+                        });
                     }
                 }
             }))
@@ -1522,6 +1720,15 @@ impl TableDelegate for DatasetTable {
                     let text = table.read(cx).delegate().copy_col(col_ix);
                     if let Some(text) = text {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        table.update(cx, |state, cx| {
+                            let rows = state.delegate().total_rows();
+                            if let Some(target) =
+                                crate::dataset_grid::CellSelection::from_col(col_ix, rows)
+                            {
+                                state.delegate_mut().trigger_copy_flash(target, cx);
+                                cx.notify();
+                            }
+                        });
                     }
                 }
             }))
@@ -1570,6 +1777,11 @@ fn copy_dataset_table_selection(
     };
     if res.copied_cells > 0 {
         cx.write_to_clipboard(ClipboardItem::new_string(res.text));
+        table.update(cx, |state, cx| {
+            let target = state.delegate().selection.clone();
+            state.delegate_mut().trigger_copy_flash(target, cx);
+            cx.notify();
+        });
     }
     let msg = if res.copied_cells == 0 && res.skipped_unloaded > 0 {
         format!("所选 {} 个单元格尚未加载，请滚动至该位置后重试", res.skipped_unloaded)
@@ -11579,7 +11791,7 @@ impl IdeApp {
                         div().id("dataset-properties").w_full().h(height),
                         table.clone(),
                         app.clone(),
-                        DataTable::new(&table).small().stripe(true)
+                        DataTable::new(&table).small().stripe(false)
                             .scroll_bounce(false).scrollbar_visible(true, true),
                     )
                     .test_support(),
@@ -16325,7 +16537,7 @@ impl IdeApp {
                 cx.entity().downgrade(),
                 DataTable::new(table)
                     .small()
-                    .stripe(true)
+                    .stripe(false)
                     .bordered(false)
                     .scroll_bounce(false)
                     .scrollbar_visible(true, true),
@@ -16582,14 +16794,22 @@ impl IdeApp {
 
     // ---------- 底部面板 ----------
     fn render_bottom_panel(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
-        let panel_tab = |id: &'static str, label: String, selected: bool, target: BottomTab| {
+        let panel_tab = |id: &'static str,
+                         label: String,
+                         badge: Option<(&'static str, String)>,
+                         selected: bool,
+                         target: BottomTab| {
             let app = entity.clone();
-            let drag_label = label.clone();
+            let drag_label = match &badge {
+                Some((_, count)) => format!("{label} ({count})"),
+                None => label.clone(),
+            };
             h_flex()
                 .id(id)
                 .test_support()
                 .h_full()
                 .px_2()
+                .gap(px(5.))
                 .items_center()
                 .cursor_pointer()
                 .text_size(px(12.))
@@ -16613,6 +16833,27 @@ impl IdeApp {
                     |drag, _, _, cx| cx.new(|_| drag.clone()),
                 )
                 .child(label)
+                .when_some(badge, |el, (badge_id, count)| {
+                    el.child(
+                        div()
+                            .id(badge_id)
+                            .test_support()
+                            .flex_none()
+                            .min_w(px(16.))
+                            .h(px(16.))
+                            .px(px(5.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(hsla(ACCENT))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(16.))
+                            .text_color(hsla(ON_ACCENT))
+                            .child(count),
+                    )
+                })
         };
 
         let mut header_right: Vec<AnyElement> = Vec::new();
@@ -16667,10 +16908,13 @@ impl IdeApp {
         } else {
             format!("数据集 ({})", self.datasets.len())
         };
-        let listing_label = if self.output_files.is_empty() {
-            "结果 (Listing)".to_string()
+        let (listing_label, listing_badge) = if self.output_files.is_empty() {
+            ("结果 (Listing)".to_string(), None)
         } else {
-            format!("结果 ({})", self.output_files.len())
+            (
+                "结果".to_string(),
+                Some(("bottom-tab-listing-badge", self.output_files.len().to_string())),
+            )
         };
         let active_panel_label = match self.bottom_tab {
             BottomTab::Log => "SAS 日志",
@@ -16709,18 +16953,21 @@ impl IdeApp {
             .child(panel_tab(
                 "bottom-tab-log",
                 "SAS 日志".to_string(),
+                None,
                 self.bottom_tab == BottomTab::Log,
                 BottomTab::Log,
             ))
             .child(panel_tab(
                 "bottom-tab-listing",
                 listing_label,
+                listing_badge,
                 self.bottom_tab == BottomTab::Listing,
                 BottomTab::Listing,
             ))
             .child(panel_tab(
                 "bottom-tab-datasets",
                 dataset_label,
+                None,
                 self.bottom_tab == BottomTab::Datasets,
                 BottomTab::Datasets,
             ))
@@ -22033,6 +22280,7 @@ mod search_tests {
         cx.update(|w, cx| {
             w.click("bottom-tab-listing", cx);
             w.render_frame(cx);
+            assert!(w.try_find("bottom-tab-listing-badge").is_some());
             assert!(w.try_find(("output-file-row", 0usize)).is_some());
             assert!(w.try_find(("output-file-row", 1usize)).is_some());
             w.click(("output-file-row", 1usize), cx);
@@ -22078,7 +22326,9 @@ mod search_tests {
         // 新一次运行或清空输出应清空列表。
         events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
         cx.run_until_parked();
-        cx.update(|_, cx| {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("bottom-tab-listing-badge").is_none());
             assert!(view.read(cx).output_files.is_empty());
             assert!(view.read(cx).fetching_output_file.is_none());
             assert!(view.read(cx).converting_rtf_pdf.is_none());
@@ -24784,6 +25034,174 @@ mod search_tests {
             w.press("escape", cx);
         });
         assert!(cx.update(|_, cx| table.read(cx).delegate().selection.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn dataset_table_multi_selection_border_and_copy_flash_animation(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let (engine, _commands, events) = EngineHandle::channels();
+        let (view, cx) = open_workspace(cx, ws.path());
+        let info = DatasetInfo {
+            lib: "WORK".into(),
+            name: "CLASS".into(),
+            nobs: 3,
+            nvar: 3,
+            ..Default::default()
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.auto_preload_catalog = false;
+                app.engine = engine;
+                *app.catalog_engine_tx.write().unwrap() = app.engine.command_sender();
+                app.spawn_engine_listener(w, cx);
+                app.open_dataset(info.clone(), w, cx);
+            });
+        });
+        cx.run_until_parked();
+        events
+            .try_send(EngineEvent::DatasetLoaded {
+                lib: "WORK".into(),
+                name: "CLASS".into(),
+                filter: None,
+                request_seq: 0,
+                result: Ok(super::DatasetPayload {
+                    columns: vec!["Name".into(), "Sex".into(), "Age".into()],
+                    rows: vec![
+                        vec!["Alice".into(), "F".into(), "13".into()],
+                        vec!["Bob".into(), "M".into(), "14".into()],
+                        vec!["Carol".into(), "F".into(), "15".into()],
+                    ],
+                    truncated: false,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let table = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let table = match &view.read(cx).active_tab().unwrap().content {
+                super::TabContent::Dataset { table, .. } => table.clone(),
+                _ => panic!(),
+            };
+            table.update(cx, |state, cx| {
+                state.delegate_mut().selection.mouse_down(0, 0, false, false);
+                state.delegate_mut().selection.drag_to(1, 1);
+                state.delegate_mut().selection.stop_drag();
+                state.focus_handle(cx).focus(w, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            table
+        });
+
+        use gpui_kit::{Hsla, Rgba, Window};
+        let color_eq = |a: Hsla, b: Hsla| {
+            let ra = Rgba::from(a);
+            let rb = Rgba::from(b);
+            (ra.r - rb.r).abs() < 0.01
+                && (ra.g - rb.g).abs() < 0.01
+                && (ra.b - rb.b).abs() < 0.01
+                && (ra.a - rb.a).abs() < 0.01
+        };
+        let top_solid = |w: &Window, pt: Point<Pixels>| -> Option<Hsla> {
+            let scaled = pt.scale(w.scale_factor());
+            w.painted_quads()
+                .iter()
+                .rev()
+                .find(|q| {
+                    q.background.as_solid().is_some()
+                        && q.bounds.intersect(&q.content_mask.bounds).contains(&scaled)
+                })
+                .and_then(|q| q.background.as_solid())
+        };
+        let cell_id = |r: usize, c: usize| ("ds-cell", (r as u64) << 20 | (c as u64));
+
+        // 验证多选无内部边框线，外围具有整体 2px ACCENT 边框
+        let expected_sel_bg = cx.update(|w, _cx| {
+            let sel_bg = super::dataset_cell_selected_bg();
+            let accent = super::hsla(super::ACCENT);
+            let c00 = w.find(cell_id(0, 0)).bounds();
+            let c01 = w.find(cell_id(0, 1)).bounds();
+            let c10 = w.find(cell_id(1, 0)).bounds();
+
+            // 内部垂直/水平接缝必须是选中背景色（无 BORDER 或 ACCENT）
+            let inner_v_left = top_solid(w, point(c00.right() - px(0.5), c00.center().y))
+                .expect("inner vertical seam left");
+            let inner_v_right = top_solid(w, point(c01.left() + px(0.5), c01.center().y))
+                .expect("inner vertical seam right");
+            let inner_h_top = top_solid(w, point(c00.center().x, c00.bottom() - px(0.5)))
+                .expect("inner horizontal seam top");
+            let inner_h_bottom = top_solid(w, point(c10.center().x, c10.top() + px(0.5)))
+                .expect("inner horizontal seam bottom");
+            assert!(color_eq(inner_v_left, sel_bg), "got {inner_v_left:?}, expected {sel_bg:?}");
+            assert!(color_eq(inner_v_right, sel_bg), "got {inner_v_right:?}, expected {sel_bg:?}");
+            assert!(color_eq(inner_h_top, sel_bg), "got {inner_h_top:?}, expected {sel_bg:?}");
+            assert!(color_eq(inner_h_bottom, sel_bg), "got {inner_h_bottom:?}, expected {sel_bg:?}");
+
+            // 外围四条边必须是 ACCENT
+            let outer_top = top_solid(w, point(c00.center().x, c00.top() + px(0.5)))
+                .expect("outer top");
+            let outer_left = top_solid(w, point(c00.left() + px(0.5), c00.center().y))
+                .expect("outer left");
+            let outer_right = top_solid(w, point(c01.right() - px(0.5), c01.center().y))
+                .expect("outer right");
+            let outer_bottom = top_solid(w, point(c10.center().x, c10.bottom() - px(0.5)))
+                .expect("outer bottom");
+            assert!(color_eq(outer_top, accent), "got {outer_top:?}, expected {accent:?}");
+            assert!(color_eq(outer_left, accent), "got {outer_left:?}, expected {accent:?}");
+            assert!(color_eq(outer_right, accent), "got {outer_right:?}, expected {accent:?}");
+            assert!(color_eq(outer_bottom, accent), "got {outer_bottom:?}, expected {accent:?}");
+            sel_bg
+        });
+
+        // 触发 Ctrl+C：t = 0 时处于峰值闪光背景且已调度下一帧动画
+        cx.update(|w, cx| {
+            w.press("ctrl-c", cx);
+            w.render_frame(cx);
+            let d = table.read(cx).delegate();
+            let now = cx.background_executor().now();
+            let flash = d.copy_flash.as_ref().expect("copy_flash should be active");
+            assert!(d.copy_flash_scheduled, "animation frame should be scheduled");
+            assert_eq!(flash.cell_intensity(0, 0, now), 1.0);
+            assert_eq!(flash.cell_intensity(2, 2, now), 0.0);
+
+            let c00 = w.find(cell_id(0, 0)).bounds();
+            let peak_bg = expected_sel_bg.blend(super::dataset_copy_flash_overlay(1.0));
+            let actual_bg = top_solid(w, point(c00.left() + px(4.), c00.top() + px(4.)))
+                .expect("cell (0,0) peak flash bg");
+            assert!(color_eq(actual_bg, peak_bg), "got {actual_bg:?}, expected {peak_bg:?}");
+        });
+
+        // 前进 240ms：处于衰减区间 (0, 1)
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(240));
+        cx.update(|w, cx| {
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            let d = table.read(cx).delegate();
+            let now = cx.background_executor().now();
+            let flash = d.copy_flash.as_ref().expect("copy_flash should still be active");
+            let mid_intensity = flash.cell_intensity(0, 0, now);
+            assert!(mid_intensity > 0.0 && mid_intensity < 1.0, "got {mid_intensity}");
+            let c00 = w.find(cell_id(0, 0)).bounds();
+            let mid_bg = expected_sel_bg.blend(super::dataset_copy_flash_overlay(mid_intensity));
+            let actual_bg = top_solid(w, point(c00.left() + px(4.), c00.top() + px(4.)))
+                .expect("cell (0,0) mid flash bg");
+            assert!(color_eq(actual_bg, mid_bg), "got {actual_bg:?}, expected {mid_bg:?}");
+        });
+
+        // 再前进 300ms（总计 540ms > COPY_FLASH_DURATION_MS）：动画结束并恢复常态背景
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(300));
+        cx.update(|w, cx| {
+            w.simulate_next_frame(cx);
+            w.render_frame(cx);
+            let d = table.read(cx).delegate();
+            assert!(d.copy_flash.is_none(), "copy_flash should finish");
+            assert!(!d.copy_flash_scheduled, "no more frames should be scheduled");
+            let c00 = w.find(cell_id(0, 0)).bounds();
+            let actual_bg = top_solid(w, point(c00.left() + px(4.), c00.top() + px(4.)))
+                .expect("cell (0,0) restored bg");
+            assert!(color_eq(actual_bg, expected_sel_bg), "got {actual_bg:?}, expected {expected_sel_bg:?}");
+        });
     }
 
     #[gpui_kit::test]

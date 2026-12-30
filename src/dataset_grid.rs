@@ -6,6 +6,8 @@ use std::ops::Range;
 pub const DATASET_PAGE_SIZE: usize = 1_000;
 pub const DATASET_MAX_CACHED_PAGES: usize = 32;
 pub const DATASET_MAX_COPY_CELLS: usize = 500_000;
+pub const COPY_FLASH_HOLD_MS: u64 = 70;
+pub const COPY_FLASH_DURATION_MS: u64 = 480;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CellCoord {
@@ -71,6 +73,19 @@ impl CellRect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellSelectionEdges {
+    pub selected: bool,
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+    pub corner_tl: bool,
+    pub corner_tr: bool,
+    pub corner_bl: bool,
+    pub corner_br: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyResult {
     pub text: String,
@@ -112,8 +127,54 @@ impl CellSelection {
         self.anchor
     }
 
+    #[allow(dead_code)]
     pub fn is_lead(&self, row: usize, col: usize) -> bool {
         self.lead == Some(CellCoord { row, col })
+    }
+
+    pub fn from_row(row: usize, total_cols: usize) -> Option<Self> {
+        if total_cols == 0 {
+            return None;
+        }
+        let mut sel = Self::default();
+        sel.select_row(row, total_cols);
+        Some(sel)
+    }
+
+    pub fn from_col(col: usize, total_rows: usize) -> Option<Self> {
+        if total_rows == 0 {
+            return None;
+        }
+        let mut sel = Self::default();
+        sel.select_col(col, total_rows);
+        Some(sel)
+    }
+
+    pub fn cell_edges(
+        &self,
+        row: usize,
+        col: usize,
+        total_rows: usize,
+        total_cols: usize,
+    ) -> CellSelectionEdges {
+        if row >= total_rows || col >= total_cols || !self.is_selected(row, col) {
+            return CellSelectionEdges::default();
+        }
+        let has_top = row > 0 && self.is_selected(row - 1, col);
+        let has_bottom = row + 1 < total_rows && self.is_selected(row + 1, col);
+        let has_left = col > 0 && self.is_selected(row, col - 1);
+        let has_right = col + 1 < total_cols && self.is_selected(row, col + 1);
+        CellSelectionEdges {
+            selected: true,
+            top: !has_top,
+            bottom: !has_bottom,
+            left: !has_left,
+            right: !has_right,
+            corner_tl: has_top && has_left && !self.is_selected(row - 1, col - 1),
+            corner_tr: has_top && has_right && !self.is_selected(row - 1, col + 1),
+            corner_bl: has_bottom && has_left && !self.is_selected(row + 1, col - 1),
+            corner_br: has_bottom && has_right && !self.is_selected(row + 1, col + 1),
+        }
     }
 
     pub fn is_selected(&self, row: usize, col: usize) -> bool {
@@ -523,6 +584,50 @@ impl CellSelection {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct CopyFlash {
+    pub target: CellSelection,
+    pub started_at: std::time::Instant,
+}
+
+impl CopyFlash {
+    pub fn new(target: CellSelection, started_at: std::time::Instant) -> Self {
+        Self { target, started_at }
+    }
+
+    pub fn duration() -> std::time::Duration {
+        std::time::Duration::from_millis(COPY_FLASH_DURATION_MS)
+    }
+
+    pub fn is_finished(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= Self::duration()
+    }
+
+    /// Peak-hold for `COPY_FLASH_HOLD_MS`, then quadratic ease-out to `0.0` at `COPY_FLASH_DURATION_MS`.
+    pub fn intensity(&self, now: std::time::Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at).as_secs_f32();
+        let total = (COPY_FLASH_DURATION_MS as f32) / 1000.0;
+        if elapsed >= total {
+            return 0.0;
+        }
+        let hold = (COPY_FLASH_HOLD_MS as f32) / 1000.0;
+        if elapsed <= hold {
+            return 1.0;
+        }
+        let u = ((elapsed - hold) / (total - hold)).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        inv * inv
+    }
+
+    pub fn cell_intensity(&self, row: usize, col: usize, now: std::time::Instant) -> f32 {
+        if self.target.is_selected(row, col) {
+            self.intensity(now)
+        } else {
+            0.0
+        }
+    }
+}
+
 pub fn push_tsv_field(out: &mut String, field: &str) {
     if field.contains(['\t', '\n', '\r', '"']) {
         out.push('"');
@@ -874,5 +979,193 @@ mod tests {
         filt.insert_page(DATASET_PAGE_SIZE, DATASET_PAGE_SIZE, vec![vec!["x".into()]; 500], 1, false, None);
         assert_eq!(filt.total_rows(), 1_500);
         assert!(!filt.has_more_unknown_end);
+    }
+
+    #[test]
+    fn cell_selection_edges_hide_inner_borders_and_outline_outer_perimeter() {
+        let mut sel = CellSelection::default();
+
+        // 单格：四边均为外边框
+        sel.mouse_down(1, 1, false, false);
+        assert_eq!(
+            sel.cell_edges(1, 1, 5, 5),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: true,
+                left: true,
+                right: true,
+                corner_tl: false,
+                corner_tr: false,
+                corner_bl: false,
+                corner_br: false,
+            }
+        );
+        // 未选中与越界返回默认
+        assert_eq!(sel.cell_edges(0, 0, 5, 5), CellSelectionEdges::default());
+        assert_eq!(sel.cell_edges(5, 5, 5, 5), CellSelectionEdges::default());
+
+        // 3×3 矩形：(1,1)..=(3,3)
+        sel.drag_to(3, 3);
+        sel.stop_drag();
+        // 左上角
+        assert_eq!(
+            sel.cell_edges(1, 1, 5, 5),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: false,
+                left: true,
+                right: false,
+                ..Default::default()
+            }
+        );
+        // 上边中间
+        assert_eq!(
+            sel.cell_edges(1, 2, 5, 5),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: false,
+                left: false,
+                right: false,
+                ..Default::default()
+            }
+        );
+        // 中心格：无任何边框线
+        assert_eq!(
+            sel.cell_edges(2, 2, 5, 5),
+            CellSelectionEdges {
+                selected: true,
+                ..Default::default()
+            }
+        );
+        // 右下角
+        assert_eq!(
+            sel.cell_edges(3, 3, 5, 5),
+            CellSelectionEdges {
+                selected: true,
+                top: false,
+                bottom: true,
+                left: false,
+                right: true,
+                ..Default::default()
+            }
+        );
+
+        // Ctrl+Click 取消右下角 (2,2) 形成凹角：以 2×2 矩形 (0,0)..=(1,1) 取消 (1,1) 得到 L 形
+        sel.mouse_down(0, 0, false, false);
+        sel.drag_to(1, 1);
+        sel.stop_drag();
+        sel.mouse_down(1, 1, false, true);
+        assert_eq!(
+            sel.cell_edges(0, 0, 3, 3),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: false,
+                left: true,
+                right: false,
+                corner_br: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            sel.cell_edges(0, 1, 3, 3),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: true,
+                left: false,
+                right: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            sel.cell_edges(1, 0, 3, 3),
+            CellSelectionEdges {
+                selected: true,
+                top: false,
+                bottom: true,
+                left: true,
+                right: true,
+                ..Default::default()
+            }
+        );
+
+        // 分离的两个单元格各自拥有完整四边
+        sel.mouse_down(0, 0, false, false);
+        sel.mouse_down(2, 2, false, true);
+        assert_eq!(
+            sel.cell_edges(0, 0, 3, 3),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: true,
+                left: true,
+                right: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            sel.cell_edges(2, 2, 3, 3),
+            CellSelectionEdges {
+                selected: true,
+                top: true,
+                bottom: true,
+                left: true,
+                right: true,
+                ..Default::default()
+            }
+        );
+
+        // 边界钳制：选区延伸到表格最末行末列
+        sel.select_all(2, 2);
+        assert_eq!(
+            sel.cell_edges(1, 1, 2, 2),
+            CellSelectionEdges {
+                selected: true,
+                top: false,
+                bottom: true,
+                left: false,
+                right: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn copy_flash_holds_peak_fades_smoothly_and_finishes() {
+        use std::time::{Duration, Instant};
+
+        let mut target = CellSelection::default();
+        target.mouse_down(1, 1, false, false);
+        target.drag_to(2, 2);
+        target.stop_drag();
+
+        let t0 = Instant::now();
+        let flash = CopyFlash::new(target, t0);
+
+        // 保持阶段均为 1.0
+        assert_eq!(flash.intensity(t0), 1.0);
+        assert_eq!(flash.intensity(t0 + Duration::from_millis(50)), 1.0);
+        assert!(!flash.is_finished(t0 + Duration::from_millis(50)));
+
+        // 衰减阶段严格单调递减且位于 (0, 1)
+        let i_150 = flash.intensity(t0 + Duration::from_millis(150));
+        let i_300 = flash.intensity(t0 + Duration::from_millis(300));
+        assert!(i_150 > 0.0 && i_150 < 1.0, "expected 0 < i_150 < 1, got {i_150}");
+        assert!(i_300 > 0.0 && i_300 < 1.0, "expected 0 < i_300 < 1, got {i_300}");
+        assert!(i_150 > i_300, "expected i_150 ({i_150}) > i_300 ({i_300})");
+
+        // 结束后强度为 0 且标记完成
+        let t_end = t0 + Duration::from_millis(COPY_FLASH_DURATION_MS);
+        assert_eq!(flash.intensity(t_end), 0.0);
+        assert!(flash.is_finished(t_end));
+
+        // 作用域仅限被复制的单元格
+        assert_eq!(flash.cell_intensity(1, 1, t0), 1.0);
+        assert_eq!(flash.cell_intensity(2, 2, t0 + Duration::from_millis(150)), i_150);
+        assert_eq!(flash.cell_intensity(0, 0, t0), 0.0);
     }
 }
