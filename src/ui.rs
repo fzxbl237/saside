@@ -15544,8 +15544,8 @@ impl IdeApp {
                 let app = cx.entity();
                 let target = path.clone();
                 let explorer_focus = self.explorer_focus.clone();
-                // 窄侧栏下为图标、问题圆标和文件名留出空间。
-                let padding = (indent + 20.).min(self.sidebar_width - if issue.is_some() { 98. } else { 80. });
+                // 窄侧栏下为图标、状态圆标/加载图标和文件名留出空间。
+                let padding = (indent + 20.).min(self.sidebar_width - if issue.is_some() || running { 98. } else { 80. });
                 base.id(("file-row", i)).test_support().pl(px(padding))
                     .cursor_pointer()
                     .when(selected || (active && self.explorer.selected.is_empty() && self.explorer.focused.is_none()), |s| s.bg(hsla(SELECTED_BG)))
@@ -15557,6 +15557,19 @@ impl IdeApp {
                         this.on_explorer_click(i, event.modifiers(), event.click_count(), window, cx)
                     }))
                     .child(if is_sas_path(path) { file_icon(15.) } else { file_icon(15.).text_color(hsla(MUTED)) })
+                    .when(running, |s| {
+                        s.child(
+                            div()
+                                .id(("file-spinner", i))
+                                .test_support()
+                                .flex_none()
+                                .size(px(14.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(loading_icon(("file-spinner-anim", i), 14., hsla(INFO_FG))),
+                        )
+                    })
                     .when_some(issue, |s, issue| {
                         let id = match issue {
                             RunIssue::Error => "file-error",
@@ -15565,7 +15578,6 @@ impl IdeApp {
                         s.child(run_issue_circle_icon((id, i), issue, 14.))
                     })
                     .child(label.id(("file-label", i)).test_support().flex_1())
-                    .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(INFO_FG))))
                     .context_menu(move |menu, window, cx| {
                         let (count, programs, targets, has_clipboard, paste_dir) = app.update(cx, |this, cx| {
                             this.finish_explorer_create(true, window, cx);
@@ -16208,18 +16220,28 @@ impl IdeApp {
         .into_any_element()
     }
 
-    fn tab_run_issue(&self, tab: &Tab) -> Option<RunIssue> {
+    fn tab_is_running(&self, tab: &Tab) -> bool {
         if !tab.is_sas() {
+            return false;
+        }
+        if let Some(path) = tab.path.as_ref() {
+            self.submitted_files.front().and_then(Option::as_ref) == Some(path)
+                || self.pending_run_load.as_ref() == Some(path)
+        } else if let Some(editor) = tab.editor() {
+            self.submitted_scopes.front() == Some(&ProgramScope::Untitled(editor.entity_id()))
+        } else {
+            false
+        }
+    }
+
+    fn tab_run_issue(&self, tab: &Tab) -> Option<RunIssue> {
+        if !tab.is_sas() || self.tab_is_running(tab) {
             return None;
         }
         if let Some(path) = tab.path.as_ref() {
-            let running = self.submitted_files.front().and_then(Option::as_ref) == Some(path)
-                || self.pending_run_load.as_ref() == Some(path);
-            if running { None } else { self.run_issues.get(path).copied() }
+            self.run_issues.get(path).copied()
         } else if let Some(editor) = tab.editor() {
-            let eid = editor.entity_id();
-            let running = self.submitted_scopes.front() == Some(&ProgramScope::Untitled(eid));
-            if running { None } else { self.untitled_run_issues.get(&eid).copied() }
+            self.untitled_run_issues.get(&editor.entity_id()).copied()
         } else {
             None
         }
@@ -16245,6 +16267,7 @@ impl IdeApp {
             let is_dataset = tab.is_dataset();
             let is_diff = tab.is_diff();
             let is_rtf_preview = tab.is_rtf_preview();
+            let tab_running = self.tab_is_running(tab);
             let tab_issue = self.tab_run_issue(tab);
             let show_left = matches!(
                 self.tab_drop_target,
@@ -16327,6 +16350,23 @@ impl IdeApp {
                         h_flex()
                             .items_center()
                             .gap(px(5.))
+                            .when(tab_running, |s| {
+                                s.child(
+                                    div()
+                                        .id(format!("tab-spinner-{gid}-{i}"))
+                                        .test_support()
+                                        .flex_none()
+                                        .size(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(loading_icon(
+                                            format!("tab-spinner-anim-{gid}-{i}"),
+                                            14.,
+                                            hsla(INFO_FG),
+                                        )),
+                                )
+                            })
                             .when_some(tab_issue, |s, issue| {
                                 let prefix = match issue {
                                     RunIssue::Error => "tab-error",
@@ -18237,7 +18277,7 @@ impl IdeApp {
         )
         .test_support().absolute().left_0().top_0()
         .capture_any_mouse_down(|_, window, _| window.prevent_default());
-        let widget = v_flex().id("find-widget").test_support().track_focus(&panel.focus).relative().w_full().max_w(px(panel.width)).min_w_0()
+        let widget = v_flex().id("find-widget").test_support().track_focus(&panel.focus).when(editor, |w| w.occlude()).relative().w_full().max_w(px(panel.width)).min_w_0()
             .p(px(4.)).pl(px(7.)).gap(px(3.)).rounded_b(px(5.)).bg(hsla(SURFACE))
             .border_1().border_color(hsla(STRONG_BORDER)).shadow_md()
             .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_find(w, cx)))
@@ -18285,13 +18325,25 @@ impl IdeApp {
                 div().px_1().text_size(px(11.)).text_color(hsla(ERROR_FG)).truncate().child(error),
             ));
         // 以当前编辑器分组或日志面板为边界，而不是整个工作区。
-        h_flex().flex_none().w_full().justify_end().pr(px(FIND_RIGHT_MARGIN))
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
-                if *event.drag(cx) == ResizeDrag::FindWidth {
-                    this.on_resize_drag(&ResizeDrag::FindWidth, event, cx);
-                }
-            }))
-            .child(widget.child(sash))
+        // 编辑器中浮动在右上角，避免打开查找/替换面板时正文下移；日志面板保持原流式布局。
+        if editor {
+            h_flex()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .justify_end()
+                .pr(px(FIND_RIGHT_MARGIN))
+                .child(widget.child(sash))
+        } else {
+            h_flex().flex_none().w_full().justify_end().pr(px(FIND_RIGHT_MARGIN))
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
+                    if *event.drag(cx) == ResizeDrag::FindWidth {
+                        this.on_resize_drag(&ResizeDrag::FindWidth, event, cx);
+                    }
+                }))
+                .child(widget.child(sash))
+        }
     }
 
     fn cycle_find_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -18452,20 +18504,27 @@ impl IdeApp {
                 )
         });
 
+        let show_find = is_active_group
+            && self.find.target == Some(FindTarget::Editor(editor.entity_id()));
         let pane = v_flex()
             .size_full()
             .bg(hsla(EDITOR_BG))
             .child(crumbs)
             .when_some(external_banner, |pane, banner| pane.child(banner))
-            .when(is_active_group && self.find.target == Some(FindTarget::Editor(editor.entity_id())), |pane| {
-                pane.child(self.render_find(cx))
-            })
             .child(
                 div()
+                    .id(format!("editor-body-{}", tab.nav_id))
+                    .test_support()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
+                        if *event.drag(cx) == ResizeDrag::FindWidth {
+                            this.on_resize_drag(&ResizeDrag::FindWidth, event, cx);
+                        }
+                    }))
                     .capture_action(cx.listener({
                         let editor = editor.clone();
                         move |this, _: &input::Backspace, window, cx| {
@@ -18527,7 +18586,8 @@ impl IdeApp {
                                         .menu("管理代码片段…", Box::new(OpenSnippetManager))
                                 }
                             }),
-                    ),
+                    )
+                    .when(show_find, |body| body.child(self.render_find(cx))),
             );
 
         if !(matches!(self.goto_target, Some(FindTarget::Editor(_))) && is_active_group) {
@@ -31666,28 +31726,54 @@ mod search_tests {
             });
         };
 
-        // 1. 运行 demo.sas 产生 ERROR
+        let assert_spinners = |cx: &mut VisualTestContext, row: Option<usize>, tab_idx: usize, expected: bool| {
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                if let Some(row) = row {
+                    let file_spinner = w.try_find(("file-spinner", row));
+                    assert_eq!(file_spinner.is_some(), expected, "file-spinner at row {row}");
+                    if let Some(spinner) = file_spinner {
+                        let label = w.find(("file-label", row)).bounds();
+                        assert!(spinner.bounds().right() <= label.left());
+                    }
+                }
+                let tab_spinner = w.try_find(format!("tab-spinner-{gid}-{tab_idx}"));
+                assert_eq!(tab_spinner.is_some(), expected, "tab-spinner at tab {tab_idx}");
+                if let Some(spinner) = tab_spinner {
+                    let title = w.find(format!("tab-title-{gid}-{tab_idx}")).bounds();
+                    assert!(spinner.bounds().right() <= title.left());
+                }
+            });
+        };
+
+        // 1. 运行 demo.sas 期间显示前置 loading，结束为 ERROR
         press(cx, "f3");
         assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "run;"));
+        assert_spinners(cx, Some(0), 0, true);
         append_run(&view, cx, "ERROR: invalid statement");
+        assert_spinners(cx, Some(0), 0, false);
         assert_run_badge(cx, 0, Some(super::RunIssue::Error));
         assert_tab_badge(cx, 0, Some(super::RunIssue::Error));
 
-        // 2. 重跑期间隐藏，结束为 WARNING
+        // 2. 重跑期间隐藏问题圆标并显示前置 loading，结束为 WARNING
         press(cx, "f3");
         assert_run_badge(cx, 0, None);
         assert_tab_badge(cx, 0, None);
+        assert_spinners(cx, Some(0), 0, true);
         append_run(&view, cx, "WARNING: check output");
+        assert_spinners(cx, Some(0), 0, false);
         assert_run_badge(cx, 0, Some(super::RunIssue::Warning));
         assert_tab_badge(cx, 0, Some(super::RunIssue::Warning));
 
         // 3. 干净重跑后清除
         press(cx, "f3");
+        assert_spinners(cx, Some(0), 0, true);
         append_run(&view, cx, "NOTE: ok");
+        assert_spinners(cx, Some(0), 0, false);
         assert_run_badge(cx, 0, None);
         assert_tab_badge(cx, 0, None);
 
-        // 4. 未保存新建标签页运行出错与清除
+        // 4. 未保存新建标签页运行 loading、出错与清除
         while commands.try_recv().is_ok() {}
         press(cx, "ctrl-n");
         cx.simulate_input("run;");
@@ -31699,11 +31785,15 @@ mod search_tests {
             }
         }
         assert!(saw_submit, "expected Submit(run;) for untitled tab");
+        assert_spinners(cx, None, 1, true);
         append_run(&view, cx, "ERROR: untitled failed");
+        assert_spinners(cx, None, 1, false);
         assert_tab_badge(cx, 1, Some(super::RunIssue::Error));
         press(cx, "f3");
         assert_tab_badge(cx, 1, None);
+        assert_spinners(cx, None, 1, true);
         append_run(&view, cx, "NOTE: fixed");
+        assert_spinners(cx, None, 1, false);
         assert_tab_badge(cx, 1, None);
     }
 
@@ -31714,13 +31804,20 @@ mod search_tests {
         let file = dir.path().join("replace_sel.sas");
         fs::write(&file, code).unwrap();
         let (view, cx) = open_workspace(cx, dir.path());
-        let editor = cx.update(|w, cx| {
-            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+        let (editor, nav_id) = cx.update(|w, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            let editor = tab.editor().unwrap().clone();
+            let nav_id = tab.nav_id;
             editor.update(cx, |state, cx| state.focus(w, cx));
-            editor
+            (editor, nav_id)
+        });
+        let body_id = format!("editor-body-{nav_id}");
+        let body_before = cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.find(body_id.clone()).bounds()
         });
 
-        // 1. 单行选中后按 Ctrl+H，焦点切到查找/替换输入框期间仍保持高亮与选区
+        // 1. 单行选中后按 Ctrl+H，焦点切到查找/替换输入框期间仍保持高亮与选区，且代码区域不下移
         let single_start = code.find("foo").unwrap();
         let single_range = single_start..single_start + 3;
         cx.update(|w, cx| {
@@ -31730,10 +31827,26 @@ mod search_tests {
             });
         });
         press(cx, "ctrl-h");
-        cx.update(|w, cx| {
+        let left_click_pos = cx.update(|w, cx| {
             w.render_frame(cx);
+            let body_after = w.find(body_id.clone()).bounds();
+            let widget = w.find("find-widget").bounds();
+            assert_eq!(body_after.top(), body_before.top());
+            assert_eq!(body_after.size.height, body_before.size.height);
+            assert_eq!(widget.top(), body_after.top());
+            assert!(widget.right() <= body_after.right());
             assert_eq!(editor.read(cx).selected_range(), single_range);
             assert!(editor.read(cx).has_selection_focus(w, cx));
+            point(body_after.left() + px(24.), body_after.top() + px(12.))
+        });
+        // 切换展开/收起替换行也不应让代码区域上下跳动
+        cx.update(|w, cx| w.click("find-toggle", cx));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let body_collapsed = w.find(body_id.clone()).bounds();
+            assert_eq!(body_collapsed.top(), body_before.top());
+            assert_eq!(body_collapsed.size.height, body_before.size.height);
+            w.click("find-toggle", cx);
         });
         press(cx, "tab");
         cx.update(|w, cx| {
@@ -31741,8 +31854,22 @@ mod search_tests {
             assert_eq!(editor.read(cx).selected_range(), single_range);
             assert!(editor.read(cx).has_selection_focus(w, cx));
         });
+        // 点击浮动查找条左侧代码区域应穿透命中并聚焦编辑器
+        cx.simulate_click(left_click_pos, Modifiers::default());
+        cx.update(|w, cx| {
+            assert!(editor.read(cx).focus_handle(cx).is_focused(w));
+        });
+        // 恢复单行选区并按 Ctrl+H -> Esc 确认关闭后布局与选区一致
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(single_range.clone(), cx));
+        });
+        press(cx, "ctrl-h");
         press(cx, "escape");
         cx.update(|w, cx| {
+            w.render_frame(cx);
+            let body_closed = w.find(body_id.clone()).bounds();
+            assert_eq!(body_closed.top(), body_before.top());
+            assert_eq!(body_closed.size.height, body_before.size.height);
             assert_eq!(editor.read(cx).selected_range(), single_range);
             assert!(editor.read(cx).focus_handle(cx).is_focused(w));
         });
