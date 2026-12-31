@@ -37,7 +37,19 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-left", ui::NavigateBack, None),
         KeyBinding::new("ctrl-k ctrl-t", ui::SelectColorTheme, None),
         KeyBinding::new("ctrl-/", ui::CommentLines, None),
+        KeyBinding::new("ctrl-?", ui::UncommentLines, None),
         KeyBinding::new("ctrl-shift-/", ui::UncommentLines, None),
+        KeyBinding::load(
+            "ctrl-shift-/",
+            Box::new(ui::UncommentLines),
+            None,
+            true,
+            None,
+            cx,
+        )
+        .unwrap(),
+        KeyBinding::new("ctrl-shift-l", ui::TransformToLowercase, None),
+        KeyBinding::new("ctrl-shift-u", ui::TransformToUppercase, None),
         KeyBinding::new("ctrl-space", input::ShowCompletions, None),
         KeyBinding::new("escape", input::Escape, Some("LogPanel")),
         KeyBinding::new("escape", input::Escape, Some("FilePropertiesModal")),
@@ -106,8 +118,7 @@ fn main() {
         .iter()
         .skip(1)
         .find(|a| !a.starts_with("--"))
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_dir());
+        .map(std::path::PathBuf::from);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -132,7 +143,7 @@ fn main() {
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::IdeApp::new(window, cx, initial_dir))
+                cx.new(|cx| ui::StartupView::new(window, cx, initial_dir))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

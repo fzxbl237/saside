@@ -8,7 +8,8 @@
 //! - `ODS` 语句与目标选项、`CALL` 例程、`DATA` 步与全局语句、SAS 函数
 //! - 宏语句/函数 `%...` 与自动/文档宏变量 `&...`
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
@@ -161,6 +162,14 @@ const EXTRA_PROCEDURES: &[Entry] = &[
     e("varclus", "变量聚类", "对变量进行聚类降维。"),
     e("varcomp", "方差分量估计", "估计随机效应方差分量。"),
     e("x12", "X-12 季节调整", "经济时间序列季节性调整。"),
+];
+
+const SET_OPTIONS: &[Entry] = &[
+    e("end=", "末条观测标志", "最后一条观测时指定的临时变量为 1。"),
+    e("nobs=", "观测数", "将输入数据集的观测总数保存到临时变量。"),
+    e("indsname=", "来源表名", "保存当前观测的来源数据集名。"),
+    e("point=", "直接访问", "指定保存观测序号的变量。"),
+    e("key=", "索引访问", "按指定索引读取观测。"),
 ];
 
 const DATASET_OPTIONS: &[Entry] = &[
@@ -989,8 +998,8 @@ fn proc_body_statements(proc_name: &str) -> &'static [Entry] {
 }
 
 #[derive(Clone, Debug)]
-struct LexTok {
-    text: String,
+struct LexTok<'a> {
+    text: &'a str,
     end: usize,
     is_word: bool,
 }
@@ -1001,9 +1010,10 @@ enum LexState {
     InComment,
     InSingleString,
     InDoubleString,
+    InData,
 }
 
-fn scan_prefix(code: &str) -> (Vec<LexTok>, LexState) {
+fn scan_prefix(code: &str) -> (Vec<LexTok<'_>>, LexState) {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut toks = Vec::new();
@@ -1101,7 +1111,7 @@ fn scan_prefix(code: &str) -> (Vec<LexTok>, LexState) {
                 );
             }
             toks.push(LexTok {
-                text: code[start..i].to_string(),
+                text: &code[start..i],
                 end: i,
                 is_word: false,
             });
@@ -1117,15 +1127,23 @@ fn scan_prefix(code: &str) -> (Vec<LexTok>, LexState) {
                 i += 1;
             }
             toks.push(LexTok {
-                text: code[start..i].to_string(),
+                text: &code[start..i],
                 end: i,
                 is_word: true,
             });
+            if prev_sig == b';'
+                && let Some((data, closed)) = crate::syntax::inline_data(code, i, &code[start..i].to_ascii_lowercase())
+            {
+                toks.push(LexTok { text: ";", end: data.start, is_word: false });
+                if !closed { return (toks, LexState::InData); }
+                i = data.end;
+                continue;
+            }
             prev_sig = b'a';
             continue;
         }
         toks.push(LexTok {
-            text: code[i..i + 1].to_string(),
+            text: &code[i..i + 1],
             end: i + 1,
             is_word: false,
         });
@@ -1152,6 +1170,7 @@ struct DocSymbols {
     step_kind: StepKind,
     step_datasets: Vec<(String, String)>,
     step_vars: Vec<String>,
+    sql_sources: Vec<SqlSource>,
 }
 
 fn valid_ident(s: &str) -> bool {
@@ -1178,12 +1197,76 @@ fn split_ds_ref(raw: &str) -> Option<(String, String)> {
     Some((lib.to_ascii_uppercase(), name.to_ascii_uppercase()))
 }
 
+struct SqlSource {
+    qualifier: String,
+    dataset: (String, String),
+}
+
+// SELECT 列表通常在 FROM 之前。只扫描当前语句、当前子查询及集合运算的当前分支。
+fn sql_sources(tokens: &[LexTok], cursor: usize) -> Vec<SqlSource> {
+    let pos = tokens.partition_point(|t| t.end <= cursor);
+    let start = tokens[..pos].iter().rposition(|t| t.text == ";").map_or(0, |i| i + 1);
+    let mut opens = Vec::new();
+    for i in start..pos {
+        match tokens[i].text {
+            "(" => opens.push(i),
+            ")" => { opens.pop(); }
+            _ => {}
+        }
+    }
+    let start = opens.into_iter().rev().find(|i| tokens.get(i + 1)
+        .is_some_and(|t| t.text.eq_ignore_ascii_case("select"))).map_or(start, |i| i + 1);
+    let mut level = Vec::new();
+    let mut depth = 0usize;
+    for tok in &tokens[start..] {
+        match tok.text {
+            ";" => break,
+            ")" if depth == 0 => break,
+            ")" => depth -= 1,
+            "(" => {
+                if depth == 0 { level.push("("); }
+                depth += 1;
+            }
+            _ if depth != 0 => {}
+            word if matches!(word.to_ascii_lowercase().as_str(), "union" | "except" | "intersect") => {
+                if tok.end > cursor { break; }
+                level.clear();
+            }
+            word => level.push(word),
+        }
+    }
+    let mut sources = Vec::new();
+    let mut in_from = false;
+    for (i, word) in level.iter().enumerate() {
+        match word.to_ascii_lowercase().as_str() {
+            "from" | "join" => in_from = true,
+            "," if in_from => {}
+            "where" | "group" | "order" | "having" => break,
+            _ => continue,
+        }
+        let Some(raw) = level.get(i + 1) else { continue };
+        if raw.ends_with('.') { continue; }
+        let Some(dataset) = split_ds_ref(raw) else { continue };
+        let mut next = i + 2;
+        if level.get(next) == Some(&"(") { next += 1; } // 数据集选项
+        if level.get(next).is_some_and(|s| s.eq_ignore_ascii_case("as")) { next += 1; }
+        let qualifier = level.get(next).filter(|s| valid_ident(s) && !matches!(
+            s.to_ascii_lowercase().as_str(), "left" | "right" | "inner" | "outer" | "full" | "cross"
+                | "natural" | "join" | "on" | "where" | "group" | "having" | "order" | "as"
+        )).map_or_else(|| dataset.1.clone(), |s| s.to_string());
+        sources.push(SqlSource { qualifier, dataset });
+    }
+    sources
+}
+
 fn collect_doc_symbols(
     doc_text: &str,
     before_toks: &[LexTok],
+    cursor: usize,
     exclude_range: Option<Range<usize>>,
 ) -> DocSymbols {
-    let (all_toks, _) = scan_prefix(doc_text);
+    let full = (cursor < doc_text.len()).then(|| scan_prefix(doc_text).0);
+    let all_toks = full.as_deref().unwrap_or(before_toks);
     let mut libraries = Vec::new();
     let mut lib_seen = HashSet::new();
     let mut macros = Vec::new();
@@ -1379,7 +1462,13 @@ fn collect_doc_symbols(
         }
     };
 
-    if let Some((start_si, _)) = last_step_start {
+    let mut sql_sources_for_step = Vec::new();
+    if matches!(&step_kind, StepKind::ProcBody(p) if p == "sql") {
+        sql_sources_for_step = sql_sources(all_toks, cursor);
+        for source in &sql_sources_for_step {
+            if ds_seen.insert(source.dataset.clone()) { step_datasets.push(source.dataset.clone()); }
+        }
+    } else if let Some((start_si, _)) = last_step_start {
         for slice in &step_stmts[start_si..] {
             if slice.is_empty() {
                 continue;
@@ -1389,7 +1478,7 @@ fn collect_doc_symbols(
             let mut k = 0usize;
             while k + 2 < slice.len() {
                 let opt = slice[k].text.to_ascii_lowercase();
-                if matches!(opt.as_str(), "data" | "base" | "compare" | "comp")
+                if step_kind != StepKind::DataStep && matches!(opt.as_str(), "data" | "base" | "compare" | "comp")
                     && slice[k + 1].text == "="
                     && slice[k + 2].is_word
                 {
@@ -1399,7 +1488,7 @@ fn collect_doc_symbols(
             }
             if matches!(first_kw.as_str(), "set" | "merge" | "update" | "modify") {
                 let mut depth = 0usize;
-                for tok in &slice[1..] {
+                for (i, tok) in slice.iter().enumerate().skip(1) {
                     if tok.text == "(" {
                         depth += 1;
                         continue;
@@ -1408,8 +1497,15 @@ fn collect_doc_symbols(
                         depth = depth.saturating_sub(1);
                         continue;
                     }
-                    if depth == 0 && tok.is_word {
-                        push_ds(&tok.text);
+                    if !tok.is_word { continue; }
+                    if slice[i - 1].text == "=" {
+                        if i >= 2 && matches!((depth, slice[i - 2].text.to_ascii_lowercase().as_str()),
+                            (0, "end" | "nobs" | "indsname" | "point") | (1, "in"))
+                        {
+                            push_var(tok.text);
+                        }
+                    } else if depth == 0 && !slice.get(i + 1).is_some_and(|t| t.text == "=") {
+                        push_ds(tok.text);
                     }
                 }
             }
@@ -1425,14 +1521,15 @@ fn collect_doc_symbols(
                     j += 1;
                 }
             }
-            if matches!(first_kw.as_str(), "length" | "retain") {
+            if matches!(first_kw.as_str(), "length" | "retain" | "input" | "attrib") {
                 let mut j = 1usize;
                 while j < slice.len() {
                     let t = &slice[j];
                     if t.is_word && !t.text.starts_with('$') {
                         let prev_is_eq = j > 0 && slice[j - 1].text == "=";
                         let is_num = t.text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-                        if !prev_is_eq && !is_num && !t.text.contains('.') {
+                        let attrib_option = first_kw == "attrib" && slice.get(j + 1).is_some_and(|t| t.text == "=");
+                        if !prev_is_eq && !is_num && !attrib_option && !t.text.contains('.') {
                             push_var(&t.text);
                         }
                     }
@@ -1440,6 +1537,12 @@ fn collect_doc_symbols(
                 }
             } else if slice.len() >= 2 && slice[0].is_word && slice[1].text == "=" {
                 push_var(&slice[0].text);
+            } else if step_kind == StepKind::DataStep {
+                for w in slice.windows(3) {
+                    if w[2].text == "=" && matches!(w[0].text.to_ascii_lowercase().as_str(), "then" | "else" | "do") {
+                        push_var(w[1].text);
+                    }
+                }
             }
         }
     }
@@ -1452,6 +1555,7 @@ fn collect_doc_symbols(
         step_kind,
         step_datasets,
         step_vars,
+        sql_sources: sql_sources_for_step,
     }
 }
 
@@ -1536,8 +1640,21 @@ fn is_var_stmt_keyword(name: &str) -> bool {
     )
 }
 
+// 一次补全的候选通常共享两三个端点，不要逐项从文档开头重新计算行列。
+struct CompletionDoc<'a> {
+    source: &'a str,
+    positions: RefCell<HashMap<usize, lsp_types::Position>>,
+}
+
+impl CompletionDoc<'_> {
+    fn position(&self, offset: usize) -> lsp_types::Position {
+        *self.positions.borrow_mut().entry(offset)
+            .or_insert_with(|| byte_to_lsp_pos(self.source, offset))
+    }
+}
+
 fn make_item(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     replace_start: usize,
     cursor: usize,
     label: impl Into<String>,
@@ -1547,8 +1664,8 @@ fn make_item(
     doc: Option<&str>,
     sort_key: String,
 ) -> CompletionItem {
-    let start_pos = byte_to_lsp_pos(doc_text, replace_start);
-    let end_pos = byte_to_lsp_pos(doc_text, cursor);
+    let start_pos = doc_text.position(replace_start);
+    let end_pos = doc_text.position(cursor);
     CompletionItem {
         label: label.into(),
         kind: Some(kind),
@@ -1579,7 +1696,7 @@ fn match_score(name: &str, prefix_lower: &str) -> Option<u8> {
 }
 
 fn build_entries(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     replace_start: usize,
     cursor: usize,
     prefix: &str,
@@ -1621,7 +1738,7 @@ fn is_system_lib(lib_up: &str) -> bool {
 }
 
 fn build_dataset_items(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     replace_start: usize,
     cursor: usize,
     prefix: &str,
@@ -1646,7 +1763,7 @@ fn build_dataset_items(
         let p_lower = ds_prefix.to_ascii_lowercase();
         let mut names: Vec<(String, &'static str)> = Vec::new();
         if let Some(members) = catalog.members.get(&lib_up) {
-            for m in members {
+            for m in members.iter() {
                 names.push((m.clone(), "工作区数据集"));
             }
         }
@@ -1736,7 +1853,7 @@ fn build_dataset_items(
     #[allow(clippy::too_many_arguments)]
     fn push_lib_members(
         catalog: &DatasetCatalog,
-        doc_text: &str,
+        doc_text: &CompletionDoc<'_>,
         replace_start: usize,
         cursor: usize,
         p_lower: &str,
@@ -1750,7 +1867,7 @@ fn build_dataset_items(
             return;
         };
         let mut added = 0usize;
-        for m in members {
+        for m in members.iter() {
             let full = format!("{lib_key}.{m}");
             let matched = p_lower.is_empty()
                 || full.to_ascii_lowercase().starts_with(p_lower)
@@ -1857,7 +1974,7 @@ fn format_col_detail(is_char: bool, length: usize, format: &str) -> String {
 }
 
 fn build_column_items(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     replace_start: usize,
     cursor: usize,
     prefix: &str,
@@ -1921,7 +2038,7 @@ fn build_column_items(
 }
 
 fn build_macro_var_items(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     replace_start: usize,
     cursor: usize,
     prefix: &str,
@@ -1976,7 +2093,7 @@ fn build_macro_var_items(
     items
 }
 
-fn find_enclosing_ds_option(stmt_toks: &[LexTok]) -> Option<(String, Option<String>)> {
+fn find_enclosing_ds_option(stmt_toks: &[LexTok], allow_ds_assignment: bool) -> Option<(String, Option<String>)> {
     let mut depth = 0usize;
     let mut open_idx = None;
     for (i, tok) in stmt_toks.iter().enumerate() {
@@ -1999,16 +2116,13 @@ fn find_enclosing_ds_option(stmt_toks: &[LexTok]) -> Option<(String, Option<Stri
     }
     // 检查 `(` 之前是否处于数据集上下文（set/merge/data=/out=/from/join/base=/compare=）
     let prev = idx.checked_sub(2).map(|p| &stmt_toks[p]);
-    let in_ds_ctx = prev.is_some_and(|p| p.text == "=")
+    let in_ds_ctx = allow_ds_assignment && prev.is_some_and(|p| p.text == "=")
         && idx
             .checked_sub(3)
             .is_some_and(|k| is_dataset_option_name(&stmt_toks[k].text))
-        || stmt_toks[..idx].iter().any(|t| {
-            matches!(
-                t.text.to_ascii_lowercase().as_str(),
-                "set" | "merge" | "update" | "modify" | "from" | "join" | "data"
-            )
-        });
+        || prev.is_some_and(|t| matches!(t.text.to_ascii_lowercase().as_str(), "from" | "join"))
+        || (matches!(stmt_toks[0].text.to_ascii_lowercase().as_str(), "set" | "merge" | "update" | "modify" | "data")
+            && !stmt_toks.get(1).is_some_and(|t| t.text == "="));
     if !in_ds_ctx {
         return None;
     }
@@ -2017,11 +2131,11 @@ fn find_enclosing_ds_option(stmt_toks: &[LexTok]) -> Option<(String, Option<Stri
         .rev()
         .find(|t| matches!(t.text.to_ascii_lowercase().as_str(), "keep" | "drop" | "rename" | "where"))
         .map(|t| t.text.to_ascii_lowercase());
-    Some((owner.text.clone(), inner_opt))
+    Some((owner.text.to_owned(), inner_opt))
 }
 
 fn build_snippet_items(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     replace_start: usize,
     cursor: usize,
     prefix: &str,
@@ -2045,7 +2159,7 @@ fn build_snippet_items(
                 format!("代码片段 · {} (Tab)", snippet.description)
             };
             let doc = format!("```sas\n{}\n```", snippet.body);
-            let new_text = expand_body_for_completion(doc_text, replace_start, &snippet.body);
+            let new_text = expand_body_for_completion(doc_text.source, replace_start, &snippet.body);
             items.push(make_item(
                 doc_text,
                 replace_start,
@@ -2064,7 +2178,7 @@ fn build_snippet_items(
                 format!("代码片段 · {} (Tab)", snippet.description)
             };
             let doc = format!("```sas\n{}\n```", snippet.body);
-            let new_text = expand_body_for_completion(doc_text, replace_start, &snippet.body);
+            let new_text = expand_body_for_completion(doc_text.source, replace_start, &snippet.body);
             items.push(make_item(
                 doc_text,
                 replace_start,
@@ -2146,6 +2260,8 @@ pub fn build_sas_completion_items_with_snippets(
     // 1. 词法扫描光标前文本，识别字符串 / 注释状态
     let text_before = &doc_text[..cursor];
     let (toks_before, lex_state) = scan_prefix(text_before);
+    if lex_state == LexState::InData { return Vec::new(); }
+    let doc = &CompletionDoc { source: doc_text, positions: Default::default() };
     let (replace_start, prefix, trailing_ws) = current_token_info(text_before);
 
     // 2. 优先处理注释载体注解补全（** @...; / /* @... */ / 裸 @）
@@ -2155,7 +2271,7 @@ pub fn build_sas_completion_items_with_snippets(
             let (snip_start, snip_prefix) =
                 snippet_prefix_info(text_before, replace_start, &prefix, snippets);
             let mut snippet_items = build_snippet_items(
-                doc_text,
+                doc,
                 snip_start,
                 cursor,
                 &snip_prefix,
@@ -2170,12 +2286,12 @@ pub fn build_sas_completion_items_with_snippets(
     }
 
     match lex_state {
-        LexState::InComment | LexState::InSingleString => return Vec::new(),
+        LexState::InData | LexState::InComment | LexState::InSingleString => return Vec::new(),
         LexState::InDoubleString => {
             if prefix.starts_with('&') {
-                let doc_syms = collect_doc_symbols(doc_text, &toks_before, None);
+                let doc_syms = collect_doc_symbols(doc_text, &toks_before, cursor, None);
                 return build_macro_var_items(
-                    doc_text,
+                    doc,
                     replace_start,
                     cursor,
                     &prefix,
@@ -2189,7 +2305,7 @@ pub fn build_sas_completion_items_with_snippets(
 
     // 3. 收集文档符号与当前语句 token（屏蔽正在输入的未完成标识符，避免把自身回显为数据集候选）
     let exclude = (!trailing_ws && !prefix.is_empty()).then_some(replace_start..cursor);
-    let doc_syms = collect_doc_symbols(doc_text, &toks_before, exclude);
+    let doc_syms = collect_doc_symbols(doc_text, &toks_before, cursor, exclude);
     let stmt_start_idx = toks_before
         .iter()
         .rposition(|t| t.text == ";")
@@ -2207,7 +2323,7 @@ pub fn build_sas_completion_items_with_snippets(
     };
 
     let context_items = build_sas_code_context_items(
-        doc_text,
+        doc,
         cursor,
         replace_start,
         &prefix,
@@ -2227,7 +2343,7 @@ pub fn build_sas_completion_items_with_snippets(
     let (snip_start, snip_prefix) =
         snippet_prefix_info(text_before, replace_start, &prefix, snippets);
     let mut snippet_items = build_snippet_items(
-        doc_text,
+        doc,
         snip_start,
         cursor,
         &snip_prefix,
@@ -2241,7 +2357,7 @@ pub fn build_sas_completion_items_with_snippets(
 
 #[allow(clippy::too_many_arguments)]
 fn build_sas_code_context_items(
-    doc_text: &str,
+    doc_text: &CompletionDoc<'_>,
     cursor: usize,
     replace_start: usize,
     prefix: &str,
@@ -2377,7 +2493,10 @@ fn build_sas_code_context_items(
     }
 
     // 9. 数据集选项 `ds(...)`（含 keep=/drop=/rename=/where= 列补全）
-    if let Some((owner_ds, inner_opt)) = find_enclosing_ds_option(prior_toks) {
+    let sql = matches!(&doc_syms.step_kind, StepKind::ProcBody(p) if p == "sql");
+    // DATA 步及 SQL 表达式中的 BASE= 等是变量赋值或比较，不是 PROC 的表参数。
+    let allow_ds_assignment = !sql && doc_syms.step_kind != StepKind::DataStep;
+    if let Some((owner_ds, inner_opt)) = find_enclosing_ds_option(prior_toks, allow_ds_assignment) {
         let wants_cols = prior_toks.last().is_some_and(|t| {
             t.text == "="
                 && prior_toks
@@ -2423,7 +2542,7 @@ fn build_sas_code_context_items(
     }
 
     // 10. 数据集 / 逻辑库上下文（`opt=` 或 `set` / `merge` / `from` / `join` / `create table` / `data`）
-    let after_ds_eq = prior_toks.len() >= 2
+    let after_ds_eq = allow_ds_assignment && prior_toks.len() >= 2
         && prior_toks.last().is_some_and(|t| t.text == "=")
         && is_dataset_option_name(&prior_toks[prior_toks.len() - 2].text);
     let after_ds_stmt = prior_toks.last().is_some_and(|t| {
@@ -2437,15 +2556,38 @@ fn build_sas_code_context_items(
                     "create" | "drop" | "alter" | "describe"
                 ))
     });
-    let continuing_ds_list = prior_toks.first().is_some_and(|t| {
-        matches!(
-            t.text.to_ascii_lowercase().as_str(),
-            "set" | "merge" | "update" | "modify"
-        )
-    }) && !prior_toks.iter().any(|t| t.text == "=")
-        && (prefix.contains('.') || trailing_ws);
+    let first_kw = prior_toks.first().map(|t| t.text.to_ascii_lowercase()).unwrap_or_default();
+    if matches!(first_kw.as_str(), "set" | "merge" | "update" | "modify") && prior_toks.len() > 1 {
+        // 表选项内部的 = 不会终止多输入列表；END=、NOBS= 等不是数据集引用。
+        let mut depth = 0usize;
+        let mut parameter = false;
+        for tok in prior_toks {
+            match tok.text {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                "=" if depth == 0 => parameter = true,
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            if prior_toks.last().is_some_and(|t| t.text == "=") { return Vec::new(); }
+            let mut items = if parameter { Vec::new() } else {
+                build_dataset_items(doc_text, replace_start, cursor, prefix, catalog, doc_syms, fetcher)
+            };
+            let opts = match first_kw.as_str() {
+                "set" => SET_OPTIONS,
+                "merge" | "update" => &SET_OPTIONS[..1],
+                _ => &[],
+            };
+            if !prefix.contains('.') {
+                items.extend(build_entries(doc_text, replace_start, cursor, prefix,
+                    &[(0, CompletionItemKind::PROPERTY, opts)], 8));
+            }
+            return items;
+        }
+    }
 
-    if after_ds_eq || after_ds_stmt || continuing_ds_list {
+    if after_ds_eq || after_ds_stmt {
         return build_dataset_items(
             doc_text,
             replace_start,
@@ -2455,6 +2597,16 @@ fn build_sas_code_context_items(
             &doc_syms,
             fetcher,
         );
+    }
+
+    // 别名优先于同名逻辑库；只替换点号后的列名前缀。
+    if sql && let Some((name, column)) = prefix.split_once('.') {
+        let mut matching = doc_syms.sql_sources.iter().filter(|s| s.qualifier.eq_ignore_ascii_case(name));
+        if let Some(source) = matching.next() {
+            if matching.next().is_some() { return Vec::new(); }
+            return build_column_items(doc_text, cursor - column.len(), cursor, column,
+                std::slice::from_ref(&source.dataset), &[], catalog, fetcher);
+        }
     }
 
     // 11. `LIB.DATASET` 前缀兜底（用户直接输入了已存在的 `sashelp.c` 等）
@@ -2481,16 +2633,15 @@ fn build_sas_code_context_items(
     }
 
     // 12. 变量 / 列上下文
-    let first_kw = prior_toks
-        .first()
-        .map(|t| t.text.to_ascii_lowercase())
-        .unwrap_or_default();
-    let in_sql_clause = matches!(&doc_syms.step_kind, StepKind::ProcBody(p) if p == "sql")
+    let in_sql_clause = sql
         && matches!(
             first_kw.as_str(),
             "select" | "where" | "on" | "group" | "order" | "having" | "create"
         );
-    let in_var_ctx = is_var_stmt_keyword(&first_kw)
+    let data_expr = doc_syms.step_kind == StepKind::DataStep
+        && (matches!(first_kw.as_str(), "if" | "else" | "put" | "putlog" | "select" | "when" | "do")
+            || prior_toks.get(1).is_some_and(|t| t.text == "="));
+    let in_var_ctx = data_expr || in_sql_clause || is_var_stmt_keyword(&first_kw)
         || prior_toks
             .last()
             .is_some_and(|t| is_var_stmt_keyword(&t.text));
@@ -2505,6 +2656,10 @@ fn build_sas_code_context_items(
             catalog,
             fetcher,
         );
+        if (data_expr || in_sql_clause) && (!prefix.is_empty() || invoked) {
+            items.extend(build_entries(doc_text, replace_start, cursor, prefix,
+                &[(2, CompletionItemKind::FUNCTION, SAS_FUNCTIONS)], 40));
+        }
         if in_sql_clause && (!prefix.is_empty() || invoked) {
             items.extend(build_entries(
                 doc_text,
@@ -2651,7 +2806,7 @@ fn build_sas_code_context_items(
             &doc_syms.step_datasets,
             &doc_syms.step_vars,
             catalog,
-            None,
+            fetcher,
         ));
     }
     items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
@@ -2673,20 +2828,17 @@ pub fn sas_completion_highlighter(query: &str, item: &CompletionItem) -> Vec<Ran
 pub struct SasCompletionProvider {
     catalog: Arc<RwLock<DatasetCatalog>>,
     snippets: Arc<RwLock<Vec<CodeSnippet>>>,
-    fetcher: Option<CatalogFetcher>,
+    sender: Arc<RwLock<crate::sas::engine::CommandSender>>,
+    request: RefCell<Arc<()>>,
 }
 
 impl SasCompletionProvider {
     pub fn new(
         catalog: Arc<RwLock<DatasetCatalog>>,
         snippets: Arc<RwLock<Vec<CodeSnippet>>>,
-        fetcher: Option<CatalogFetcher>,
+        sender: Arc<RwLock<crate::sas::engine::CommandSender>>,
     ) -> Self {
-        Self {
-            catalog,
-            snippets,
-            fetcher,
-        }
+        Self { catalog, snippets, sender, request: Default::default() }
     }
 }
 
@@ -2697,27 +2849,47 @@ impl CompletionProvider for SasCompletionProvider {
         offset: usize,
         trigger: CompletionContext,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let doc_text = text.to_string();
+        self.request.replace(Arc::new(()));
+        let request = Arc::downgrade(&self.request.borrow());
         let invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
-        let snippet_snapshot = self
-            .snippets
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_default();
-        let items = match self.catalog.write() {
-            Ok(mut cat) => build_sas_completion_items_with_snippets(
-                &doc_text,
-                offset,
-                invoked,
-                &mut cat,
-                &snippet_snapshot,
-                self.fetcher.as_ref(),
-            ),
-            Err(_) => Vec::new(),
+        let text = text.clone();
+        let snippets = self.snippets.clone();
+        let catalog = self.catalog.clone();
+        let sender = self.sender.clone();
+        let (Ok(cat), Ok(tx)) = (catalog.read(), sender.read()) else {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         };
-        Task::ready(Ok(CompletionResponse::Array(items)))
+        let mut snapshot = cat.completion_snapshot();
+        let original = tx.clone();
+        drop(cat);
+        drop(tx);
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |_| {
+            let empty = || Ok(CompletionResponse::Array(Vec::new()));
+            if !invoked && text.len() >= 128 * 1024 {
+                executor.timer(std::time::Duration::from_millis(150)).await;
+            }
+            if request.strong_count() == 0 { return empty(); }
+            let (items, snapshot) = executor.spawn(async move {
+                let snippets = snippets.read().map(|s| s.clone()).unwrap_or_default();
+                let items = build_sas_completion_items_with_snippets(
+                    &text.to_string(), offset, invoked, &mut snapshot, &snippets, None,
+                );
+                (items, snapshot)
+            }).await;
+            // 回到界面线程才在真实目录去重；旧请求只能使用原发送端，不能跟随重连。
+            if request.strong_count() == 0 || !sender.read().is_ok_and(|tx| tx.same_session(&original)) {
+                return empty();
+            }
+            let Ok(mut cat) = catalog.write() else { return empty(); };
+            if !cat.apply_completion_requests(snapshot, |lib, ds| match ds {
+                Some(name) => original.load_dataset_columns(lib, name),
+                None => original.load_library(lib),
+            }) { return empty(); }
+            Ok(CompletionResponse::Array(items))
+        })
     }
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
@@ -2765,6 +2937,148 @@ mod tests {
             ],
         );
         cat
+    }
+
+    fn joined_catalog() -> DatasetCatalog {
+        let mut cat = sample_catalog();
+        cat.set_columns("RAW", "DM", vec![ColumnMeta {
+            name: "Subject".into(), is_char: true, length: 12, format: String::new(),
+        }]);
+        cat
+    }
+
+    #[test]
+    fn completion_input_list_after_nested_options_and_statement_parameters() {
+        let mut cat = joined_catalog();
+        for (tail, label) in [
+            ("set sashelp.class(keep=age) ra", "RAW.DM"),
+            ("merge sashelp.class(where=(age>10) in=a) raw.d", "DM"),
+            ("merge sashelp.class(in=a) raw.dm(in=b) en", "end="),
+            ("set sashelp.class(where=(sex='=')) no", "nobs="),
+            ("set raw.dm end=last ind", "indsname="),
+            ("merge sashelp.class(in=a) raw.dm(keep=su", "Subject"),
+        ] {
+            let doc = format!("data result; {tail}");
+            let items = build_sas_completion_items(&doc, doc.len(), false, &mut cat, None);
+            assert!(items.iter().any(|i| i.label == label), "{tail}: {items:?}");
+        }
+        let doc = "data result; set raw.dm end=";
+        assert!(build_sas_completion_items(doc, doc.len(), false, &mut cat, None).is_empty());
+    }
+
+    #[test]
+    fn completion_data_expression_uses_only_current_sources_and_local_variables() {
+        let mut cat = joined_catalog();
+        let doc = concat!("data old; obsolete=1; run; data test; input code $; attrib site length=$8; ",
+            "merge sashelp.class(in=hasclass) raw.dm(in=hasdm) end=last; ",
+            "if hasclass then found=1; total=age; if ");
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let slot = requested.clone();
+        let fetcher: CatalogFetcher = Arc::new(move |q| slot.lock().unwrap().push(q));
+        let items = build_sas_completion_items(doc, doc.len(), false, &mut cat, Some(&fetcher));
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        for expected in ["Age", "Subject", "hasclass", "hasdm", "last", "total", "found", "code", "site"] {
+            assert!(labels.contains(&expected), "{expected}: {labels:?}");
+        }
+        assert!(!labels.contains(&"obsolete") && !labels.contains(&"length"));
+        assert!(requested.lock().unwrap().is_empty());
+        let doc = "data test; set raw.dm nobs=cnt; result=s";
+        assert!(build_sas_completion_items(doc, doc.len(), false, &mut cat, None).iter().any(|i| i.label == "Subject"));
+    }
+
+    #[test]
+    fn completion_sql_aliases_after_cursor_keep_utf16_edit_range() {
+        let mut cat = joined_catalog();
+        let prefix = "proc sql; create table r as select /* 中文\u{20000} */ a.Name, b.Su";
+        let doc = format!("{prefix} from sashelp.class(keep=Name Age) as A left join raw.dm b on a.Name=b.Subject; quit;");
+        let items = build_sas_completion_items(&doc, prefix.len(), false, &mut cat, None);
+        assert_eq!(items.len(), 1);
+        let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else { panic!() };
+        assert_eq!(edit.new_text, "Subject");
+        assert_eq!(edit.range.start, byte_to_lsp_pos(&doc, prefix.len() - 2));
+        assert_eq!(edit.range.end, byte_to_lsp_pos(&doc, prefix.len()));
+        let pos = doc.find("a.Name").unwrap() + 2;
+        let cols = build_sas_completion_items(&doc, pos, false, &mut cat, None);
+        assert_eq!(cols.len(), 3);
+        assert!(cols.iter().any(|i| i.label == "Name"));
+        assert!(cols.iter().all(|i| i.label != "Subject"));
+    }
+
+    #[test]
+    fn completion_sql_sources_do_not_cross_query_boundaries() {
+        let mut cat = joined_catalog();
+        for (prefix, suffix, expected, absent) in [
+            ("select * from raw.dm a; select a.", " from sashelp.class a;", "Age", "Subject"),
+            ("select a.", " from raw.dm a where exists (select 1 from sashelp.class a);", "Subject", "Name"),
+            ("select * from raw.dm a where exists (select a.", " from sashelp.class a);", "Age", "Subject"),
+            ("select * from raw.dm union all select ", " from sashelp.class;", "Name", "Subject"),
+            ("select 'from raw.dm a', /* join raw.dm a */ a.", " from sashelp.class a;", "Name", "Subject"),
+            ("select raw.", " from sashelp.class x, raw.dm raw;", "Subject", "Name"),
+        ] {
+            let prefix = format!("proc sql; {prefix}");
+            let doc = format!("{prefix}{suffix}");
+            let items = build_sas_completion_items(&doc, prefix.len(), false, &mut cat, None);
+            let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+            assert!(labels.contains(&expected) && !labels.contains(&absent), "{doc}: {labels:?}");
+        }
+    }
+
+    #[test]
+    fn completion_distinguishes_base_variable_from_proc_option_and_ambiguous_aliases() {
+        let mut cat = joined_catalog();
+        for (doc, label) in [
+            ("data want; set raw.dm; base=su", "Subject"),
+            ("data want; set raw.dm; base=strip(su", "Subject"),
+            ("proc sql; select * from raw.dm x where base=upcase(x.su", "Subject"),
+            ("proc compare base=raw.d", "DM"),
+        ] {
+            let items = build_sas_completion_items(doc, doc.len(), false, &mut cat, None);
+            assert!(items.iter().any(|i| i.label == label), "{doc}: {items:?}");
+        }
+        let doc = "proc sql; select raw. from raw.dm raw join sashelp.class RAW on 1=1;";
+        let pos = doc.find("raw.").unwrap() + 4;
+        assert!(build_sas_completion_items(doc, pos, false, &mut cat, None).is_empty());
+    }
+
+    #[test]
+    fn completion_sql_only_requests_the_qualified_source() {
+        let mut cat = sample_catalog();
+        let fetched = Arc::new(Mutex::new(Vec::new()));
+        let slot = fetched.clone();
+        let fetcher: CatalogFetcher = Arc::new(move |q| slot.lock().unwrap().push(q));
+        let doc = "proc sql; select a. from raw.dm a join raw.ae b on a.id=b.id;";
+        for _ in 0..2 {
+            let pos = doc.find("a.").unwrap() + 2;
+            assert!(build_sas_completion_items(doc, pos, false, &mut cat, Some(&fetcher)).is_empty());
+        }
+        assert_eq!(*fetched.lock().unwrap(), vec![CatalogFetch::Columns("RAW".into(), "DM".into())]);
+    }
+
+    #[test]
+    fn inline_data_is_not_code_and_large_documents_keep_full_context() {
+        let mut cat = sample_catalog();
+        for keyword in ["datalines", "cards", "lines", "parmcards"] {
+            for (suffix, end) in [("", ";"), ("4", ";;;;")] {
+                let data = format!("data real; {keyword}{suffix};\r\ndata bogus; %let false_var=x; %macro fake; ' \r\n** @Check");
+                assert!(build_sas_completion_items(&data, data.len(), true, &mut cat, None).is_empty());
+                let code = format!("{data}\r\n{end}\r\nrun; data after; run; proc c");
+                let names = extract_declared_datasets(&code);
+                assert!(!names.iter().any(|s| s.eq_ignore_ascii_case("bogus")));
+                assert!(names.iter().any(|s| s.eq_ignore_ascii_case("after")));
+                assert!(build_sas_completion_items(&code, code.len(), false, &mut cat, None)
+                    .iter().any(|i| i.label == "compare"));
+            }
+        }
+        let prefix = format!("%let far_start=1;\r\n{}/*中\u{20000}*/ %put ", "* 中文;\r\n".repeat(15000));
+        let doc = format!("{prefix}&far;\r\n%let far_end=2;");
+        let items = build_sas_completion_items(&doc, prefix.len() + 4, true, &mut cat, None);
+        for label in ["&far_start", "&far_end"] {
+            let item = items.iter().find(|i| i.label == label).unwrap();
+            let Some(CompletionTextEdit::Edit(edit)) = &item.text_edit else { panic!() };
+            assert_eq!(edit.range.start, byte_to_lsp_pos(&doc, prefix.len()));
+            assert_eq!(edit.range.end, byte_to_lsp_pos(&doc, prefix.len() + 4));
+            assert_eq!(edit.range.start.line, 15001);
+        }
     }
 
     #[test]

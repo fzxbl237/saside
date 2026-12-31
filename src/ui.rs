@@ -31,12 +31,13 @@ use crate::projects::{
     save_auto_check_updates, save_color_theme, save_settings, scan_projects, search, settings_file,
 };
 use crate::diff::{CompareRequest, DiffView};
+use crate::macro_nav::SourceEncoding;
 use crate::sas::eg_config::{self, EgIomProfile};
 use crate::sas::engine::{
     ConnectionConfig, DatasetInfo, DatasetPayload, EngineEvent, EngineHandle, LibraryInfo,
     OutputFileInfo, RtfPageCheck,
 };
-use crate::sas::log::{LogContext, LogKind, LogLine, LogStreamParser, LogSummary, export_log_bytes};
+use crate::sas::log::{Diagnostics, LogContext, LogKind, LogLine, LogStreamParser, LogSummary, direct_echo, export_log_bytes};
 #[cfg(test)]
 use crate::sas::log::parse_log;
 use crate::syntax::sas_highlighter_factory;
@@ -59,6 +60,8 @@ gpui_kit::actions!(
         SelectColorTheme,
         CommentLines,
         UncommentLines,
+        TransformToLowercase,
+        TransformToUppercase,
         AddSelectionToSnippet,
         OpenSnippetManager,
         ExplorerRevealInOS,
@@ -71,6 +74,8 @@ gpui_kit::actions!(
         ExplorerDelete,
         DatasetCopy,
         DatasetCopyWithHeaders,
+        DatasetCopyRow,
+        DatasetCopyCol,
         DatasetExtendLeft,
         DatasetExtendRight
     ]
@@ -221,6 +226,8 @@ const MATCH_BG: Swatch = Swatch([0x604621, 0xffedab, 0x584525, 0xffec97, 0x493d0
 const CURRENT_MATCH_BG: Swatch = Swatch([0x784211, 0xffca70, 0x6a3618, 0xffcd77, 0x632900, 0xffc45e, 0xd19a6644]);
 const MATCH_FILL: Swatch = Swatch([0xd99737, 0xffcf46, 0xd19a66, 0xffcd33, 0xe7cb00, 0xffda00, 0xffffff22]);
 const MATCH_OUTLINE: Swatch = Swatch([0xffb454, 0x9b4a00, 0xe5c07b, 0x8a4b00, 0xffff00, 0x6a2800, 0xffffff5a]);
+const BRACKET_MATCH_FILL: Swatch = Swatch([0x22a6b3, 0x0097a7, 0x56b6c2, 0x2aa198, 0x00ffff, 0x006064, 0x56b6c2]);
+const BRACKET_MATCH_OUTLINE: Swatch = Swatch([0x4ec9b0, 0x00796b, 0x56b6c2, 0x0f766e, 0x00ffff, 0x004d40, 0x56b6c2]);
 const MAX_DATASET_ROWS: u64 = crate::dataset_grid::DATASET_PAGE_SIZE as u64;
 const MAX_DIFF_ROWS: u64 = 50_000;
 
@@ -255,6 +262,31 @@ const ICON_NEW_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewB
 const ICON_COLLAPSE_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor"><rect x="1.5" y="1.5" width="10" height="10" rx="1.5"/><path d="M4 6.5h5M4.5 13q0 1.5 1.5 1.5h7q1.5 0 1.5-1.5V6q0-1.5-1.5-1.5"/></svg>"#;
 const ICON_LOADING: &[u8] = include_bytes!("../assets/icons/loading.svg");
 const ICON_RTF_TO_PDF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 1.5H4.5L1.5 4.5v9h7"/><path d="M8.5 1.5v3h3"/><path d="M8 9h6M11.5 6.5 14 9l-2.5 2.5"/></svg>"#;
+const ICON_ISSUE_ERROR_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 5l6 6M11 5l-6 6"/></svg>"#;
+const ICON_ISSUE_WARNING_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 4.2v4.6"/><circle cx="8" cy="11.7" r="1.1" fill="currentColor" stroke="none"/></svg>"#;
+
+fn run_issue_circle_icon(id: impl Into<ElementId>, issue: RunIssue, size: f32) -> impl IntoElement {
+    let (bg, mark, tip) = match issue {
+        RunIssue::Error => (ERROR_FG, ICON_ISSUE_ERROR_MARK, "运行包含 ERROR"),
+        RunIssue::Warning => (WARNING_FG, ICON_ISSUE_WARNING_MARK, "运行包含 WARNING"),
+    };
+    let glyph_color: Hsla = match ACTIVE_PALETTE.get().mode() {
+        ThemeMode::Light => rgb(0xffffff).into(),
+        ThemeMode::Dark => hsla(EDITOR_BG),
+    };
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(hsla(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        .child(svg_icon(mark, size - 2., glyph_color))
+}
 
 fn svg_icon(data: &'static [u8], size: f32, color: Hsla) -> Icon {
     Icon::default().data(data).with_size(px(size)).text_color(color)
@@ -481,6 +513,13 @@ enum EngineStatus {
     Failed(String),
 }
 
+struct StopRequest {
+    // 收到所有终止回执后丢弃任务，避免旧超时通知影响下一次运行。
+    _timeout: Task<()>,
+    timed_out: bool,
+    result: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunIssue {
     Error,
@@ -682,6 +721,7 @@ impl DropSide {
     }
 }
 
+#[derive(Debug)]
 enum OpenPathLoadError {
     Directory,
     UnsupportedByEditor(String),
@@ -1005,16 +1045,120 @@ enum TabContent {
     RtfPreview(Entity<crate::rtf::RtfPreviewView>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileDiskStamp {
+    encoding: SourceEncoding,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    content_crc32: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalFileChange {
+    stamp: FileDiskStamp,
+    syncing: bool,
+}
+
+#[derive(Default)]
+struct SavingTab {
+    path_key: Option<String>,
+    repeat: bool,
+}
+
+struct BracketMatchMarks {
+    fill: input::RangeDecorationCollection,
+    frame: input::RangeDecorationCollection,
+    last_source: Option<input::Rope>,
+    last_selection: Option<Range<usize>>,
+    last_is_sas: bool,
+    matched: Option<(Range<usize>, Range<usize>)>,
+}
+
+fn rope_chunks_eq(a: &input::Rope, b: &input::Rope) -> bool {
+    a.len() == b.len()
+        && a.chunks()
+            .zip(b.chunks())
+            .all(|(x, y)| std::ptr::eq(x, y) || x == y)
+}
+
+fn is_bracket_char(ch: char) -> bool {
+    matches!(ch, '(' | ')' | '[' | ']' | '{' | '}')
+}
+
+fn rope_has_candidate_bracket(text: &input::Rope, selection: &Range<usize>) -> bool {
+    use gpui_kit::base::input::RopeExt as _;
+    let len = text.len();
+    let start = selection.start.min(selection.end);
+    let end = selection.start.max(selection.end);
+    if end > len || end - start > 1 {
+        return false;
+    }
+    if end - start == 1 {
+        return start < len
+            && text.is_char_boundary(start)
+            && text.char_at(start).is_some_and(is_bracket_char);
+    }
+    let right = start < len
+        && text.is_char_boundary(start)
+        && text.char_at(start).is_some_and(is_bracket_char);
+    let left = start > 0
+        && text.is_char_boundary(start - 1)
+        && text.char_at(start - 1).is_some_and(is_bracket_char);
+    right || left
+}
+
+fn paint_bracket_marks(marks: &BracketMatchMarks, cx: &mut App) {
+    let fill_alpha = match ACTIVE_PALETTE.get().mode() {
+        ThemeMode::Light => 0.20,
+        ThemeMode::Dark => 0.28,
+    };
+    if let Some((open, close)) = &marks.matched {
+        let fill = hsla(BRACKET_MATCH_FILL).opacity(fill_alpha);
+        let outline = hsla(BRACKET_MATCH_OUTLINE);
+        marks.fill.set(
+            vec![
+                input::RangeDecoration::new(open.clone())
+                    .with_style(input::RangeDecorationStyle::Fill)
+                    .with_color(fill),
+                input::RangeDecoration::new(close.clone())
+                    .with_style(input::RangeDecorationStyle::Fill)
+                    .with_color(fill),
+            ],
+            cx,
+        );
+        marks.frame.set(
+            vec![
+                input::RangeDecoration::new(open.clone())
+                    .with_style(input::RangeDecorationStyle::Frame)
+                    .with_color(outline),
+                input::RangeDecoration::new(close.clone())
+                    .with_style(input::RangeDecorationStyle::Frame)
+                    .with_color(outline),
+            ],
+            cx,
+        );
+    } else {
+        marks.fill.clear(cx);
+        marks.frame.clear(cx);
+    }
+}
+
 struct Tab {
     nav_id: u64,
     nav_path: Arc<std::sync::RwLock<Option<PathBuf>>>,
     remote_source: Option<String>,
+    detached_remote: bool,
     path: Option<PathBuf>,
     title: String,
     dirty: bool,
+    edit_revision: u64,
+    disk_stamp: Option<FileDiskStamp>,
+    external_change: Option<ExternalFileChange>,
+    ignored_external_stamp: Option<FileDiskStamp>,
     content: TabContent,
     cursor_line: u32,
     cursor_col: u32,
+    bracket_marks: Option<BracketMatchMarks>,
     _sub: Option<Subscription>,
     _cursor_sub: Option<Subscription>,
 }
@@ -1048,14 +1192,10 @@ impl Tab {
     }
 }
 
-fn display_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| if c.is_ascii() { 1 } else { 2 })
-        .sum()
-}
-
 fn cell_width(s: &str) -> f32 {
-    (display_width(s) as f32 * 7.6 + 26.0).clamp(72.0, 320.0)
+    // 39 个半角字符已达上限，大文本不需要全文测宽。
+    let width: usize = s.chars().take(39).map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    (width as f32 * 7.6 + 26.0).clamp(72.0, 320.0)
 }
 
 #[derive(Default)]
@@ -1103,7 +1243,7 @@ struct DatasetPageCtx {
     name: String,
     filter: Option<String>,
     request_seq: u64,
-    tx: Arc<std::sync::RwLock<crate::sas::engine::CommandSender>>,
+    tx: crate::sas::engine::CommandSender,
 }
 
 fn dataset_cell_selected_bg() -> Hsla {
@@ -1169,12 +1309,9 @@ impl DatasetTable {
             row.resize(col_count, String::new());
         }
         // 仅采样前 200 行计算列宽与数值对齐，避免大数据集阻塞 UI 线程。
-        for row in rows.iter().take(200) {
+        for row in rows.iter().take((50_000 / col_count.max(1)).clamp(1, 200)) {
             for (i, cell) in row.iter().enumerate() {
-                let w = cell_width(cell);
-                if w > widths[i] {
-                    widths[i] = w;
-                }
+                if widths[i] < 320. { widths[i] = widths[i].max(cell_width(cell)); }
                 if numeric[i] && !cell.is_empty() && cell != "." && cell.parse::<f64>().is_err() {
                     numeric[i] = false;
                 }
@@ -1198,21 +1335,15 @@ impl DatasetTable {
     }
 
     fn from_virtual_page0(
-        payload: &DatasetPayload,
+        payload: DatasetPayload,
         total_rows: usize,
         has_more_unknown_end: bool,
         page_ctx: DatasetPageCtx,
     ) -> Self {
-        let mut table = Self::from_rows(payload.columns.clone(), payload.rows.clone());
+        let mut table = Self::from_rows(payload.columns, payload.rows);
         if payload.truncated {
-            let effective_total = total_rows.max(
-                table
-                    .rows
-                    .len()
-                    .saturating_add(crate::dataset_grid::DATASET_PAGE_SIZE),
-            );
             table.pages = crate::dataset_grid::VirtualPageCache::new_virtual(
-                effective_total,
+                total_rows,
                 has_more_unknown_end,
             );
             table.page_ctx = Some(page_ctx);
@@ -1264,7 +1395,7 @@ impl DatasetTable {
         self.pages.clear_loading(page_idx);
     }
 
-    fn dispatch_needed_pages(&mut self) {
+    fn dispatch_needed_pages(&mut self, prefetch: bool) {
         let Some(ctx) = self.page_ctx.as_ref() else {
             return;
         };
@@ -1272,21 +1403,20 @@ impl DatasetTable {
         if missing.is_empty() {
             return;
         }
-        let Ok(tx) = ctx.tx.read() else {
-            return;
-        };
         let limit = self.pages.page_size as u64;
         for page_idx in missing {
-            self.pages.mark_loading(page_idx);
+            if !prefetch && !self.pages.visible_page(page_idx) { continue; }
             let offset = (page_idx * self.pages.page_size) as u64;
-            tx.load_dataset_page(
+            if ctx.tx.load_dataset_page(
                 &ctx.lib,
                 &ctx.name,
                 ctx.filter.clone(),
                 offset,
                 limit,
                 ctx.request_seq,
-            );
+            ) {
+                self.pages.mark_loading(page_idx);
+            }
         }
     }
 
@@ -1303,42 +1433,14 @@ impl DatasetTable {
             .map_or(0.0, |flash| flash.cell_intensity(row_ix, col_ix, now))
     }
 
-    fn copy_selection(&self, include_headers: bool) -> Option<crate::dataset_grid::CopyResult> {
-        let total_rows = self.total_rows();
-        let total_cols = self.columns.len();
-        self.selection.format_tsv(
-            total_rows,
-            total_cols,
-            include_headers,
+    fn copy_selection(&self, target: &crate::dataset_grid::CellSelection, include_headers: bool)
+        -> Option<crate::dataset_grid::CopyResult>
+    {
+        target.format_tsv(
+            self.total_rows(), self.columns.len(), include_headers,
             |c| self.columns.get(c).map_or("", String::as_str),
             |r, c| self.cell_value(r, c),
         )
-    }
-
-    fn copy_row(&self, row_ix: usize) -> Option<String> {
-        if row_ix >= self.total_rows() || self.columns.is_empty() {
-            return None;
-        }
-        Some(crate::dataset_grid::format_tsv_row(
-            self.columns.len(),
-            |c| self.cell_value(row_ix, c).unwrap_or(""),
-        ))
-    }
-
-    fn copy_col(&self, col_ix: usize) -> Option<String> {
-        let total_rows = self.total_rows();
-        if col_ix >= self.columns.len() || total_rows == 0 {
-            return None;
-        }
-        let limit = total_rows.min(crate::dataset_grid::DATASET_MAX_COPY_CELLS);
-        let mut out = String::new();
-        for r in 0..limit {
-            if r > 0 {
-                out.push('\n');
-            }
-            crate::dataset_grid::push_tsv_field(&mut out, self.cell_value(r, col_ix).unwrap_or(""));
-        }
-        Some(out)
     }
 }
 
@@ -1486,9 +1588,13 @@ impl TableDelegate for DatasetTable {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let cell_opt = self.cell_value(row_ix, col_ix).map(str::to_string);
+        let cell_opt = self.cell_value(row_ix, col_ix);
         let is_unloaded = cell_opt.is_none();
-        let text = cell_opt.unwrap_or_else(|| "…".to_string());
+        // 仅限制单元格绘制，提示、选择与复制仍使用完整正文。
+        let value = cell_opt.unwrap_or("…");
+        let text = if value.len() > 1024 {
+            format!("{}…", &value[..value.floor_char_boundary(1024)])
+        } else { value.to_owned() };
         let is_num = self.numeric.get(col_ix).copied().unwrap_or(false);
         let edges = self
             .selection
@@ -1673,7 +1779,7 @@ impl TableDelegate for DatasetTable {
         self.page_fetch_task = cx.spawn_in(window, async move |table, cx| {
             executor.timer(std::time::Duration::from_millis(50)).await;
             let _ = table.update(cx, |state, cx| {
-                state.delegate_mut().dispatch_needed_pages();
+                state.delegate_mut().dispatch_needed_pages(true);
                 cx.notify();
             });
         });
@@ -1693,46 +1799,13 @@ impl TableDelegate for DatasetTable {
             .unwrap_or(0);
         let has_sel = !self.selection.is_empty();
         let table = cx.entity().downgrade();
-        let table_row_copy = table.clone();
-        let table_col_copy = table.clone();
+        self.right_clicked_cell = Some(crate::dataset_grid::CellCoord { row: row_ix, col: col_ix });
         let table_sel_row = table.clone();
         let table_sel_col = table;
         menu.menu_with_disabled("复制", Box::new(DatasetCopy), !has_sel)
             .menu_with_disabled("复制（含列名）", Box::new(DatasetCopyWithHeaders), !has_sel)
-            .item(PopupMenuItem::new("复制整行").on_click(move |_, _, cx| {
-                if let Some(table) = table_row_copy.upgrade() {
-                    let text = table.read(cx).delegate().copy_row(row_ix);
-                    if let Some(text) = text {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        table.update(cx, |state, cx| {
-                            let cols = state.delegate().columns.len();
-                            if let Some(target) =
-                                crate::dataset_grid::CellSelection::from_row(row_ix, cols)
-                            {
-                                state.delegate_mut().trigger_copy_flash(target, cx);
-                                cx.notify();
-                            }
-                        });
-                    }
-                }
-            }))
-            .item(PopupMenuItem::new("复制整列").on_click(move |_, _, cx| {
-                if let Some(table) = table_col_copy.upgrade() {
-                    let text = table.read(cx).delegate().copy_col(col_ix);
-                    if let Some(text) = text {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        table.update(cx, |state, cx| {
-                            let rows = state.delegate().total_rows();
-                            if let Some(target) =
-                                crate::dataset_grid::CellSelection::from_col(col_ix, rows)
-                            {
-                                state.delegate_mut().trigger_copy_flash(target, cx);
-                                cx.notify();
-                            }
-                        });
-                    }
-                }
-            }))
+            .menu("复制整行", Box::new(DatasetCopyRow))
+            .menu("复制整列", Box::new(DatasetCopyCol))
             .separator()
             .item(PopupMenuItem::new("选中整行").on_click(move |_, _, cx| {
                 if let Some(table) = table_sel_row.upgrade() {
@@ -1766,26 +1839,41 @@ impl TableDelegate for DatasetTable {
     }
 }
 
+enum DatasetCopyTarget { Selection, WithHeaders, Row, Column }
+
 fn copy_dataset_table_selection(
     table: &Entity<TableState<DatasetTable>>,
     app: &WeakEntity<IdeApp>,
-    include_headers: bool,
+    mode: DatasetCopyTarget,
     cx: &mut App,
 ) {
-    let copied = table.read(cx).delegate().copy_selection(include_headers);
+    let d = table.read(cx).delegate();
+    let include_headers = matches!(mode, DatasetCopyTarget::WithHeaders);
+    let target = match mode {
+        DatasetCopyTarget::Row => d.right_clicked_cell.and_then(|cell| {
+            crate::dataset_grid::CellSelection::from_row(cell.row, d.columns.len())
+        }),
+        DatasetCopyTarget::Column => d.right_clicked_cell.and_then(|cell| {
+            crate::dataset_grid::CellSelection::from_col(cell.col, d.total_rows())
+        }),
+        _ => Some(d.selection.clone()),
+    };
+    let Some(target) = target else { return };
+    let copied = d.copy_selection(&target, include_headers);
     let Some(res) = copied else {
         return;
     };
-    if res.copied_cells > 0 {
+    if !res.truncated && res.skipped_unloaded == 0 && res.copied_cells > 0 {
         cx.write_to_clipboard(ClipboardItem::new_string(res.text));
         table.update(cx, |state, cx| {
-            let target = state.delegate().selection.clone();
             state.delegate_mut().trigger_copy_flash(target, cx);
             cx.notify();
         });
     }
-    let msg = if res.copied_cells == 0 && res.skipped_unloaded > 0 {
-        format!("所选 {} 个单元格尚未加载，请滚动至该位置后重试", res.skipped_unloaded)
+    let msg = if res.truncated {
+        "未复制：选区超过 500,000 个单元格或 32 MiB，请缩小范围".into()
+    } else if res.skipped_unloaded > 0 {
+        format!("未复制：{} 个单元格尚未加载，请滚动加载或缩小范围", res.skipped_unloaded)
     } else if res.copied_cells == 1 && res.skipped_unloaded == 0 && !include_headers {
         "已复制 1 个单元格".to_string()
     } else {
@@ -1795,12 +1883,6 @@ fn copy_dataset_table_selection(
         );
         if include_headers {
             s.push_str("，含列名");
-        }
-        if res.skipped_unloaded > 0 {
-            s.push_str(&format!("，{} 个未加载单元格已留空", res.skipped_unloaded));
-        }
-        if res.truncated {
-            s.push_str("，已达复制上限截断");
         }
         s
     };
@@ -1875,7 +1957,10 @@ fn wrap_dataset_table_element(
     let t_copy = table.clone();
     let a_copy = app.clone();
     let t_copy_hdr = table.clone();
-    let a_copy_hdr = app;
+    let a_copy_hdr = app.clone();
+    let t_row = table.clone();
+    let a_row = app.clone();
+    let t_col = table.clone();
     let t_all = table.clone();
     let t_cancel = table.clone();
     let t_nav_up = table.clone();
@@ -1902,11 +1987,19 @@ fn wrap_dataset_table_element(
         t_up_out.update(cx, |state, _| state.delegate_mut().selection.stop_drag());
     })
     .capture_action(move |_: &DatasetCopy, _, cx| {
-        copy_dataset_table_selection(&t_copy, &a_copy, false, cx);
+        copy_dataset_table_selection(&t_copy, &a_copy, DatasetCopyTarget::Selection, cx);
         cx.stop_propagation();
     })
     .capture_action(move |_: &DatasetCopyWithHeaders, _, cx| {
-        copy_dataset_table_selection(&t_copy_hdr, &a_copy_hdr, true, cx);
+        copy_dataset_table_selection(&t_copy_hdr, &a_copy_hdr, DatasetCopyTarget::WithHeaders, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &DatasetCopyRow, _, cx| {
+        copy_dataset_table_selection(&t_row, &a_row, DatasetCopyTarget::Row, cx);
+        cx.stop_propagation();
+    })
+    .capture_action(move |_: &DatasetCopyCol, _, cx| {
+        copy_dataset_table_selection(&t_col, &app, DatasetCopyTarget::Column, cx);
         cx.stop_propagation();
     })
     .capture_action(move |_: &input::SelectAll, _, cx| {
@@ -2233,6 +2326,8 @@ enum ReplaceTarget {
 }
 
 const FIND_LIMIT: usize = 50_000;
+const FIND_ASYNC_BYTES: usize = 128 * 1024;
+const FIND_DEBOUNCE_MS: u64 = 120;
 const FIND_DEFAULT_WIDTH: f32 = 419.;
 const FIND_MIN_WIDTH: f32 = 320.;
 const FIND_RIGHT_MARGIN: f32 = 6.;
@@ -2261,11 +2356,20 @@ impl FindResults {
     }
 
     fn scan(&mut self, line: usize, text: &str, scope: FindScope) {
-        let Some(pattern) = &self.pattern else { return };
+        if self.pattern.is_none() || self.limited { return; }
         let comments = if scope == FindScope::All { Vec::new() } else { crate::syntax::comment_ranges(text) };
+        self.scan_ranges(line, text, scope, &comments, || false);
+    }
+
+    fn scan_ranges(
+        &mut self, line: usize, text: &str, scope: FindScope, comments: &[Range<usize>],
+        cancelled: impl Fn() -> bool,
+    ) {
+        let Some(pattern) = &self.pattern else { return };
         let mut comments = comments.iter().peekable();
         // 在原文上匹配以保留正则锚点和单词边界，只接受完全落在指定范围内的命中。
         for found in pattern.find_iter(text) {
+            if cancelled() { break; }
             while comments.next_if(|r| r.end <= found.start()).is_some() {}
             let allowed = match scope {
                 FindScope::All => true,
@@ -2300,11 +2404,15 @@ impl FindResults {
         self.current = if index < self.hits.len() { index } else { 0 };
     }
 
-    fn step(&mut self, previous: bool) {
-        let n = self.hits.len();
+    fn advance(&mut self, steps: i64) {
+        let n = self.hits.len() as i64;
         if n > 0 {
-            self.current = (self.current + if previous { n - 1 } else { 1 }) % n;
+            self.current = ((self.current as i64 + steps % n).rem_euclid(n)) as usize;
         }
+    }
+
+    fn step(&mut self, previous: bool) {
+        self.advance(if previous { -1 } else { 1 });
     }
 
     fn active(&self) -> Option<&search::Hit> {
@@ -2312,8 +2420,49 @@ impl FindResults {
     }
 }
 
+// 只缓存当前查找目标的一个版本。大文件的正文转换和注释索引均在后台完成。
+struct FindDocument {
+    editor: EntityId,
+    revision: u64,
+    source: input::Rope,
+    text: std::sync::OnceLock<String>,
+    comments: std::sync::OnceLock<Vec<Range<usize>>>,
+}
+
+impl FindDocument {
+    fn matches_source(&self, current: &input::Rope) -> bool {
+        // set_value 不发 Change。核对所有分块，未修改的快照共享切片，不必逐字节比较。
+        self.source.len() == current.len() && self.source.chunks().zip(current.chunks())
+            .all(|(a, b)| std::ptr::eq(a, b) || a == b)
+    }
+
+    fn search(&self, query: &search::Query, scope: FindScope, cancelled: impl Fn() -> bool) -> FindResults {
+        if cancelled() { return FindResults::default(); }
+        let mut results = FindResults::compile(query);
+        if results.pattern.is_none() || cancelled() { return results; }
+        let text = self.text.get_or_init(|| self.source.to_string());
+        if cancelled() { return results; }
+        let comments: &[Range<usize>] = if scope == FindScope::All {
+            &[]
+        } else {
+            self.comments.get_or_init(|| crate::syntax::comment_ranges(text))
+        };
+        if !cancelled() { results.scan_ranges(0, text, scope, comments, cancelled); }
+        results
+    }
+}
+
+struct PendingFind {
+    ticket: Arc<()>,
+    _task: Task<()>,
+    reveal_at: Option<Range<usize>>,
+    steps: i64,
+}
+
 struct FindPanel {
     target: Option<FindTarget>,
+    focus: FocusHandle,
+    editor: Option<WeakEntity<EditorState>>,
     width: f32,
     input: Entity<InputState>,
     replacement: Entity<InputState>,
@@ -2325,12 +2474,16 @@ struct FindPanel {
     selection: Option<Range<usize>>,
     revealed: Option<Range<usize>>,
     results: FindResults,
+    document: Option<Arc<FindDocument>>,
+    pending: Option<PendingFind>,
     marks: Option<input::RangeDecorationCollection>,
     current_mark: Option<input::RangeDecorationCollection>,
+    selection_mark: Option<input::RangeDecorationCollection>,
 }
 
 impl FindPanel {
     fn new(window: &mut Window, cx: &mut Context<IdeApp>) -> Self {
+        let focus = cx.focus_handle();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("查找"));
         let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换"));
         let query_sub = cx.subscribe_in(&input, window, |app, input, event, _, cx| {
@@ -2344,17 +2497,24 @@ impl FindPanel {
                     }
                 }
                 InputEvent::PressEnter { shift, .. } => app.step_find(*shift, cx),
+                InputEvent::Focus => app.sync_find_selection_focus(cx),
                 _ => {}
             }
         });
         let replace_sub = cx.subscribe_in(&replacement, window, |app, _, event, window, cx| {
-            if let InputEvent::PressEnter { secondary, .. } = event {
-                let target = if *secondary { ReplaceTarget::All } else { ReplaceTarget::Current };
-                app.replace_find(target, window, cx);
+            match event {
+                InputEvent::PressEnter { secondary, .. } => {
+                    let target = if *secondary { ReplaceTarget::All } else { ReplaceTarget::Current };
+                    app.replace_find(target, window, cx);
+                }
+                InputEvent::Focus => app.sync_find_selection_focus(cx),
+                _ => {}
             }
         });
         Self {
             target: None,
+            focus,
+            editor: None,
             width: FIND_DEFAULT_WIDTH,
             input,
             replacement,
@@ -2365,12 +2525,21 @@ impl FindPanel {
             selection: None,
             revealed: None,
             results: FindResults::default(),
+            document: None,
+            pending: None,
             marks: None,
             current_mark: None,
+            selection_mark: None,
         }
     }
 
     fn track_selection(&mut self, range: Range<usize>) -> bool {
+        if let Some(pending) = &mut self.pending
+            && pending.reveal_at.as_ref().is_some_and(|start| *start != range)
+        {
+            pending.reveal_at = None;
+            pending.steps = 0;
+        }
         if self.revealed.as_ref() == Some(&range) { return false; }
         self.revealed = None;
         let selection = (!range.is_empty()).then_some(range);
@@ -2417,12 +2586,17 @@ impl FindPanel {
     }
 
     fn reset(&mut self, cx: &mut App) {
+        if let Some(editor) = self.editor.take().and_then(|e| e.upgrade()) {
+            editor.update(cx, |state, cx| state.set_selection_focus(None, cx));
+        }
         self.target = None;
         self.replace_mode = false;
         self.selection = None;
         self.revealed = None;
+        self.pending = None;
+        self.document = None;
         self.results = FindResults::default();
-        for marks in [self.marks.take(), self.current_mark.take()].into_iter().flatten() {
+        for marks in [self.marks.take(), self.current_mark.take(), self.selection_mark.take()].into_iter().flatten() {
             marks.dispose(cx);
         }
     }
@@ -2438,6 +2612,35 @@ enum LogFilter {
     Warning,
     Note,
     Chklog,
+    Diagnostics,
+}
+
+// 按提交时正文和实际选择范围校验，不使用 SAS 会话的累计行号。
+struct LogSource {
+    document: input::Rope,
+    selection: Range<usize>,
+    rows: Range<usize>,
+}
+
+impl LogSource {
+    fn locate(&self, current: &input::Rope, echo: &str) -> Option<Range<usize>> {
+        if current != &self.document { return None; }
+        let text = current.to_string();
+        let mut offset = 0;
+        let mut found = None;
+        for line in text.split_inclusive('\n') {
+            if line.trim() == echo {
+                let start = offset + line.len() - line.trim_start().len();
+                let end = start + echo.len();
+                if start >= self.selection.start && end <= self.selection.end {
+                    if found.is_some() { return None; }
+                    found = Some(start..end);
+                }
+            }
+            offset += line.len();
+        }
+        found
+    }
 }
 
 fn log_line_display_cols(text: &str) -> usize {
@@ -2453,6 +2656,7 @@ fn log_line_display_cols(text: &str) -> usize {
 // 分类索引覆盖全部累计日志；选区、查找和跳行始终保存原始行号，只有列表使用可见位置。
 #[derive(Default)]
 struct LogIndex {
+    batch_key: Option<BatchKey>,
     indexed: usize,
     errors: Vec<usize>,
     warnings: Vec<usize>,
@@ -2460,10 +2664,32 @@ struct LogIndex {
     chklog: Vec<usize>,
     widest_all: Option<(usize, usize)>,
     context: LogContext,
+    diagnostics: Diagnostics,
+    source: Option<LogSource>,
     filter: Option<LogFilter>,
 }
 
 impl LogIndex {
+    fn end_step(&mut self) {
+        self.context.end_step();
+        self.diagnostics.end_step();
+        if let Some(source) = &mut self.source && source.rows.end == usize::MAX {
+            source.rows.end = self.indexed;
+            // 干净运行和没有直接回显的日志不需要长期持有程序快照。
+            if !self.diagnostics.rows.iter().rev().take_while(|&&r| r >= source.rows.start)
+                .any(|&r| self.diagnostics.get(r).is_some_and(|d| d.echo_row.is_some()))
+            {
+                self.source = None;
+            }
+        }
+    }
+
+    fn diagnostic_echo(&self, lines: &[LogLine], row: usize) -> Option<usize> {
+        let echo = self.diagnostics.get(row)?.echo_row?;
+        let rows = &self.source.as_ref()?.rows;
+        (rows.contains(&row) && rows.contains(&echo) && lines.get(echo).is_some()).then_some(echo)
+    }
+
     fn append(&mut self, lines: &[LogLine]) {
         for (row, line) in lines.iter().enumerate().skip(self.indexed) {
             let cols = log_line_display_cols(&line.text);
@@ -2471,6 +2697,7 @@ impl LogIndex {
                 self.widest_all = Some((row, cols));
             }
             self.context.append(row, line);
+            self.diagnostics.append(row, line);
             if line.chklog {
                 self.chklog.push(row);
             }
@@ -2505,6 +2732,7 @@ impl LogIndex {
             Some(LogFilter::Warning) => Some(&self.context.warnings.rows),
             Some(LogFilter::Note) => Some(&self.notes),
             Some(LogFilter::Chklog) => Some(&self.chklog),
+            Some(LogFilter::Diagnostics) => Some(&self.diagnostics.rows),
             None => None,
         }
     }
@@ -2723,6 +2951,63 @@ fn scope_key_is_deleted(key: &str, deleted: &[PathBuf]) -> bool {
         .any(|d| crate::explorer_ops::path_is_same_or_descendant(path, d))
 }
 
+// 批次代号来自 run_load_seq；调整队列时原始序号不变，同一路径可重复运行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchKey {
+    batch: u64,
+    ordinal: usize,
+}
+
+struct BatchItem {
+    key: BatchKey,
+    path: PathBuf,
+    source: &'static str,
+}
+
+struct PendingRun {
+    item: BatchItem,
+    code: String,
+}
+
+// 历史只保留摘要，日志和可定位的源码仍由程序输出作用域持有。
+const BATCH_HISTORY_LIMIT: usize = 1_000;
+
+#[derive(Debug)]
+enum BatchOutcome {
+    Finished { summary: LogSummary, elapsed_ms: u128, rtf_mismatch: bool },
+    Failed(String),
+    Cancelled { elapsed_ms: u128, reset: bool },
+    Skipped(&'static str),
+    Unknown(&'static str),
+}
+
+impl BatchOutcome {
+    fn issue(&self) -> Option<RunIssue> {
+        match self {
+            Self::Finished { summary, rtf_mismatch, .. } => {
+                if *rtf_mismatch || summary.errors > 0 { Some(RunIssue::Error) }
+                else if summary.warnings > 0 { Some(RunIssue::Warning) }
+                else { None }
+            }
+            Self::Failed(_) | Self::Unknown(_) => Some(RunIssue::Error),
+            Self::Cancelled { .. } | Self::Skipped(_) => None,
+        }
+    }
+}
+
+struct BatchResult {
+    item: BatchItem,
+    outcome: BatchOutcome,
+}
+
+#[derive(Clone, Copy)]
+enum QueueAction { Up, Down, Remove }
+
+enum WorkspaceWrite {
+    Tree { path: PathBuf, root: PathBuf, collapsed: bool, dirs: Vec<String> },
+    Recent { target_key: String, display_key: String, opened: u64 },
+}
+
 pub struct IdeApp {
     engine: EngineHandle,
     status: EngineStatus,
@@ -2731,15 +3016,22 @@ pub struct IdeApp {
     explorer: FileTree,
     explorer_state_path: Option<PathBuf>,
     explorer_state: crate::explorer_state::ExplorerState,
+    workspace_writes: VecDeque<WorkspaceWrite>,
+    workspace_saving: Option<async_channel::Receiver<()>>,
+    workspace_epoch: u64,
     explorer_refresh_seq: u64,
     explorer_create_seq: u64,
     project_open_seq: u64,
     search: WorkspaceSearch,
-    pending_runs: VecDeque<PathBuf>,
-    pending_run_clear_log: bool,
+    pending_runs: VecDeque<PendingRun>,
+    // 只在提交 FIFO 为空时派发一项批量任务，后续 F3 只能追加到它之后。
+    submitted_batch: Option<BatchItem>,
+    batch_history: VecDeque<BatchResult>,
+    batch_stop_on_error: bool,
     pending_run_load: Option<PathBuf>,
     run_load_seq: u64,
     // 引擎按提交顺序返回结果。未命名编辑器也占一位，避免连续 F3 时标错文件。
+    stop_request: Option<StopRequest>,
     submitted_files: VecDeque<Option<PathBuf>>,
     submitted_scopes: VecDeque<ProgramScope>,
     active_running_scope: Option<ProgramScope>,
@@ -2747,6 +3039,7 @@ pub struct IdeApp {
     saved_outputs: HashMap<ProgramScope, ProgramOutput>,
     in_background_output_scope: bool,
     run_issues: HashMap<PathBuf, RunIssue>,
+    untitled_run_issues: HashMap<EntityId, RunIssue>,
     groups: Vec<EditorGroup>,
     layout: Option<LayoutNode>,
     active_group_id: u64,
@@ -2769,7 +3062,6 @@ pub struct IdeApp {
     fetching_output_file: Option<String>,
     pending_rtf_preview: Option<String>,
     converting_rtf_pdf: Option<String>,
-    diff_seq: u64,
     datasets: Vec<DatasetInfo>,
     dataset_selection: DatasetSelection,
     dataset_focus: FocusHandle,
@@ -2777,6 +3069,7 @@ pub struct IdeApp {
     library_error: Option<String>,
     refreshing_libraries: bool,
     resetting_libraries: bool,
+    recovering_session: bool,
     expanded_libs: Vec<String>,
     library_members: HashMap<String, LibMembers>,
     bottom_tab: BottomTab,
@@ -2804,6 +3097,12 @@ pub struct IdeApp {
     theme_menu_focus: Option<FocusHandle>,
     appearance: WindowAppearance,
     _appearance_sub: Subscription,
+    _activation_sub: Subscription,
+    saving_tabs: HashMap<u64, SavingTab>,
+    confirming_unsaved: bool,
+    external_check_seq: u64,
+    external_check_in_flight: bool,
+    pending_external_recheck: bool,
     projects: Vec<Project>,
     project_settings: ProjectSettings,
     projects_error: Option<String>,
@@ -2863,14 +3162,27 @@ pub struct IdeApp {
     explorer_delete_modal: Option<ExplorerDeleteModal>,
     explorer_rename_seq: u64,
     explorer_op_seq: u64,
+    explorer_paths_busy: bool,
     macro_nav: Arc<std::sync::RwLock<crate::macro_nav::MacroNavState>>,
     nav_back_stack: Vec<NavLocation>,
-    macro_fetch_seq: u64,
+    macro_fetch: Option<MacroJump>,
     macro_nav_seq: u64,
     #[cfg(test)]
     last_revealed_paths: Vec<PathBuf>,
     #[cfg(test)]
     last_default_opened_paths: Vec<PathBuf>,
+}
+
+struct MacroJump {
+    seq: u64,
+    nav_id: u64,
+    cursor: usize,
+    revision: std::sync::Weak<()>,
+}
+
+enum OpenGuard {
+    Macro(MacroJump),
+    BatchLog(BatchKey),
 }
 
 #[derive(Clone, Debug)]
@@ -2889,7 +3201,7 @@ struct ExplorerClipboard {
 
 struct ExplorerDeleteModal {
     items: Vec<(PathBuf, bool)>,
-    dirty_count: usize,
+    dirty_versions: HashMap<u64, u64>,
     permanent: bool,
     error_hint: Option<String>,
     busy: bool,
@@ -3370,7 +3682,7 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn read_editor_text_checked(path: &Path) -> Result<String, OpenPathLoadError> {
+fn read_editor_text_with_stamp(path: &Path) -> Result<(String, FileDiskStamp), OpenPathLoadError> {
     use std::io::Read;
     const LIMIT: u64 = 16 * 1024 * 1024;
     let file = std::fs::File::open(path).map_err(|e| OpenPathLoadError::Io(e.to_string()))?;
@@ -3392,13 +3704,117 @@ fn read_editor_text_checked(path: &Path) -> Result<String, OpenPathLoadError> {
             "文件过大或包含二进制数据".into(),
         ));
     }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(text),
-        Err(err) if is_sas_path(path) => Ok(crate::macro_nav::decode_sas_bytes(err.as_bytes())),
-        Err(_) => Err(OpenPathLoadError::UnsupportedByEditor(
-            "不是有效的 UTF-8 文本".into(),
-        )),
+    let (text, encoding) = crate::macro_nav::decode_editor_bytes(&bytes, is_sas_path(path))
+        .map_err(|e| OpenPathLoadError::UnsupportedByEditor(e.to_string()))?;
+    let stamp = FileDiskStamp {
+        encoding,
+        len: bytes.len() as u64,
+        modified: meta.modified().ok(),
+        content_crc32: crc32fast::hash(&bytes),
+    };
+    Ok((text, stamp))
+}
+
+fn read_editor_text_checked(path: &Path) -> Result<String, OpenPathLoadError> {
+    read_editor_text_with_stamp(path).map(|(text, _)| text)
+}
+
+fn stamp_from_bytes(path: &Path, bytes: &[u8], encoding: SourceEncoding) -> FileDiskStamp {
+    FileDiskStamp {
+        encoding,
+        len: bytes.len() as u64,
+        modified: std::fs::metadata(path).ok().and_then(|m| m.modified().ok()),
+        content_crc32: crc32fast::hash(bytes),
     }
+}
+
+#[derive(Debug)]
+enum SaveError {
+    Conflict(Option<FileDiskStamp>),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(err: std::io::Error) -> Self { Self::Io(err) }
+}
+
+fn write_editor_checked(
+    path: &Path,
+    text: &str,
+    original_encoding: Option<SourceEncoding>,
+    expected: Option<&FileDiskStamp>,
+) -> Result<FileDiskStamp, SaveError> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    // 不替换符号链接本身。不存在的目标必须用不覆盖模式提交。
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_symlink() => std::fs::canonicalize(path)?,
+        Ok(_) => path.to_path_buf(),
+        Err(e) if e.kind() == ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e.into()),
+    };
+    let encoding = original_encoding.unwrap_or(if is_sas_path(path) {
+        SourceEncoding::Utf8Bom
+    } else { SourceEncoding::Utf8 });
+    let bytes = encoding.encode(if encoding == SourceEncoding::Utf8Bom {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else { text })?;
+    let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+    if expected.is_some() && let Ok(original) = std::fs::File::open(&target) {
+        let meta = original.metadata()?;
+        if meta.permissions().readonly() {
+            return Err(Error::new(ErrorKind::PermissionDenied, "文件为只读").into());
+        }
+        temp.as_file().set_permissions(meta.permissions())?;
+    }
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    // 不依赖轮询结果或时间戳：同长度、同时间的外部写入也要在替换前核对。
+    let actual = match std::fs::File::open(&target) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() { return Err(Error::other("不是普通文件").into()); }
+            let mut crc = crc32fast::Hasher::new();
+            let mut len = 0;
+            let mut buf = [0; 32 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 { break; }
+                crc.update(&buf[..n]);
+                len += n as u64;
+            }
+            Some(FileDiskStamp { encoding, len, modified: meta.modified().ok(), content_crc32: crc.finalize() })
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let content = |s: &FileDiskStamp| (s.len, s.content_crc32);
+    if actual.as_ref().map(content) != expected.map(content) {
+        return Err(SaveError::Conflict(actual));
+    }
+    if actual.is_some() {
+        temp.persist(&target).map_err(|e| e.error)?;
+    } else {
+        temp.persist_noclobber(&target).map_err(|e| e.error)?;
+    }
+    Ok(stamp_from_bytes(&target, &bytes, encoding))
+}
+
+fn probe_disk_stamp(path: &Path, latest_seen: &FileDiskStamp) -> Option<FileDiskStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    if len == latest_seen.len && modified == latest_seen.modified {
+        let old_enough = modified
+            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(2));
+        if old_enough {
+            return None;
+        }
+    }
+    read_editor_text_with_stamp(path).ok().map(|(_, stamp)| stamp)
 }
 
 fn read_editor_text(path: &Path) -> std::io::Result<String> {
@@ -3410,8 +3826,6 @@ fn read_editor_text(path: &Path) -> std::io::Result<String> {
     })
 }
 
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
-
 fn startup_iom_fallback(
     env_conn: &ConnectionConfig,
     persisted_iom: Option<&crate::iom_config::IomConfig>,
@@ -3422,18 +3836,22 @@ fn startup_iom_fallback(
     persisted_iom.and_then(crate::iom_config::IomConfig::to_connection_config)
 }
 
-fn editor_save_bytes(path: &Path, text: &str, is_new_tab: bool) -> Vec<u8> {
-    let add_bom = is_sas_path(path)
-        && !text.starts_with('\u{feff}')
-        && (is_new_tab || std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0));
-    let bytes = text.as_bytes();
-    if !add_bom {
-        return bytes.to_vec();
-    }
-    let mut out = Vec::with_capacity(bytes.len() + UTF8_BOM.len());
-    out.extend_from_slice(UTF8_BOM);
-    out.extend_from_slice(bytes);
-    out
+async fn choose_save_path(dir: &Path, title: &str) -> Option<PathBuf> {
+    // 无界面测试模拟取消另存为，不能弹出系统文件对话框。
+    if cfg!(test) { return None; }
+    let file = rfd::AsyncFileDialog::new()
+        .add_filter("SAS 程序", &["sas"])
+        .set_directory(dir)
+        .set_file_name(title)
+        .save_file().await?;
+    let mut path = file.path().to_path_buf();
+    if path.extension().is_none() { path.set_extension("sas"); }
+    Some(path)
+}
+
+fn source_encoding(stamp: Option<&FileDiskStamp>) -> Option<SourceEncoding> {
+    // 新建空文件首次保存沿用 SAS 加 BOM 的默认值；清空旧编码文件不能改变其编码。
+    stamp.filter(|s| s.len != 0 || s.encoding != SourceEncoding::Utf8).map(|s| s.encoding)
 }
 
 fn menu_item(
@@ -3486,44 +3904,68 @@ fn icon_action(
         .child(icon.with_size(px(icon_size)).text_color(icon_color))
 }
 
-impl IdeApp {
-    pub fn new(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        initial_dir: Option<PathBuf>,
-    ) -> Self {
-        let explorer_state_path = if cfg!(test) {
-            None
-        } else {
-            Some(crate::explorer_state::state_file())
-        };
-        Self::new_with_explorer_state(window, cx, initial_dir, explorer_state_path)
-    }
+// 配置和目录探测完成前只显示可关闭的启动窗口，不创建临时工作区或临时 SAS 会话。
+pub struct StartupView {
+    app: Option<Entity<IdeApp>>,
+}
 
-    fn new_with_explorer_state(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        initial_dir: Option<PathBuf>,
-        explorer_state_path: Option<PathBuf>,
-    ) -> Self {
-        let explorer_state = explorer_state_path
-            .as_deref()
-            .and_then(|p| crate::explorer_state::load_from(p).ok())
-            .unwrap_or_default();
-        let workspace_dir = initial_dir
+impl StartupView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, initial_dir: Option<PathBuf>) -> Self {
+        let state_path = (!cfg!(test)).then(crate::explorer_state::state_file);
+        let task = cx.background_executor().spawn(async move {
+            StartupData::load(initial_dir, state_path)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let data = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.app = Some(cx.new(|cx| IdeApp::from_startup(window, cx, data)));
+                cx.notify();
+            });
+        }).detach();
+        Self { app: None }
+    }
+}
+
+impl Render for StartupView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if let Some(app) = &self.app { return app.clone().into_any_element(); }
+        v_flex().size_full()
+            .child(TitleBar::new().child("SAS IDE"))
+            .child(div().flex().flex_1().items_center().justify_center().child("正在加载配置和工作区…"))
+            .into_any_element()
+    }
+}
+
+struct StartupData {
+    workspace_dir: PathBuf,
+    explorer_state_path: Option<PathBuf>,
+    explorer_state: crate::explorer_state::ExplorerState,
+    settings_path: PathBuf,
+    project_settings: ProjectSettings,
+    projects: Vec<Project>,
+    projects_error: Option<String>,
+    errors: Vec<String>,
+    snippets_path: PathBuf,
+    initial_snippets: Vec<crate::snippets::CodeSnippet>,
+    startup_fallback: Option<ConnectionConfig>,
+    iom_fields: (String, String, String, String),
+    iom_slow_disk_accel: bool,
+    fast_ods_staging: bool,
+}
+
+impl StartupData {
+    fn load(initial_dir: Option<PathBuf>, explorer_state_path: Option<PathBuf>) -> Self {
+        let mut errors = Vec::new();
+        let explorer_state = explorer_state_path.as_deref()
+            .map(crate::explorer_state::load_from).transpose().unwrap_or_else(|e| {
+                errors.push(e);
+                None
+            }).unwrap_or_default();
+        let workspace_dir = initial_dir.filter(|path| path.is_dir())
             .or_else(|| explorer_state.valid_last_workspace())
             .or_else(|| std::env::current_dir().ok())
             .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
             .unwrap_or_else(|| PathBuf::from("."));
-        let saved_ws = explorer_state.workspace_for(&workspace_dir);
-        let initial_collapsed = saved_ws.is_some_and(|w| w.collapsed);
-        let initial_expanded = saved_ws
-            .map(|w| crate::explorer_state::expanded_paths_for(&workspace_dir, &w.expanded_dirs))
-            .unwrap_or_default();
-        // 工作区可能位于较慢的网络路径，文件树在后台加载，先显示空白窗口。
-        let mut explorer = FileTree::from_rows(Vec::new());
-        explorer.collapsed = initial_collapsed;
-
         // 无窗口测试只使用传入的临时工作区，不加载用户项目或连接 SAS。
         let settings_path = if cfg!(test) { workspace_dir.join("settings.json") } else { settings_file() };
         let (projects, projects_error) = if cfg!(test) {
@@ -3536,11 +3978,70 @@ impl IdeApp {
                 Err(e) => (Vec::new(), Some(e)),
             }
         };
-        let project_settings = load_settings(&settings_path).unwrap_or_default();
+        let project_settings = load_settings(&settings_path).unwrap_or_else(|e| {
+            errors.push(e);
+            ProjectSettings::default()
+        });
+        let snippets_path = if cfg!(test) { workspace_dir.join("snippets.json") } else { crate::snippets::snippets_file() };
+        let initial_snippets = crate::snippets::load_from(&snippets_path)
+            .unwrap_or_else(|_| crate::snippets::default_snippets());
+        let env_conn = ConnectionConfig::from_env();
+        let saved = if cfg!(test) { None } else {
+            crate::iom_config::load().map_err(|e| errors.push(e)).ok()
+        };
+        let startup_fallback = startup_iom_fallback(&env_conn, saved.as_ref());
+        let iom_fields = if !cfg!(test) && !env_conn.is_local_default() {
+            let port = if env_conn.port > 0 { env_conn.port.to_string() } else { String::new() };
+            (env_conn.host, port, env_conn.user, env_conn.password)
+        } else if let Some(cfg) = saved.as_ref().filter(|c| !c.host.trim().is_empty()) {
+            let port = if cfg.port > 0 { cfg.port.to_string() } else { String::new() };
+            let password = startup_fallback.as_ref().map(|c| c.password.clone()).unwrap_or_else(|| cfg.password());
+            (cfg.host.clone(), port, cfg.user.clone(), password)
+        } else { Default::default() };
+        Self {
+            workspace_dir, explorer_state_path, explorer_state, settings_path, project_settings,
+            projects, projects_error, errors, snippets_path, initial_snippets, startup_fallback, iom_fields,
+            iom_slow_disk_accel: saved.as_ref().is_none_or(|c| c.slow_disk_accel),
+            fast_ods_staging: saved.as_ref().is_some_and(|c| c.fast_ods_staging),
+        }
+    }
+}
+
+impl IdeApp {
+    #[cfg(test)]
+    fn new(window: &mut Window, cx: &mut Context<Self>, initial_dir: Option<PathBuf>) -> Self {
+        Self::new_with_explorer_state(window, cx, initial_dir, None)
+    }
+
+    #[cfg(test)]
+    fn new_with_explorer_state(
+        window: &mut Window, cx: &mut Context<Self>, initial_dir: Option<PathBuf>, state: Option<PathBuf>,
+    ) -> Self {
+        Self::from_startup(window, cx, StartupData::load(initial_dir, state))
+    }
+
+    fn from_startup(window: &mut Window, cx: &mut Context<Self>, data: StartupData) -> Self {
+        let StartupData {
+            workspace_dir, explorer_state_path, explorer_state, settings_path, project_settings,
+            projects, projects_error, errors, snippets_path, initial_snippets, startup_fallback,
+            iom_fields: (initial_host, initial_port, initial_user, initial_password),
+            iom_slow_disk_accel, fast_ods_staging,
+        } = data;
+        let saved_ws = explorer_state.workspace_for(&workspace_dir);
+        let initial_expanded = saved_ws
+            .map(|w| crate::explorer_state::expanded_paths_for(&workspace_dir, &w.expanded_dirs))
+            .unwrap_or_default();
+        let mut explorer = FileTree::from_rows(Vec::new());
+        explorer.collapsed = saved_ws.is_some_and(|w| w.collapsed);
         let appearance = window.appearance();
         apply_color_theme(ColorTheme::lookup(&project_settings.color_theme), appearance, cx);
         let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
             this.update_appearance(window.appearance(), cx);
+        });
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_visible_tabs_external_changes(window, cx);
+            }
         });
         // 自动检测可能遍历较慢的网络目录，改在后台执行，避免启动和刷新时阻塞 UI。
         let detected_projects = Vec::new();
@@ -3634,45 +4135,6 @@ impl IdeApp {
             },
         );
 
-        let env_conn = ConnectionConfig::from_env();
-        let (persisted_iom, iom_config_error) = if cfg!(test) {
-            (None, None)
-        } else {
-            match crate::iom_config::load() {
-                Ok(cfg) => (Some(cfg), None),
-                Err(e) => (None, Some(e)),
-            }
-        };
-        let startup_fallback = startup_iom_fallback(&env_conn, persisted_iom.as_ref());
-        let (initial_host, initial_port, initial_user, initial_password) =
-            if !cfg!(test) && !env_conn.is_local_default() {
-                (
-                    env_conn.host.clone(),
-                    if env_conn.port > 0 {
-                        env_conn.port.to_string()
-                    } else {
-                        String::new()
-                    },
-                    env_conn.user.clone(),
-                    env_conn.password.clone(),
-                )
-            } else if let Some(cfg) = persisted_iom
-                .as_ref()
-                .filter(|cfg| !cfg.host.trim().is_empty())
-            {
-                (
-                    cfg.host.clone(),
-                    if cfg.port > 0 {
-                        cfg.port.to_string()
-                    } else {
-                        String::new()
-                    },
-                    cfg.user.clone(),
-                    cfg.password(),
-                )
-            } else {
-                (String::new(), String::new(), String::new(), String::new())
-            };
         let iom_host_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 192.168.1.100 或 sas-server.example.com")
         });
@@ -3749,10 +4211,6 @@ impl IdeApp {
         #[cfg(test)]
         let engine = EngineHandle::disconnected();
         let catalog_engine_tx = Arc::new(std::sync::RwLock::new(engine.command_sender()));
-        let snippets_path = crate::snippets::snippets_file();
-        let initial_snippets = crate::snippets::load_from(&snippets_path)
-            .unwrap_or_else(|_| crate::snippets::default_snippets());
-
         let macro_nav = Arc::new(std::sync::RwLock::new(
             crate::macro_nav::MacroNavState::new(workspace_dir.clone()),
         ));
@@ -3764,14 +4222,20 @@ impl IdeApp {
             explorer,
             explorer_state_path,
             explorer_state,
+            workspace_writes: VecDeque::new(),
+            workspace_saving: None,
+            workspace_epoch: 0,
             explorer_refresh_seq: 0,
             explorer_create_seq: 0,
             project_open_seq: 0,
             search: WorkspaceSearch::new(window, cx),
             pending_runs: VecDeque::new(),
-            pending_run_clear_log: false,
+            submitted_batch: None,
+            batch_history: VecDeque::new(),
+            batch_stop_on_error: false,
             pending_run_load: None,
             run_load_seq: 0,
+            stop_request: None,
             submitted_files: VecDeque::new(),
             submitted_scopes: VecDeque::new(),
             active_running_scope: None,
@@ -3779,6 +4243,7 @@ impl IdeApp {
             saved_outputs: HashMap::new(),
             in_background_output_scope: false,
             run_issues: HashMap::new(),
+            untitled_run_issues: HashMap::new(),
             groups: Vec::new(),
             layout: None,
             active_group_id: 0,
@@ -3801,7 +4266,6 @@ impl IdeApp {
             fetching_output_file: None,
             pending_rtf_preview: None,
             converting_rtf_pdf: None,
-            diff_seq: 0,
             datasets: Vec::new(),
             dataset_selection: DatasetSelection::default(),
             dataset_focus: cx.focus_handle(),
@@ -3809,6 +4273,7 @@ impl IdeApp {
             library_error: None,
             refreshing_libraries: false,
             resetting_libraries: false,
+            recovering_session: false,
             expanded_libs: Vec::new(),
             library_members: HashMap::new(),
             bottom_tab: BottomTab::Log,
@@ -3836,6 +4301,12 @@ impl IdeApp {
             theme_menu_focus: None,
             appearance,
             _appearance_sub: appearance_sub,
+            _activation_sub: activation_sub,
+            saving_tabs: HashMap::new(),
+            confirming_unsaved: false,
+            external_check_seq: 0,
+            external_check_in_flight: false,
+            pending_external_recheck: false,
             projects,
             project_settings,
             projects_error,
@@ -3882,8 +4353,8 @@ impl IdeApp {
             )),
             catalog_engine_tx,
             auto_preload_catalog: true,
-            iom_slow_disk_accel: persisted_iom.as_ref().map_or(true, |c| c.slow_disk_accel),
-            fast_ods_staging: persisted_iom.as_ref().is_some_and(|c| c.fast_ods_staging),
+            iom_slow_disk_accel,
+            fast_ods_staging,
             cached_libs: HashMap::new(),
             sasfile_pins: HashSet::new(),
             fast_cache_busy: false,
@@ -3897,27 +4368,52 @@ impl IdeApp {
             explorer_delete_modal: None,
             explorer_rename_seq: 0,
             explorer_op_seq: 0,
+            explorer_paths_busy: false,
             macro_nav,
             nav_back_stack: Vec::new(),
-            macro_fetch_seq: 0,
+            macro_fetch: None,
             macro_nav_seq: 0,
             #[cfg(test)]
             last_revealed_paths: Vec::new(),
             #[cfg(test)]
             last_default_opened_paths: Vec::new(),
         };
-        if let Some(e) = iom_config_error {
+        for e in errors {
             this.push_log_lines(LogKind::IdeError, &format!("[SASIDE] {e}"));
         }
+        this.show_config_recovery();
+        let app = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(app) = app.upgrade() else { return true };
+            app.update(cx, |this, cx| this.request_close_window(window, cx));
+            // 异步确认通过后由 remove_window 关闭，不让系统先销毁窗口。
+            false
+        });
         this.engine.start_with_fallback(startup_fallback);
+        // 首次连接也需等 WorkspaceReady，不能在本机/IOM 选择尚未确定时排队执行。
+        this.engine.pause_session();
         this.spawn_engine_listener(window, cx);
         this.refresh_project_statuses(cx);
         this.scan_detected_projects(cx, ProjectScanNotice::Silent);
         this.load_initial_explorer(initial_expanded, window, cx);
+        if !cfg!(test) {
+            this.spawn_external_change_poller(window, cx);
+        }
         if !cfg!(test) && this.project_settings.auto_check_updates {
             this.start_update_check(true, cx);
         }
         this
+    }
+
+    fn show_config_recovery(&mut self) {
+        let paths = [Some(self.settings_path.clone()), Some(projects_file()),
+            self.explorer_state_path.clone(), Some(crate::projects::data_dir().join("iom.json"))];
+        for path in paths.into_iter().flatten() {
+            if let Some(message) = crate::projects::take_recovery_notice(&path) {
+                self.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {message}"));
+                self.status_detail = message;
+            }
+        }
     }
 
     fn current_expanded_dirs(&self) -> Vec<String> {
@@ -3931,7 +4427,7 @@ impl IdeApp {
         crate::explorer_state::relative_expanded_dirs(&self.workspace_dir, &expanded)
     }
 
-    fn persist_explorer_state(&mut self) {
+    fn persist_explorer_state(&mut self, cx: &mut Context<Self>) {
         let expanded_dirs = self.current_expanded_dirs();
         let collapsed = self.explorer.collapsed;
         self.explorer_state
@@ -3939,13 +4435,53 @@ impl IdeApp {
         let Some(path) = self.explorer_state_path.clone() else {
             return;
         };
-        match crate::explorer_state::save_workspace(&path, &self.workspace_dir, collapsed, expanded_dirs) {
-            Ok(state) => self.explorer_state = state,
-            Err(e) => self.push_log_lines(
-                LogKind::IdeWarning,
-                &format!("[SASIDE] 保存资源管理器状态失败：{e}"),
-            ),
-        }
+        // 同一工作区尚未开始的写入只保留最后一份，其他工作区仍按顺序提交。
+        self.workspace_writes.retain(|job| !matches!(job,
+            WorkspaceWrite::Tree { root, .. } if root == &self.workspace_dir));
+        self.queue_workspace_write(WorkspaceWrite::Tree {
+            path, root: self.workspace_dir.clone(), collapsed, dirs: expanded_dirs,
+        }, cx);
+    }
+
+    fn queue_workspace_write(&mut self, job: WorkspaceWrite, cx: &mut Context<Self>) {
+        self.workspace_writes.push_back(job);
+        if self.workspace_saving.is_some() { return; }
+        let (done, wait) = async_channel::bounded(1);
+        self.workspace_saving = Some(wait);
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(Some(job)) = this.update(cx, |this, _| {
+                let job = this.workspace_writes.pop_front();
+                if job.is_none() { this.workspace_saving = None; }
+                job
+            }) {
+                let result = executor.spawn(async move {
+                    match job {
+                        WorkspaceWrite::Tree { path, root, collapsed, dirs } => {
+                            crate::explorer_state::save_workspace(&path, &root, collapsed, dirs)
+                                .map(Some).map_err(|e| format!("保存资源管理器状态失败：{e}"))
+                        }
+                        WorkspaceWrite::Recent { target_key, display_key, opened } => {
+                            crate::projects::mark_project_opened(&projects_file(), &target_key, &display_key, opened)
+                                .map(|_| None).map_err(|e| format!("保存最近打开时间失败：{e}"))
+                        }
+                    }
+                }).await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(Some(state)) if !this.workspace_writes.iter().any(|job| matches!(job, WorkspaceWrite::Tree { .. })) => {
+                            this.explorer_state = state;
+                        }
+                        Ok(_) => (),
+                        Err(e) => this.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {e}")),
+                    }
+                    this.show_config_recovery();
+                    cx.notify();
+                });
+            }
+            // 关闭而非发送单个消息，同时唤醒等待切换项目和退出的所有接收端。
+            drop(done);
+        }).detach();
     }
 
     fn load_initial_explorer(
@@ -3955,6 +4491,7 @@ impl IdeApp {
         cx: &mut Context<Self>,
     ) {
         let root = self.workspace_dir.clone();
+        let next_id = self.next_id;
         self.explorer_refresh_seq = self.explorer_refresh_seq.wrapping_add(1);
         let seq = self.explorer_refresh_seq;
         let executor = cx.background_executor().clone();
@@ -3964,7 +4501,7 @@ impl IdeApp {
                 .spawn(async move { FileTree::collect(&load_root, &initial_expanded, None) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.workspace_dir != root {
+                if this.workspace_dir != root || this.explorer_refresh_seq != seq {
                     return;
                 }
                 let first = rows
@@ -3973,9 +4510,12 @@ impl IdeApp {
                     .filter_map(FileRow::file)
                     .find(|path| is_sas_path(path))
                     .cloned();
-                if this.explorer_refresh_seq == seq {
-                    this.explorer.rows = rows;
-                    this.persist_explorer_state();
+                this.explorer.rows = rows;
+                this.persist_explorer_state(cx);
+                // 扫描期间即使用户已关闭新建的标签，也不再代替用户打开示例。
+                if this.next_id != next_id || this.active_tab().is_some() {
+                    cx.notify();
+                    return;
                 }
                 if let Some(first) = first {
                     this.open_paths(&[first], None, Some(SAMPLE_SAS), window, cx);
@@ -3995,16 +4535,30 @@ impl IdeApp {
                 let stopped = matches!(event, EngineEvent::Stopped);
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.on_engine_event(event, window, cx)
+                        if events.same_channel(&this.engine.events()) {
+                            this.on_engine_event(event, window, cx);
+                        }
                     })
                     .is_err()
                 {
                     break;
                 }
                 if stopped {
-                    break;
+                    return;
                 }
             }
+            // 引擎初始化失败或线程退出时，不能永久等待已提交程序的回执。
+            let _ = this.update_in(cx, |this, window, cx| {
+                let pending_diff = this.groups.iter().flat_map(|g| &g.tabs).any(|t| {
+                    matches!(&t.content, TabContent::Diff(v) if v.read(cx).pending_seq.is_some())
+                });
+                if (pending_diff || !this.submitted_files.is_empty() || this.resetting_libraries
+                    || this.iom_connecting || this.status == EngineStatus::Ready
+                    || (!cfg!(test) && this.status == EngineStatus::Connecting))
+                    && events.same_channel(&this.engine.events()) {
+                    this.on_engine_event(EngineEvent::Stopped, window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -4015,9 +4569,18 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 单 STA、顺序通道：重置回执是会话边界。此前只消费旧运行的终止回执。
+        if self.resetting_libraries && !matches!(event,
+            EngineEvent::Stopped | EngineEvent::LibrariesReset { .. } | EngineEvent::RunSkipped
+        ) && (self.recovering_session || self.submitted_files.is_empty() || !matches!(event,
+            EngineEvent::RunStarted { .. } | EngineEvent::LogChunk(_) | EngineEvent::IdeWarning(_)
+            | EngineEvent::RunFinished { .. } | EngineEvent::RunCancelled { .. }
+            | EngineEvent::RunFailed(_) | EngineEvent::RunConnectionLost(_)
+        )) { return; }
         match event {
             EngineEvent::WorkspaceReady { info, libraries } => {
                 self.clear_workspace_data(cx);
+                self.resume_workspace(true);
                 self.apply_libraries(libraries, cx);
                 if self.auto_preload_catalog {
                     self.engine.query_sasautos();
@@ -4078,6 +4641,7 @@ impl IdeApp {
                 self.iom_error = Some(error.clone());
                 self.iom_error_from_engine = true;
                 if let Some(info) = still_connected {
+                    self.resume_workspace(false);
                     self.status = EngineStatus::Ready;
                     self.status_detail = info;
                 } else {
@@ -4097,7 +4661,9 @@ impl IdeApp {
                 let scope = self.next_running_scope();
                 self.active_running_scope = Some(scope.clone());
                 self.status = EngineStatus::Running;
-                self.status_detail = "正在执行 SAS 程序...".to_string();
+                if self.stop_request.is_none() {
+                    self.status_detail = "正在执行 SAS 程序...".to_string();
+                }
                 self.pending_rtf_checks.clear();
                 if scope == self.active_output_scope {
                     self.fetching_output_file = None;
@@ -4106,8 +4672,14 @@ impl IdeApp {
                 }
                 self.log_stream = LogStreamParser::for_run(debug);
                 self.run_log_lines = 0;
+                // 同一文件重复提交时，只有最后一份提交与当前日志面板的快照对应。
+                let latest = self.submitted_scopes.front() == Some(&scope)
+                    && !self.submitted_scopes.iter().skip(1).any(|s| s == &scope);
                 self.with_output_scope(scope, cx, |this, _| {
-                    this.log_index.context.end_step();
+                    this.log_index.end_step();
+                    if latest && let Some(source) = &mut this.log_index.source {
+                        source.rows = this.log_lines.len()..usize::MAX;
+                    }
                     this.listing_lines.clear();
                     this.output_files.clear();
                     this.summary = LogSummary::default();
@@ -4219,7 +4791,7 @@ impl IdeApp {
                     .active_running_scope
                     .take()
                     .unwrap_or_else(|| self.next_running_scope());
-                let issue = self.with_output_scope(scope, cx, |this, cx| {
+                let outcome = self.with_output_scope(scope, cx, |this, cx| {
                     this.last_elapsed_ms = Some(elapsed.as_millis());
                     if !log.is_empty() {
                         let lines = this.log_stream.push_chunk(&log);
@@ -4240,7 +4812,7 @@ impl IdeApp {
                         });
                     }
                     this.follow_log();
-                    this.log_index.context.end_step();
+                    this.log_index.end_step();
                     for check in rtf_checks {
                         match check.result {
                             Ok(count) if count.actual == count.planned => {
@@ -4348,14 +4920,62 @@ impl IdeApp {
                     if rtf_mismatch {
                         this.status_detail.push_str("；RTF 页码不一致");
                     }
-                    if rtf_mismatch { Some(RunIssue::Error) } else { issue }
+                    BatchOutcome::Finished { summary, elapsed_ms: elapsed.as_millis(), rtf_mismatch }
                 });
-                self.finish_run(issue, cx);
+                if let Some(stop) = &mut self.stop_request {
+                    self.status_detail.push_str("；停止请求未中断本次执行");
+                    stop.result = Some(self.status_detail.clone());
+                }
+                self.finish_run(outcome, cx);
                 if self.auto_preload_catalog {
                     self.engine.query_sasautos();
                 }
             }
-            EngineEvent::RunFailed(e) => {
+            EngineEvent::RunCancelled { listing, elapsed, reset, libraries } => {
+                let scope = self.active_running_scope.take().unwrap_or_else(|| self.next_running_scope());
+                let message = if reset { "停止等待超时，已重置 SAS 语言服务" } else { "SAS 已响应停止请求，任务已结束" };
+                self.with_output_scope(scope, cx, |this, _| {
+                    this.log_lines.extend(this.log_stream.finish());
+                    this.summary = this.log_stream.summary();
+                    this.log_stream = LogStreamParser::new();
+                    this.follow_log();
+                    this.log_index.end_step();
+                    this.run_log_lines = 0;
+                    this.last_elapsed_ms = Some(elapsed.as_millis());
+                    this.listing_lines = listing.lines().map(str::to_owned).collect();
+                    this.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {message}，输出可能不完整"));
+                    this.follow_log();
+                });
+                self.pending_rtf_checks.clear();
+                if !self.resetting_libraries { self.apply_libraries(Ok(libraries), cx); }
+                self.status_detail = message.into();
+                if let Some(stop) = &mut self.stop_request { stop.result = Some(message.into()); }
+                self.finish_run(BatchOutcome::Cancelled { elapsed_ms: elapsed.as_millis(), reset }, cx);
+            }
+            EngineEvent::RunSkipped => {
+                if self.submitted_files.is_empty() { return; }
+                if !self.recovering_session && !matches!(self.status, EngineStatus::Failed(_)) {
+                    self.status_detail = "已跳过尚未执行的 SAS 程序".into();
+                }
+                self.finish_run(BatchOutcome::Skipped("引擎未执行"), cx);
+            }
+            event @ (EngineEvent::RunFailed(_) | EngineEvent::RunConnectionLost(_)) => {
+                let (e, lost) = match event {
+                    EngineEvent::RunConnectionLost(e) => (e, true),
+                    EngineEvent::RunFailed(e) => (e, false),
+                    _ => unreachable!(),
+                };
+                let outcome = if lost { BatchOutcome::Unknown("连接中断，未重跑") }
+                    else { BatchOutcome::Failed(e.chars().take(256).collect()) };
+                if lost {
+                    if self.submitted_files.is_empty() && self.active_running_scope.is_none() { return; }
+                    self.engine.pause_session();
+                    self.discard_pending_runs("连接中断");
+                    let queued_reset = self.resetting_libraries;
+                    self.clear_workspace_data(cx);
+                    self.resetting_libraries = queued_reset;
+                    self.status = EngineStatus::Failed(e.clone());
+                }
                 let scope = self
                     .active_running_scope
                     .take()
@@ -4368,10 +4988,24 @@ impl IdeApp {
                     }
                     this.log_stream = LogStreamParser::new();
                     this.run_log_lines = 0;
-                    this.status_detail = "运行时出错".to_string();
+                    this.log_index.end_step();
+                    this.status_detail = if lost { "SAS 连接异常，请重置逻辑库或重新连接" } else { "运行时出错" }.into();
                     this.push_error(e);
                 });
-                self.finish_run(Some(RunIssue::Error), cx);
+                if let Some(stop) = &mut self.stop_request { stop.result = Some(self.status_detail.clone()); }
+                self.finish_run(outcome, cx);
+                if lost {
+                    // 只重建同一引擎最后成功的连接，不再发送任何程序或切换本地/IOM 配置。
+                    if !self.resetting_libraries && self.engine.reset_libraries().is_err() {
+                        self.on_engine_event(EngineEvent::Stopped, window, cx);
+                        return;
+                    }
+                    self.resetting_libraries = true;
+                    self.recovering_session = true;
+                    self.status = EngineStatus::Connecting;
+                    self.status_detail = "SAS 连接异常，正在重建会话；执行结果未知，不会自动重跑程序".into();
+                    self.push_log_lines(LogKind::IdeWarning, "[SASIDE] SAS 连接中断，执行结果未知，已取消排队程序。仅重建会话，不会自动重跑。");
+                }
             }
             EngineEvent::DatasetLoaded {
                 lib,
@@ -4402,7 +5036,7 @@ impl IdeApp {
                     if request_seq != 0 && request_seq != *filter_request_seq {
                         continue;
                     }
-                    match &result {
+                    match result {
                         Ok(payload) => {
                             if let Ok(mut cat) = self.dataset_catalog.write() {
                                 if cat.columns_for(&lib, &name).is_none() {
@@ -4433,7 +5067,7 @@ impl IdeApp {
                                 name: name.clone(),
                                 filter: filter.clone(),
                                 request_seq: *filter_request_seq,
-                                tx: self.catalog_engine_tx.clone(),
+                                tx: self.engine.command_sender(),
                             };
                             let delegate = DatasetTable::from_virtual_page0(
                                 payload,
@@ -4462,6 +5096,8 @@ impl IdeApp {
                             }
                         }
                     }
+                    // open_dataset 按库名和表名复用唯一标签，直接移交首屏数据。
+                    break;
                 }
             }
             EngineEvent::DatasetPageLoaded {
@@ -4478,45 +5114,31 @@ impl IdeApp {
                         info,
                         table,
                         applied_filter,
-                        filter_request_seq,
                         ..
-                    } = &mut tab.content
-                    else {
-                        continue;
-                    };
-                    if !info.lib.eq_ignore_ascii_case(&lib)
-                        || !info.name.eq_ignore_ascii_case(&name)
-                    {
-                        continue;
-                    }
-                    if request_seq != 0 && request_seq != *filter_request_seq {
-                        continue;
-                    }
-                    if *applied_filter != filter {
-                        continue;
-                    }
-                    match &result {
-                        Ok(page) => {
-                            table.update(cx, |state, cx| {
-                                state.delegate_mut().insert_virtual_page(
-                                    offset,
-                                    page.rows.clone(),
-                                    page.has_more,
-                                    page.total_rows,
-                                );
-                                cx.notify();
-                            });
+                    } = &mut tab.content else { continue };
+                    if !info.lib.eq_ignore_ascii_case(&lib) || !info.name.eq_ignore_ascii_case(&name)
+                        || *applied_filter != filter { continue; }
+                    // 筛选失败时仍保留原表，按实际展示的表代次（而非最后一次筛选请求）接收分页。
+                    let d = table.read(cx).delegate();
+                    if !d.pages.awaiting(offset) || !d.page_ctx.as_ref().is_some_and(|ctx| {
+                        ctx.request_seq == request_seq && ctx.tx.same_session(&self.engine.command_sender())
+                    }) { continue; }
+                    table.update(cx, |state, cx| {
+                        let d = state.delegate_mut();
+                        match result {
+                            Ok(page) => d.insert_virtual_page(offset, page.rows, page.has_more, page.total_rows),
+                            Err(e) => {
+                                d.clear_loading_page(offset);
+                                warning_msg = Some(format!(
+                                    "[SASIDE] 读取数据集分页失败 ({lib}.{name}, offset={offset}): {e}"
+                                ));
+                            }
                         }
-                        Err(e) => {
-                            table.update(cx, |state, cx| {
-                                state.delegate_mut().clear_loading_page(offset);
-                                cx.notify();
-                            });
-                            warning_msg = Some(format!(
-                                "[SASIDE] 读取数据集分页失败 ({lib}.{name}, offset={offset}): {e}"
-                            ));
-                        }
-                    }
+                        // 快速滚动时槽位可能被旧请求占满，回执后优先补调最新视窗。
+                        d.dispatch_needed_pages(false);
+                        cx.notify();
+                    });
+                    break;
                 }
                 if let Some(msg) = warning_msg {
                     self.push_log_lines(LogKind::IdeWarning, &msg);
@@ -4537,12 +5159,16 @@ impl IdeApp {
                 notice,
                 reconnected,
             } => {
+                if !self.resetting_libraries || !self.submitted_files.is_empty() { return; }
+                let recovery = std::mem::take(&mut self.recovering_session);
                 self.resetting_libraries = false;
                 self.refreshing_libraries = false;
                 self.cached_libs.clear();
                 self.sasfile_pins.clear();
                 self.fast_cache_busy = false;
-                if reconnected {
+                if reconnected && (!recovery || libraries.is_ok()) {
+                    self.clear_workspace_data(cx);
+                    self.resume_workspace(true);
                     if self.status != EngineStatus::Running {
                         self.status = EngineStatus::Ready;
                     }
@@ -4550,6 +5176,7 @@ impl IdeApp {
                     self.apply_libraries(libraries, cx);
                     match notice {
                         Ok(msg) => {
+                            let msg = if recovery { format!("{msg}；新会话不保留原 WORK，程序未重跑") } else { msg };
                             self.status_detail = msg.clone();
                             self.push_log_lines(LogKind::Note, &format!("NOTE: [SASIDE] {msg}"));
                         }
@@ -4572,12 +5199,11 @@ impl IdeApp {
                     if let Ok(mut nav) = self.macro_nav.write() {
                         nav.clear_iom_sasautos();
                     }
-                    let err = notice
-                        .err()
-                        .or_else(|| libraries.err())
+                    let err = libraries.err()
+                        .or_else(|| notice.err())
                         .unwrap_or_else(|| "重连 SAS 服务器失败".to_string());
                     self.status = EngineStatus::Failed(err.clone());
-                    self.status_detail = "重连 SAS 服务器失败".to_string();
+                    self.status_detail = if recovery { "自动重连失败，请手动重置逻辑库或重新连接" } else { "重连 SAS 服务器失败" }.into();
                     self.library_error = Some(err.clone());
                     self.push_error(err);
                 }
@@ -4637,18 +5263,35 @@ impl IdeApp {
                 remote_path,
                 result,
             } => {
-                if seq != self.macro_fetch_seq {
+                if seq != self.macro_nav_seq { return; }
+                let Some(jump) = self.macro_fetch.take() else { return };
+                if !self.macro_jump_current(&jump, cx) {
+                    self.clear_macro_progress();
+                    cx.notify();
                     return;
                 }
                 match result {
                     Ok(source) => {
-                        self.open_or_reuse_remote_macro_tab(
-                            &macro_name,
-                            remote_path,
-                            source,
-                            window,
-                            cx,
-                        );
+                        let task = cx.background_executor().spawn(async move {
+                            let range = crate::macro_nav::find_macro_definitions(&source)
+                                .into_iter()
+                                .find(|d| d.name_lower.eq_ignore_ascii_case(&macro_name))
+                                .map(|d| d.selection_range()).unwrap_or_default();
+                            (source, range)
+                        });
+                        cx.spawn_in(window, async move |this, cx| {
+                            let (source, range) = task.await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.macro_nav_seq != seq { return; }
+                                if !this.macro_jump_current(&jump, cx) {
+                                    this.clear_macro_progress();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.record_nav_back(cx);
+                                this.open_remote_macro_tab(remote_path, source, range, window, cx);
+                            });
+                        }).detach();
                     }
                     Err(e) => {
                         let msg = format!("读取远程宏 %{macro_name} 失败 ({remote_path}): {e}");
@@ -4697,26 +5340,33 @@ impl IdeApp {
                 }
             }
             EngineEvent::DiffLoaded { seq, req, result } => {
-                let target = self.groups.iter().flat_map(|g| g.tabs.iter()).find_map(|t| {
-                    match &t.content {
-                        TabContent::Diff(view) if view.read(cx).seq == seq => Some(view.clone()),
-                        _ => None,
-                    }
-                });
-                if let Some(view) = target {
+                if let Some(view) = self.pending_diff(seq, cx) {
                     view.update(cx, |v, cx| v.set_loaded(req, result, cx));
                 }
             }
+            EngineEvent::FullDiffProgress { seq, left, right } => {
+                if let Some(view) = self.pending_diff(seq, cx) {
+                    view.update(cx, |v, cx| v.set_full_progress(left, right, cx));
+                }
+            }
+            EngineEvent::FullDiffLoaded { seq, result } => {
+                if let Some(view) = self.pending_diff(seq, cx) {
+                    view.update(cx, |v, cx| v.set_full_loaded(result, cx));
+                }
+            }
             EngineEvent::Stopped => {
+                self.engine.pause_session();
+                self.iom_connecting = false;
+                self.recovering_session = false;
                 self.clear_workspace_data(cx);
                 self.status = EngineStatus::Failed("已停止".to_string());
                 self.status_detail = "SAS 引擎已停止".to_string();
+                self.stop_request = None;
                 self.submitted_files.clear();
                 self.submitted_scopes.clear();
                 self.active_running_scope = None;
-                self.pending_runs.clear();
-                self.run_load_seq = self.run_load_seq.wrapping_add(1);
-                self.pending_run_load = None;
+                self.discard_pending_runs("引擎已停止");
+                self.finish_submitted_batch(BatchOutcome::Unknown("引擎停止，未收到回执"));
             }
         }
         cx.notify();
@@ -4756,10 +5406,19 @@ impl IdeApp {
             self.remove_group(id);
         }
         self.reset_diff_tabs_for_workspace(cx);
-        self.sync_output_scope_to_active_tab();
+        self.sync_output_scope_to_active_tab(cx);
+    }
+
+    fn can_reset_libraries(&self) -> bool {
+        !self.refreshing_libraries && !self.resetting_libraries && !self.iom_connecting && match &self.stop_request {
+            Some(stop) => stop.timed_out,
+            None => self.submitted_files.is_empty()
+                && matches!(self.status, EngineStatus::Ready | EngineStatus::Failed(_)),
+        }
     }
 
     fn reset_libraries(&mut self, from_project_switch: bool, cx: &mut Context<Self>) {
+        if self.resetting_libraries || (!from_project_switch && !self.can_reset_libraries()) { return; }
         self.clear_libraries_and_datasets(cx);
         let can_reset = if from_project_switch {
             matches!(self.status, EngineStatus::Ready | EngineStatus::Running)
@@ -4770,20 +5429,23 @@ impl IdeApp {
             )
         };
         if can_reset {
+            self.engine.pause_session();
+            self.discard_pending_runs("重置会话");
             match self.engine.reset_libraries() {
                 Ok(()) => {
                     self.resetting_libraries = true;
                     if self.status != EngineStatus::Running {
                         self.status = EngineStatus::Connecting;
                     }
-                    if !from_project_switch {
+                    if self.stop_request.is_some() {
+                        self.status_detail = "重置逻辑库已排队，等待当前 SAS 调用返回".into();
+                    } else if !from_project_switch {
                         self.status_detail = "正在重连 SAS 服务器并重置逻辑库…".into();
                     }
                 }
                 Err(e) => {
-                    if !from_project_switch {
-                        self.apply_libraries(Err(e), cx);
-                    }
+                    self.status = EngineStatus::Failed(e.clone());
+                    self.apply_libraries(Err(e), cx);
                 }
             }
         } else if !from_project_switch {
@@ -4792,8 +5454,35 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn resume_workspace(&mut self, new_workspace: bool) {
+        // 未保存确认和整批快照读取都可能跨过会话轮换；不能在新会话提交旧批次。
+        if new_workspace && (self.confirming_unsaved || self.pending_run_load.is_some() || !self.pending_runs.is_empty()) {
+            self.discard_pending_runs("SAS 会话已切换");
+        }
+        self.engine.resume_session(new_workspace);
+        // 切换失败时保留原目录，但暂停期间未能发出的补全请求必须允许重试。
+        if !new_workspace && let Ok(mut catalog) = self.dataset_catalog.write() {
+            catalog.clear_pending();
+        }
+        if let Ok(mut slot) = self.catalog_engine_tx.write() {
+            *slot = self.engine.command_sender();
+        }
+    }
+
     fn clear_workspace_data(&mut self, cx: &mut Context<Self>) {
         self.clear_libraries_and_datasets(cx);
+        self.cancel_macro_jump();
+        self.nav_back_stack.retain(|loc| loc.remote_source.is_none());
+        if let Ok(mut nav) = self.macro_nav.write() {
+            nav.clear_iom_sasautos();
+            for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs) {
+                if tab.remote_source.take().is_some() {
+                    nav.remove_open_tab(tab.nav_id);
+                    tab.detached_remote = true;
+                    tab.title = format!("{}（旧会话）", tab.title);
+                }
+            }
+        }
         self.output_files.clear();
         for out in self.saved_outputs.values_mut() {
             out.output_files.clear();
@@ -4940,7 +5629,8 @@ impl IdeApp {
         }
     }
 
-    fn reset_editors(&mut self) {
+    fn reset_editors(&mut self, cx: &mut App) {
+        self.find.reset(cx);
         self.groups.clear();
         self.layout = None;
         self.active_group_id = 0;
@@ -5039,7 +5729,8 @@ impl IdeApp {
         }
     }
 
-    fn sync_output_scope_to_active_tab(&mut self) {
+    fn sync_output_scope_to_active_tab(&mut self, cx: &mut App) {
+        self.reset_hidden_find(cx);
         if let Some(scope) = self.active_tab().and_then(tab_output_scope) {
             self.switch_output_scope(scope);
         } else if self.active_tab().is_none() {
@@ -5129,12 +5820,16 @@ impl IdeApp {
         if tab_index >= self.groups[gi].tabs.len() {
             return;
         }
+        if self.active_group_id != group_id || self.groups[gi].active_tab != tab_index {
+            self.cancel_macro_jump();
+        }
         self.groups[gi].active_tab = tab_index;
         self.active_group_id = group_id;
-        self.sync_output_scope_to_active_tab();
+        self.sync_output_scope_to_active_tab(cx);
         if focus_editor {
             self.focus_tab_editor(group_id, tab_index, window, cx);
         }
+        self.check_visible_tabs_external_changes(window, cx);
         cx.notify();
     }
 
@@ -5259,7 +5954,7 @@ impl IdeApp {
                 self.focus_active_editor(window, cx);
             }
         }
-        self.sync_output_scope_to_active_tab();
+        self.sync_output_scope_to_active_tab(cx);
     }
 
     fn split_with_tab(&mut self, group_id: u64, side: DropSide, tab: Tab) {
@@ -5353,7 +6048,7 @@ impl IdeApp {
 
     fn new_editor(
         &self,
-        text: &str,
+        text: String,
         sas: bool,
         nav_id: u64,
         doc_path: Arc<std::sync::RwLock<Option<PathBuf>>>,
@@ -5372,23 +6067,13 @@ impl IdeApp {
                     tab_size: 4,
                     hard_tabs: true,
                 })
-                .default_value(text.to_string());
+                .default_value(text);
             if sas {
-                let fetcher: crate::completion::CatalogFetcher = Arc::new(move |req| {
-                    if let Ok(tx) = tx_cell.read() {
-                        match req {
-                            crate::completion::CatalogFetch::Library(lib) => tx.load_library(&lib),
-                            crate::completion::CatalogFetch::Columns(lib, ds) => {
-                                tx.load_dataset_columns(&lib, &ds);
-                            }
-                        }
-                    }
-                });
                 state = state.language("sas");
                 state.set_highlighter_factory(sas_highlighter_factory(), cx);
                 let lsp = state.lsp_mut();
                 lsp.completion_provider = Some(std::rc::Rc::new(
-                    crate::completion::SasCompletionProvider::new(catalog, snippets, Some(fetcher)),
+                    crate::completion::SasCompletionProvider::new(catalog, snippets, tx_cell),
                 ));
                 lsp.definition_provider = Some(std::rc::Rc::new(
                     crate::macro_nav::SasDefinitionProvider::new(
@@ -5398,19 +6083,24 @@ impl IdeApp {
                     ),
                 ));
                 lsp.hover_provider = Some(std::rc::Rc::new(
-                    crate::macro_nav::SasHoverProvider::new(macro_nav, nav_id, doc_path),
+                    crate::macro_nav::SasHoverProvider::new(macro_nav.clone(), nav_id, doc_path),
                 ));
                 lsp.show_document = Some(std::rc::Rc::new(move |params, window, cx| {
                     if params.uri.scheme().map(|s| s.as_str()) != Some("saside") {
                         return false;
                     }
+                    let Some(revision) = macro_nav.read().ok().and_then(|nav| nav.request_revision(nav_id)) else {
+                        return false;
+                    };
                     let params = params.clone();
                     let weak_app = weak_app.clone();
                     let handle = window.window_handle();
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, cx| {
                             let _ = weak_app.update(cx, |this, cx| {
-                                this.handle_show_macro_document(params, window, cx);
+                                if revision.strong_count() != 0 && this.active_tab().is_some_and(|t| t.nav_id == nav_id && !t.detached_remote) {
+                                    this.handle_show_macro_document(params, window, cx);
+                                }
                             });
                         });
                     });
@@ -5431,7 +6121,7 @@ impl IdeApp {
         path: Option<&Path>,
         remote_source: Option<&str>,
         title: &str,
-        text: &str,
+        text: &input::Rope,
     ) {
         if let Ok(mut nav) = self.macro_nav.write() {
             nav.upsert_open_tab(
@@ -5503,59 +6193,67 @@ impl IdeApp {
         })
     }
 
-    fn go_to_macro_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((nav_id, path, remote_source, title, editor)) = self.active_tab().and_then(|t| {
-            if !t.is_sas() {
-                return None;
-            }
-            Some((
-                t.nav_id,
-                t.path.clone(),
-                t.remote_source.clone(),
-                t.title.clone(),
-                t.editor()?.clone(),
-            ))
-        }) else {
-            return;
-        };
-        let (text, offset) = {
-            let state = editor.read(cx);
-            (state.text().to_string(), state.cursor())
-        };
-        let Some(mref) = crate::macro_nav::extract_macro_ref_at(&text, offset, true) else {
-            self.status_detail = "光标处不是可导航的 SAS 宏调用".to_string();
-            cx.notify();
-            return;
-        };
-        self.sync_tab_macro_index(
-            nav_id,
-            path.as_deref(),
-            remote_source.as_deref(),
-            &title,
-            &text,
-        );
+    fn clear_macro_progress(&mut self) {
+        if self.status_detail.starts_with("正在读取远程宏 %") {
+            self.status_detail = "已取消过期的远程宏跳转".into();
+        }
+    }
+
+    fn cancel_macro_jump(&mut self) {
+        self.clear_macro_progress();
+        self.macro_fetch = None;
         self.macro_nav_seq = self.macro_nav_seq.wrapping_add(1);
-        let seq = self.macro_nav_seq;
+    }
+
+    fn begin_macro_jump(&mut self, cx: &App) -> Option<MacroJump> {
+        self.cancel_macro_jump();
+        let tab = self.active_tab().filter(|t| t.is_sas() && !t.detached_remote)?;
+        Some(MacroJump {
+            seq: self.macro_nav_seq,
+            nav_id: tab.nav_id,
+            cursor: tab.editor()?.read(cx).cursor(),
+            revision: self.macro_nav.read().ok()?.request_revision(tab.nav_id)?,
+        })
+    }
+
+    fn macro_jump_current(&self, jump: &MacroJump, cx: &App) -> bool {
+        self.macro_nav_seq == jump.seq && jump.revision.strong_count() != 0
+            && self.active_tab().is_some_and(|tab| tab.nav_id == jump.nav_id
+                && !tab.detached_remote && tab.editor().is_some_and(|e| e.read(cx).cursor() == jump.cursor))
+    }
+
+    fn go_to_macro_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(jump) = self.begin_macro_jump(cx) else { return };
+        let Some(tab) = self.active_tab() else { return };
+        let nav_id = jump.nav_id;
+        let path = tab.path.clone();
+        let Some(editor) = tab.editor() else { return };
+        let text = editor.read(cx).text().clone();
+        let offset = jump.cursor;
         let nav_state = self.macro_nav.clone();
-        let macro_name = mref.name;
-        let macro_lower = mref.name_lower;
+        let pending = jump.revision.clone();
         let task = cx.background_executor().spawn(async move {
-            crate::macro_nav::resolve_macro_definition(
-                &nav_state,
-                nav_id,
-                path.as_deref(),
-                &text,
-                &macro_lower,
-            )
+            if pending.strong_count() == 0 { return None; }
+            let source = text.to_string();
+            let mref = crate::macro_nav::extract_macro_ref_at(&source, offset, true)?;
+            let results = crate::macro_nav::resolve_macro_definition(
+                &nav_state, nav_id, path.as_deref(), &source, &mref.name_lower,
+            );
+            Some((mref.name, results))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let results = task.await;
+            let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.macro_nav_seq != seq {
+                if !this.macro_jump_current(&jump, cx) {
                     return;
                 }
+                let Some((macro_name, results)) = result else {
+                    this.status_detail = "光标处不是可导航的 SAS 宏调用".into();
+                    cx.notify();
+                    return;
+                };
                 if let Some(first) = results.first() {
-                    this.navigate_to_resolved_macro(&macro_name, first, window, cx);
+                    this.navigate_to_resolved_macro(jump, &macro_name, first, window, cx);
                 } else {
                     this.status_detail = format!("未找到宏 %{macro_name} 的定义");
                     cx.notify();
@@ -5567,78 +6265,24 @@ impl IdeApp {
 
     fn navigate_to_resolved_macro(
         &mut self,
+        jump: MacroJump,
         macro_name: &str,
         resolved: &crate::macro_nav::ResolvedMacro,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = resolved.target_selection_range();
-        let label = resolved.source_label.clone();
-        self.record_nav_back(cx);
-        match &resolved.target {
-            crate::macro_nav::ResolvedMacroTarget::Current => {
-                if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                    Self::select_lsp_range_in_editor(&editor, range, window, cx);
-                    self.status_detail = format!("已跳转到宏 %{macro_name} 定义（当前文件）");
-                    cx.notify();
-                }
-            }
-            crate::macro_nav::ResolvedMacroTarget::OpenTab { nav_id, .. } => {
-                if let Some((gid, ti)) = self.find_tab_by_nav_id(*nav_id) {
-                    self.activate_tab(gid, ti, window, cx);
-                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                        Self::select_lsp_range_in_editor(&editor, range, window, cx);
-                    }
-                    self.status_detail = format!("已跳转到宏 %{macro_name} 定义（{label}）");
-                    cx.notify();
-                }
-            }
-            crate::macro_nav::ResolvedMacroTarget::LocalFile(path) => {
-                let target_path = path.clone();
-                let name = macro_name.to_string();
-                let action = Box::new(
-                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                        if let Some(editor) = this.active_tab().and_then(Tab::editor).cloned() {
-                            Self::select_lsp_range_in_editor(&editor, range, window, cx);
-                        }
-                        this.status_detail = format!("已跳转到宏 %{name} 定义（{label}）");
-                        cx.notify();
-                    },
-                );
-                self.open_paths_with(&[target_path], None, None, Some(action), window, cx);
-            }
-            crate::macro_nav::ResolvedMacroTarget::RemoteFile {
-                macro_name: remote_macro,
-                remote_path,
-            } => {
-                if let Some((gid, ti)) = self.find_tab_by_remote_source(remote_path) {
-                    self.activate_tab(gid, ti, window, cx);
-                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                        let source = editor.read(cx).text().to_string();
-                        let sel = crate::macro_nav::find_macro_definitions(&source)
-                            .into_iter()
-                            .find(|d| d.name_lower.eq_ignore_ascii_case(remote_macro))
-                            .map_or(range, |d| d.selection_range());
-                        Self::select_lsp_range_in_editor(&editor, sel, window, cx);
-                    }
-                    self.status_detail = format!("已跳转到远程宏 %{macro_name}（{remote_path}）");
-                    cx.notify();
-                    return;
-                }
-                self.macro_fetch_seq = self.macro_fetch_seq.wrapping_add(1);
-                let seq = self.macro_fetch_seq;
-                self.status_detail = format!("正在读取远程宏 %{macro_name} 源文件…");
-                if let Err(e) = self.engine.fetch_remote_macro_source(
-                    seq,
-                    remote_macro.clone(),
-                    remote_path.clone(),
-                ) {
-                    self.status_detail = e.clone();
-                    self.push_error(e);
-                }
-                cx.notify();
-            }
-        }
+        use crate::macro_nav::{NavUriTarget, ResolvedMacroTarget};
+        let target = match &resolved.target {
+            ResolvedMacroTarget::Current => NavUriTarget::Current,
+            ResolvedMacroTarget::OpenTab { nav_id, .. } => NavUriTarget::OpenTab(*nav_id),
+            ResolvedMacroTarget::LocalFile(p) => NavUriTarget::LocalFile(p.clone()),
+            ResolvedMacroTarget::RemoteFile { macro_name, remote_path } => NavUriTarget::RemoteFile {
+                macro_name: macro_name.clone(), remote_path: remote_path.clone(),
+            },
+        };
+        let message = format!("已跳转到宏 %{macro_name} 定义（{}）", resolved.source_label);
+        self.navigate_macro_target(jump, target, range, message, window, cx);
     }
 
     fn handle_show_macro_document(
@@ -5650,109 +6294,82 @@ impl IdeApp {
         let Some(target) = crate::macro_nav::parse_nav_uri(&params.uri) else {
             return;
         };
-        let range = params.selection.unwrap_or_else(|| {
-            lsp_types::Range::new(lsp_types::Position::new(0, 0), lsp_types::Position::new(0, 0))
-        });
-        self.record_nav_back(cx);
-        match target {
-            crate::macro_nav::NavUriTarget::Current => {
-                if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                    Self::select_lsp_range_in_editor(&editor, range, window, cx);
-                    self.status_detail = "已跳转到宏定义（当前文件）".to_string();
-                    cx.notify();
-                }
-            }
-            crate::macro_nav::NavUriTarget::OpenTab(nav_id) => {
-                if let Some((gid, ti)) = self.find_tab_by_nav_id(nav_id) {
-                    self.activate_tab(gid, ti, window, cx);
-                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                        Self::select_lsp_range_in_editor(&editor, range, window, cx);
-                    }
-                    self.status_detail = "已跳转到宏定义".to_string();
-                    cx.notify();
-                }
-            }
-            crate::macro_nav::NavUriTarget::LocalFile(path) => {
-                let display = path.display().to_string();
-                let action = Box::new(
-                    move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                        if let Some(editor) = this.active_tab().and_then(Tab::editor).cloned() {
-                            Self::select_lsp_range_in_editor(&editor, range, window, cx);
-                        }
-                        this.status_detail = format!("已跳转到宏定义（{display}）");
-                        cx.notify();
-                    },
-                );
-                self.open_paths_with(&[path], None, None, Some(action), window, cx);
-            }
-            crate::macro_nav::NavUriTarget::RemoteFile {
-                macro_name,
-                remote_path,
-            } => {
-                if let Some((gid, ti)) = self.find_tab_by_remote_source(&remote_path) {
-                    self.activate_tab(gid, ti, window, cx);
-                    if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                        let source = editor.read(cx).text().to_string();
-                        let sel = crate::macro_nav::find_macro_definitions(&source)
-                            .into_iter()
-                            .find(|d| d.name_lower.eq_ignore_ascii_case(&macro_name))
-                            .map_or(range, |d| d.selection_range());
-                        Self::select_lsp_range_in_editor(&editor, sel, window, cx);
-                    }
-                    self.status_detail = format!("已跳转到远程宏 %{macro_name}（{remote_path}）");
-                    cx.notify();
-                    return;
-                }
-                self.macro_fetch_seq = self.macro_fetch_seq.wrapping_add(1);
-                let seq = self.macro_fetch_seq;
-                self.status_detail = format!("正在读取远程宏 %{macro_name} 源文件…");
-                if let Err(e) = self.engine.fetch_remote_macro_source(
-                    seq,
-                    macro_name,
-                    remote_path,
-                ) {
-                    self.status_detail = e.clone();
-                    self.push_error(e);
-                }
-                cx.notify();
-            }
-        }
+        let Some(jump) = self.begin_macro_jump(cx) else { return };
+        self.navigate_macro_target(jump, target, params.selection.unwrap_or_default(), "已跳转到宏定义".into(), window, cx);
     }
 
-    fn open_or_reuse_remote_macro_tab(
+    fn navigate_macro_target(
         &mut self,
-        macro_name: &str,
-        remote_path: String,
-        source: String,
+        jump: MacroJump,
+        target: crate::macro_nav::NavUriTarget,
+        range: lsp_types::Range,
+        message: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sel = crate::macro_nav::find_macro_definitions(&source)
-            .into_iter()
-            .find(|d| d.name_lower.eq_ignore_ascii_case(macro_name))
-            .map_or_else(
-                || lsp_types::Range::new(lsp_types::Position::new(0, 0), lsp_types::Position::new(0, 0)),
-                |d| d.selection_range(),
-            );
-        if let Some((gid, ti)) = self.find_tab_by_remote_source(&remote_path) {
-            self.activate_tab(gid, ti, window, cx);
-            if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
-                editor.update(cx, |state, cx| {
-                    state.set_value(source.clone(), window, cx);
-                });
-                Self::select_lsp_range_in_editor(&editor, sel, window, cx);
+        use crate::macro_nav::NavUriTarget;
+        match target {
+            NavUriTarget::Current => self.record_nav_back(cx),
+            NavUriTarget::OpenTab(nav_id) => {
+                let Some((gid, ti)) = self.find_tab_by_nav_id(nav_id) else { return };
+                if !self.macro_nav.read().is_ok_and(|nav| nav.request_revision(nav_id).is_some()) { return; }
+                self.record_nav_back(cx);
+                self.activate_tab(gid, ti, window, cx);
             }
-            self.status_detail = format!("已跳转到远程宏 %{macro_name}（{remote_path}）");
-            cx.notify();
-            return;
+            NavUriTarget::LocalFile(path) => {
+                let action = Box::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    if let Some(editor) = this.active_tab().and_then(Tab::editor).cloned() {
+                        Self::select_lsp_range_in_editor(&editor, range, window, cx);
+                        this.status_detail = message;
+                        cx.notify();
+                    }
+                });
+                self.open_paths_internal(&[path], None, None, Some(action), Some(OpenGuard::Macro(jump)), true, false, window, cx);
+                return;
+            }
+            NavUriTarget::RemoteFile { macro_name, remote_path } => {
+                // 已打开的远端文件由编辑器索引解析为 OpenTab；旧链接不能覆盖当前草稿。
+                if self.find_tab_by_remote_source(&remote_path).is_some()
+                    || !self.macro_nav.read().is_ok_and(|nav| nav.has_remote_file(&macro_name, &remote_path))
+                {
+                    self.status_detail = "宏源文件已变化，请重新跳转".into();
+                } else {
+                    self.status_detail = format!("正在读取远程宏 %{macro_name} 源文件…");
+                    match self.engine.fetch_remote_macro_source(jump.seq, macro_name, remote_path) {
+                        Ok(()) => self.macro_fetch = Some(jump),
+                        Err(e) => {
+                            self.status_detail = e.clone();
+                            self.push_error(e);
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
         }
+        if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
+            Self::select_lsp_range_in_editor(&editor, range, window, cx);
+            self.status_detail = message;
+            cx.notify();
+        }
+    }
+
+    fn open_remote_macro_tab(
+        &mut self,
+        remote_path: String,
+        source: String,
+        sel: lsp_types::Range,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_tab_by_remote_source(&remote_path).is_some() { return; }
         let file_name = remote_path
             .rsplit(['\\', '/'])
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or(&remote_path);
         let title = format!("{file_name} [远程]");
-        self.push_tab_with_remote(None, Some(remote_path.clone()), title, &source, None, window, cx);
+        self.push_tab_with_remote_focus(None, Some(remote_path.clone()), title, source, None, None, true, window, cx);
         if let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() {
             Self::select_lsp_range_in_editor(&editor, sel, window, cx);
         }
@@ -5761,6 +6378,7 @@ impl IdeApp {
     }
 
     fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_macro_jump();
         let Some(loc) = self.nav_back_stack.pop() else {
             return;
         };
@@ -5823,7 +6441,17 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.push_tab_with_remote_focus(path, remote_source, title, text, target, true, window, cx);
+        self.push_tab_with_remote_focus(
+            path,
+            remote_source,
+            title,
+            text.to_owned(),
+            None,
+            target,
+            true,
+            window,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5832,7 +6460,8 @@ impl IdeApp {
         path: Option<PathBuf>,
         remote_source: Option<String>,
         title: String,
-        text: &str,
+        text: String,
+        disk_stamp: Option<FileDiskStamp>,
         target: Option<TabDropTarget>,
         focus_editor: bool,
         window: &mut Window,
@@ -5842,13 +6471,21 @@ impl IdeApp {
         let nav_path = Arc::new(std::sync::RwLock::new(path.clone()));
         let is_sas = path.as_deref().is_none_or(is_sas_path);
         let editor = self.new_editor(text, is_sas, nav_id, nav_path.clone(), window, cx);
+        let bracket_marks = editor.update(cx, |state, cx| BracketMatchMarks {
+            fill: state.create_range_decorations_collection(Vec::new(), cx),
+            frame: state.create_range_decorations_collection(Vec::new(), cx),
+            last_source: None,
+            last_selection: None,
+            last_is_sas: false,
+            matched: None,
+        });
         if is_sas {
             self.sync_tab_macro_index(
                 nav_id,
                 path.as_deref(),
                 remote_source.as_deref(),
                 &title,
-                text,
+                editor.read(cx).text(),
             );
         }
         let sub = cx.subscribe(
@@ -5858,9 +6495,6 @@ impl IdeApp {
                   event: &InputEvent,
                   cx: &mut Context<IdeApp>| {
                 if matches!(event, InputEvent::Change) {
-                    if this.find.target == Some(FindTarget::Editor(entity.entity_id())) {
-                        this.refresh_find(false, cx);
-                    }
                     let sync_info = this
                         .groups
                         .iter_mut()
@@ -5871,11 +6505,12 @@ impl IdeApp {
                                 .unwrap_or(false)
                         })
                         .map(|tab| {
+                            tab.edit_revision = tab.edit_revision.wrapping_add(1);
                             let became_dirty = !tab.dirty;
                             if became_dirty {
                                 tab.dirty = true;
                             }
-                            let macro_sync = tab.is_sas().then(|| {
+                            let macro_sync = (tab.is_sas() && !tab.detached_remote).then(|| {
                                 (
                                     tab.nav_id,
                                     tab.path.clone(),
@@ -5885,10 +6520,13 @@ impl IdeApp {
                             });
                             (became_dirty, macro_sync)
                         });
+                    if this.find.target == Some(FindTarget::Editor(entity.entity_id())) {
+                        this.refresh_find(false, cx);
+                    }
+                    this.sync_editor_bracket_marks(entity.entity_id(), cx);
                     if let Some((became_dirty, macro_sync)) = sync_info {
                         if let Some((nid, p, rs, title)) = macro_sync {
-                            let text = entity.read(cx).text().to_string();
-                            this.sync_tab_macro_index(nid, p.as_deref(), rs.as_deref(), &title, &text);
+                            this.sync_tab_macro_index(nid, p.as_deref(), rs.as_deref(), &title, entity.read(cx).text());
                         }
                         if became_dirty {
                             cx.notify();
@@ -5903,6 +6541,7 @@ impl IdeApp {
                 if this.find.target == Some(FindTarget::Editor(editor.entity_id()))
                     && this.find.track_selection(editor.read(cx).selected_range())
                 {
+                    this.paint_find_selection_mark(cx);
                     cx.notify();
                 }
                 let pos = editor.read(cx).cursor_position();
@@ -5930,6 +6569,7 @@ impl IdeApp {
                         cx.notify();
                     }
                 }
+                this.sync_tab_bracket_marks(gi, ti, cx);
             },
         );
         let tab = Tab {
@@ -5939,9 +6579,15 @@ impl IdeApp {
             path,
             title,
             dirty: false,
+            edit_revision: 0,
+            detached_remote: false,
+            disk_stamp,
+            external_change: None,
+            ignored_external_stamp: None,
             content: TabContent::Editor(editor.clone()),
             cursor_line: 1,
             cursor_col: 1,
+            bracket_marks: Some(bracket_marks),
             _sub: Some(sub),
             _cursor_sub: Some(cursor_sub),
         };
@@ -5960,7 +6606,8 @@ impl IdeApp {
             group.active_tab = index.unwrap_or(end).min(end);
             group.tabs.insert(group.active_tab, tab);
         }
-        self.sync_output_scope_to_active_tab();
+        self.sync_editor_bracket_marks(editor.entity_id(), cx);
+        self.sync_output_scope_to_active_tab(cx);
         if focus_editor {
             editor.update(cx, |state, cx| state.focus(window, cx));
         }
@@ -6031,7 +6678,7 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_paths_internal(paths, target, fallback_text, after_open, true, false, window, cx);
+        self.open_paths_internal(paths, target, fallback_text, after_open, None, true, false, window, cx);
     }
 
     fn open_explorer_file(
@@ -6044,6 +6691,7 @@ impl IdeApp {
     ) {
         self.open_paths_internal(
             &[path],
+            None,
             None,
             None,
             None,
@@ -6061,6 +6709,7 @@ impl IdeApp {
         target: Option<TabDropTarget>,
         fallback_text: Option<&'static str>,
         after_open: Option<Box<dyn FnOnce(&mut Self, &mut Window, &mut Context<Self>)>>,
+        guard: Option<OpenGuard>,
         focus_editor: bool,
         fallback_to_default_app: bool,
         window: &mut Window,
@@ -6074,6 +6723,8 @@ impl IdeApp {
         }
         let paths = paths.to_vec();
         let workspace = self.workspace_dir.clone();
+        let epoch = self.workspace_epoch;
+        let next_id = self.next_id;
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut target = target;
@@ -6087,16 +6738,28 @@ impl IdeApp {
                         if path.is_dir() {
                             return (path, Err(OpenPathLoadError::Directory));
                         }
-                        match read_editor_text_checked(&path) {
-                            Ok(text) => (path, Ok(text)),
+                        match read_editor_text_with_stamp(&path) {
+                            Ok((text, stamp)) => (path, Ok((text, stamp))),
                             Err(err) => (path, Err(err)),
                         }
                     })
                     .await;
                 let (path, result) = loaded;
                 let continue_open = this.update_in(cx, |this, window, cx| {
-                    if this.workspace_dir != workspace {
+                    if this.workspace_epoch != epoch || this.workspace_dir != workspace
+                        || (fallback_text.is_some() && this.next_id != next_id)
+                    {
                         return false;
+                    }
+                    // 先校验再激活标签；打开后才检查会短暂显示另一轮的日志。
+                    match &guard {
+                        Some(OpenGuard::Macro(jump)) if !this.macro_jump_current(jump, cx) => return false,
+                        Some(OpenGuard::BatchLog(key)) if !this.batch_log_available(*key, &path) => {
+                            this.status_detail = "打开期间运行日志已变化，请重新选择".into();
+                            cx.notify();
+                            return false;
+                        }
+                        _ => {}
                     }
                     let key = path_key(&path.to_string_lossy());
                     if let Some((gid, ti)) = this.groups.iter().find_map(|g| {
@@ -6109,6 +6772,7 @@ impl IdeApp {
                             })
                             .map(|ti| (g.id, ti))
                     }) {
+                        if matches!(guard, Some(OpenGuard::Macro(_))) { this.record_nav_back(cx); }
                         this.activate_tab_with_focus(gid, ti, focus_editor, window, cx);
                         if let Some(action) = after_open.take() {
                             action(this, window, cx);
@@ -6136,13 +6800,15 @@ impl IdeApp {
                             this.push_error(format!("无法读取 {}: {error}", path.display()));
                             cx.notify();
                         }
-                        Ok(text) => {
+                        Ok((text, stamp)) => {
+                            if matches!(guard, Some(OpenGuard::Macro(_))) { this.record_nav_back(cx); }
                             let title = file_title(&path);
                             this.push_tab_with_remote_focus(
                                 Some(path),
                                 None,
                                 title,
-                                &text,
+                                text,
+                                Some(stamp),
                                 target,
                                 focus_editor,
                                 window,
@@ -6172,7 +6838,9 @@ impl IdeApp {
             }
             if let Some(sample) = fallback_text {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if this.workspace_dir == workspace && this.active_tab().is_none() {
+                    if this.workspace_epoch == epoch && this.workspace_dir == workspace
+                        && this.next_id == next_id && this.active_tab().is_none()
+                    {
                         this.new_untitled(Some(sample), window, cx);
                     }
                 });
@@ -6281,146 +6949,304 @@ impl IdeApp {
     }
 
     fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.replacing {
+        if self.search.replacing || self.confirming_unsaved || self.deleting_files() {
             return;
         }
-        let Some(group) = self.active_group() else {
+        let Some(nav_id) = self.active_tab().map(|t| t.nav_id) else { return };
+        if let Some(saving) = self.saving_tabs.get_mut(&nav_id) {
+            // 合并重复 Ctrl+S，前一次完成后再取最新文本和磁盘基线。
+            saving.repeat = true;
             return;
-        };
-        let Some(tab) = group.tabs.get(group.active_tab) else {
-            return;
-        };
-        let Some(editor) = tab.editor() else {
-            return;
-        };
-        let text = editor.read(cx).value().to_string();
-        let existing = tab.path.clone();
-        let dir = self.workspace_dir.clone();
-        let default_name = tab.title.clone();
-        let gid = group.id;
-        let idx = group.active_tab;
-
-        let Some(existing) = existing else {
-            cx.spawn_in(window, async move |this, cx| {
-                let Some(file) = rfd::AsyncFileDialog::new()
-                    .add_filter("SAS 程序", &["sas"])
-                    .set_directory(&dir)
-                    .set_file_name(default_name)
-                    .save_file()
-                    .await
-                else {
-                    return;
-                };
-                let mut path = file.path().to_path_buf();
-                if path.extension().is_none() {
-                    path.set_extension("sas");
-                }
-                let _ = this.update_in(cx, |this, _window, cx| {
-                    this.finish_save(path, text, gid, idx, cx);
-                });
-            })
-            .detach();
-            return;
-        };
-        self.finish_save(existing, text, gid, idx, cx);
+        }
+        self.save_tab(nav_id, window, cx).detach();
     }
 
-    fn finish_save(
+    fn save_tab(&mut self, nav_id: u64, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(tab) = self.groups.iter().flat_map(|g| &g.tabs).find(|t| t.nav_id == nav_id) else {
+            return Task::ready(false);
+        };
+        let Some(editor) = tab.editor() else { return Task::ready(false) };
+        let text = editor.read(cx).text().clone();
+        self.save_snapshot(nav_id, tab.path.clone(), text, window, cx)
+    }
+
+    fn save_snapshot(
         &mut self,
-        path: PathBuf,
-        text: String,
-        gid: u64,
-        idx: usize,
+        nav_id: u64,
+        mut destination: Option<PathBuf>,
+        text: input::Rope,
+        window: &mut Window,
         cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let Some(tab) = self.groups.iter().flat_map(|g| &g.tabs).find(|t| t.nav_id == nav_id) else {
+            return Task::ready(false);
+        };
+        if self.search.replacing || self.explorer_paths_busy || self.deleting_files()
+            || self.saving_tabs.contains_key(&nav_id)
+            || tab.external_change.as_ref().is_some_and(|c| c.syncing)
+        {
+            self.status_detail = "文件操作尚未完成，请稍后再保存".into();
+            cx.notify();
+            return Task::ready(false);
+        }
+        let original = tab.path.clone();
+        // 编码属于编辑器快照。冲突确认只更新目标校验基线，不采用外部文件的编码。
+        let encoding = source_encoding(tab.disk_stamp.as_ref());
+        let mut expected = tab.disk_stamp.clone();
+        let title = tab.title.clone();
+        let dir = self.workspace_dir.clone();
+        let settings_path = self.settings_path.clone();
+        self.saving_tabs.insert(nav_id, SavingTab::default());
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = loop {
+                let path = match destination.take() {
+                    Some(path) => path,
+                    None => {
+                        let Some(path) = choose_save_path(&dir, &title).await else { break None };
+                        expected = None;
+                        path
+                    }
+                };
+                let key = path_key(&path.to_string_lossy());
+                let allowed = this.update_in(cx, |this, _, cx| {
+                    let valid = this.groups.iter().flat_map(|g| &g.tabs)
+                        .any(|t| t.nav_id == nav_id && t.path == original);
+                    if !valid || this.search.replacing { return false; }
+                    if this.saving_tabs.iter().any(|(&id, s)| id != nav_id && s.path_key.as_ref() == Some(&key))
+                        || this.groups.iter().flat_map(|g| &g.tabs).any(|t| t.nav_id != nav_id
+                            && t.is_editor() && t.path.as_ref().is_some_and(|p| path_key(&p.to_string_lossy()) == key))
+                    {
+                        this.push_error("该文件已在其他标签打开或正在保存，请选择其他路径".into());
+                        cx.notify();
+                        return false;
+                    }
+                    let Some(state) = this.saving_tabs.get_mut(&nav_id) else { return false };
+                    state.path_key = Some(key);
+                    true
+                }).unwrap_or(false);
+                if !allowed { break None; }
+                let output = path.clone();
+                let snapshot = text.clone();
+                let base = expected.take();
+                let workspace = dir.clone();
+                let settings = settings_path.clone();
+                let result = executor.spawn(async move {
+                    let snapshot = snapshot.to_string();
+                    let _lock = crate::projects::guard_config_edit(&output, &settings, &snapshot)
+                        .map_err(std::io::Error::other)?;
+                    let stamp = write_editor_checked(&output, &snapshot, encoding, base.as_ref())?;
+                    Ok::<_, SaveError>((workspace_file_path(&workspace, output), stamp))
+                }).await;
+                match result {
+                    Ok((normalized, stamp)) => break Some((path, normalized, stamp)),
+                    Err(SaveError::Io(err)) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.push_error(format!("保存 {} 失败: {err}", path.display()));
+                            cx.notify();
+                        });
+                        break None;
+                    }
+                    Err(SaveError::Conflict(current)) => {
+                        let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                            window.prompt(PromptLevel::Warning, "磁盘文件已变化，是否保留本地编辑？",
+                                Some(&path.to_string_lossy()), &[
+                                    PromptButton::Ok("另存为".into()),
+                                    PromptButton::Other(if current.is_some() { "覆盖磁盘文件" } else { "重新创建" }.into()),
+                                    PromptButton::Cancel("取消".into()),
+                                ], cx)
+                        }) else { break None };
+                        match answer.await {
+                            Ok(0) => continue,
+                            Ok(1) => {
+                                // 用户只授权覆盖刚确认的版本；再次变动时重新询问。
+                                destination = Some(path);
+                                expected = current;
+                            }
+                            _ => break None,
+                        }
+                    }
+                }
+            };
+            let follow_up = this.update_in(cx, |this, window, cx| {
+                let repeat = this.saving_tabs.remove(&nav_id).is_some_and(|s| s.repeat);
+                cx.notify();
+                let Some((path, normalized, stamp)) = saved else { return Task::ready(false) };
+                let Some(tab) = this.groups.iter_mut().flat_map(|g| &mut g.tabs)
+                    .find(|t| t.nav_id == nav_id && t.path == original) else { return Task::ready(false) };
+                let old_scope = tab_output_scope(tab);
+                let was_sas = tab.is_sas();
+                let unchanged = tab.editor().is_some_and(|e| e.read(cx).text() == &text);
+                tab.dirty = !unchanged;
+                tab.path = Some(normalized.clone());
+                tab.remote_source = None;
+                tab.detached_remote = false;
+                tab.title = file_title(&path);
+                tab.disk_stamp = Some(stamp);
+                tab.external_change = None;
+                tab.ignored_external_stamp = None;
+                if let Ok(mut np) = tab.nav_path.write() { *np = Some(normalized.clone()); }
+                let new_scope = tab_output_scope(tab);
+                if let Some(ProgramScope::Untitled(eid)) = &old_scope
+                    && let Some(issue) = this.untitled_run_issues.remove(eid)
+                    && tab.is_sas()
+                {
+                    this.run_issues.insert(normalized.clone(), issue);
+                }
+                if let Ok(mut nav) = this.macro_nav.write() {
+                    if tab.is_sas() && let Some(editor) = tab.editor() {
+                        nav.invalidate_file(&normalized);
+                        nav.upsert_open_tab(nav_id, Some(normalized), None, tab.title.clone(), editor.read(cx).text());
+                    } else {
+                        nav.remove_open_tab(nav_id);
+                    }
+                }
+                let bracket_sync = (was_sas != tab.is_sas())
+                    .then(|| tab.editor().map(Entity::entity_id))
+                    .flatten();
+                if was_sas != tab.is_sas() && tab.editor().is_some_and(|e|
+                    this.find.target == Some(FindTarget::Editor(e.entity_id())))
+                {
+                    this.refresh_find(false, cx);
+                }
+                if let Some(id) = bracket_sync {
+                    this.sync_editor_bracket_marks(id, cx);
+                }
+                if let (Some(old), Some(new)) = (old_scope, new_scope) {
+                    this.migrate_output_scope(&old, &new);
+                }
+                if original.as_ref() != Some(&path) { this.refresh_files(cx); }
+                this.status_detail = format!("已保存 {}", path.display());
+                this.maybe_reload_config_after_save(&path, cx);
+                if repeat && !unchanged { this.save_tab(nav_id, window, cx) } else { Task::ready(unchanged) }
+            });
+            match follow_up {
+                Ok(task) => task.await,
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn deleting_files(&self) -> bool {
+        self.explorer_delete_modal.as_ref().is_some_and(|m| m.busy)
+    }
+
+    fn file_operation_busy(&self) -> bool {
+        self.search.replacing || self.deleting_files() || self.explorer_paths_busy || !self.saving_tabs.is_empty()
+            || self.groups.iter().flat_map(|g| &g.tabs)
+                .any(|t| t.external_change.as_ref().is_some_and(|c| c.syncing))
+    }
+
+    // target 为 None 时保护整个窗口。只记录版本，不复制所有编辑器的文本。
+    fn confirm_unsaved(
+        &mut self,
+        target: Option<u64>,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        proceed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if self.search.replacing {
-            self.push_error("正在替换，请稍后再保存".into());
+        if self.confirming_unsaved { return; }
+        if self.file_operation_busy() {
+            self.status_detail = format!("文件操作尚未完成，请稍后再{action}");
             cx.notify();
             return;
         }
-        let is_new_tab = self
-            .groups
-            .iter()
-            .find(|g| g.id == gid)
-            .and_then(|g| g.tabs.get(idx))
-            .is_some_and(|tab| tab.path.is_none());
-        let workspace_dir = self.workspace_dir.clone();
-        let saved_text = text.clone();
-        let save_path = path.clone();
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let result = executor
-                .spawn(async move {
-                    let bytes = editor_save_bytes(&save_path, &saved_text, is_new_tab);
-                    let write = std::fs::write(&save_path, bytes);
-                    let normalized = if write.is_ok() && is_new_tab {
-                        workspace_file_path(&workspace_dir, save_path.clone())
-                    } else {
-                        save_path.clone()
-                    };
-                    (save_path, normalized, write)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let (path, normalized, write) = result;
-                match write {
-                    Ok(()) => {
-                        let mut migrated = None;
-                        if let Some(tab) = this
-                            .groups
-                            .iter_mut()
-                            .find(|g| g.id == gid)
-                            .and_then(|g| g.tabs.get_mut(idx))
+        let dirty: Vec<_> = self.groups.iter().flat_map(|g| &g.tabs)
+            .filter(|t| t.dirty && target.is_none_or(|id| id == t.nav_id))
+            .collect();
+        if dirty.is_empty() {
+            proceed(self, window, cx);
+            return;
+        }
+        let versions: Vec<_> = dirty.iter().map(|t| (t.nav_id, t.edit_revision)).collect();
+        let names = dirty.iter().take(6).map(|t| t.path.as_ref()
+            .map(|p| p.display().to_string()).unwrap_or_else(|| t.title.clone()))
+            .collect::<Vec<_>>().join("\n");
+        let detail = if dirty.len() > 6 { format!("{names}\n…共 {} 个文件", dirty.len()) } else { names };
+        let save = if dirty.len() == 1 { "保存" } else { "全部保存" };
+        self.confirming_unsaved = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("{action}前是否保存修改？"),
+            Some(&detail),
+            &[
+                PromptButton::Ok(save.into()),
+                PromptButton::Other("不保存".into()),
+                PromptButton::Cancel("取消".into()),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let save = matches!(answer, Ok(0));
+            let mut approved = matches!(answer, Ok(0 | 1));
+            if save {
+                for &(id, revision) in &versions {
+                    let task = this.update_in(cx, |this, window, cx| {
+                        if !this.groups.iter().flat_map(|g| &g.tabs)
+                            .any(|t| t.nav_id == id && t.edit_revision == revision)
                         {
-                            let old_scope = tab_output_scope(tab);
-                            // 保存期间继续输入时保留脏标记，不把新内容误标为已保存。
-                            let unchanged = tab
-                                .editor()
-                                .map_or(true, |editor| editor.read(cx).value().as_str() == text);
-                            tab.dirty = !unchanged;
-                            tab.path = Some(normalized.clone());
-                            tab.title = file_title(&path);
-                            if let Ok(mut np) = tab.nav_path.write() {
-                                *np = Some(normalized.clone());
-                            }
-                            let new_scope = tab_output_scope(tab);
-                            if let (Some(old), Some(new)) = (old_scope, new_scope) {
-                                migrated = Some((old, new));
-                            }
-                            if tab.is_sas() {
-                                let cur_text = tab
-                                    .editor()
-                                    .map(|e| e.read(cx).text().to_string())
-                                    .unwrap_or_default();
-                                if let Ok(mut nav) = this.macro_nav.write() {
-                                    nav.invalidate_file(&normalized);
-                                    nav.upsert_open_tab(
-                                        tab.nav_id,
-                                        Some(normalized),
-                                        tab.remote_source.clone(),
-                                        tab.title.clone(),
-                                        &cur_text,
-                                    );
-                                }
-                            }
+                            return Task::ready(false);
                         }
-                        if let Some((old, new)) = migrated {
-                            this.migrate_output_scope(&old, &new);
-                        }
-                        if is_new_tab {
-                            this.refresh_files(cx);
-                        }
-                        this.status_detail = format!("已保存 {}", path.display());
-                        this.maybe_reload_config_after_save(&path, cx);
-                    }
-                    Err(e) => {
-                        this.push_error(format!("保存失败: {e}"));
+                        this.save_tab(id, window, cx)
+                    });
+                    let Ok(task) = task else { return };
+                    if !task.await {
+                        approved = false;
+                        break;
                     }
                 }
-                cx.notify();
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.confirming_unsaved = false;
+                if !approved || this.file_operation_busy() { return; }
+                // 保存期间可能又改了已保存的文件；放弃也只针对提示时的版本。
+                if this.groups.iter().flat_map(|g| &g.tabs).any(|t| {
+                    t.dirty && target.is_none_or(|id| id == t.nav_id)
+                        && (save || !versions.contains(&(t.nav_id, t.edit_revision)))
+                }) {
+                    this.status_detail = "确认期间有新的编辑，操作已取消".into();
+                    cx.notify();
+                    return;
+                }
+                proceed(this, window, cx);
             });
-        })
-        .detach();
+        }).detach();
+    }
+
+    fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_unsaved(None, "关闭窗口", window, cx, |this, window, cx| {
+            this.finish_exit(None, window, cx);
+        });
+    }
+
+    fn finish_exit(&mut self, update: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wait) = self.workspace_saving.clone() else {
+            if let Some(path) = update {
+                self.apply_confirmed_update(path, cx);
+            } else {
+                window.remove_window();
+            }
+            return;
+        };
+        let approved: HashSet<_> = self.groups.iter().flat_map(|g| &g.tabs)
+            .filter(|t| t.dirty).map(|t| (t.nav_id, t.edit_revision)).collect();
+        self.confirming_unsaved = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let _ = wait.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.confirming_unsaved = false;
+                if this.file_operation_busy() || this.groups.iter().flat_map(|g| &g.tabs)
+                    .any(|t| t.dirty && !approved.contains(&(t.nav_id, t.edit_revision)))
+                {
+                    this.status_detail = "等待保存期间文件有变化，已取消退出".into();
+                    cx.notify();
+                    return;
+                }
+                this.finish_exit(update, window, cx);
+            });
+        }).detach();
     }
 
     fn close_tab(
@@ -6430,14 +7256,21 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(gi) = self.group_index(group_id) else {
-            return;
-        };
-        if self.search.replacing || idx >= self.groups[gi].tabs.len() {
-            return;
-        }
-        let closed_nav_id = self.groups[gi].tabs[idx].nav_id;
+        let Some(gi) = self.group_index(group_id) else { return };
+        let Some(tab) = self.groups[gi].tabs.get(idx) else { return };
+        let id = tab.nav_id;
+        self.confirm_unsaved(Some(id), "关闭标签", window, cx, move |this, window, cx| {
+            this.close_confirmed_tab(id, window, cx);
+        });
+    }
+
+    fn close_confirmed_tab(&mut self, closed_nav_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((group_id, idx)) = self.find_tab_by_nav_id(closed_nav_id) else { return };
+        let Some(gi) = self.group_index(group_id) else { return };
         let closed_scope = tab_output_scope(&self.groups[gi].tabs[idx]);
+        if let TabContent::Diff(view) = &self.groups[gi].tabs[idx].content {
+            view.update(cx, |v, cx| v.reset_for_new_workspace(cx));
+        }
         self.groups[gi].tabs.remove(idx);
         if let Ok(mut nav) = self.macro_nav.write() {
             nav.remove_open_tab(closed_nav_id);
@@ -6459,6 +7292,7 @@ impl IdeApp {
             let in_flight = self.active_running_scope.as_ref() == Some(&scope)
                 || self.submitted_scopes.contains(&scope);
             if !in_flight {
+                self.untitled_run_issues.remove(&eid);
                 if self.active_output_scope == scope {
                     let _ = self.take_live_output();
                     self.active_output_scope = ProgramScope::Global;
@@ -6467,9 +7301,301 @@ impl IdeApp {
                 }
             }
         }
-        self.sync_output_scope_to_active_tab();
+        self.sync_output_scope_to_active_tab(cx);
         self.focus_active_editor(window, cx);
+        self.check_visible_tabs_external_changes(window, cx);
         cx.notify();
+    }
+
+    fn spawn_external_change_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| loop {
+            executor.timer(std::time::Duration::from_millis(1500)).await;
+            let ok = this.update_in(cx, |this, window, cx| {
+                if window.is_window_active() {
+                    this.check_visible_tabs_external_changes(window, cx);
+                }
+            });
+            if ok.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn check_visible_tabs_external_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.replacing {
+            return;
+        }
+        if self.external_check_in_flight {
+            self.pending_external_recheck = true;
+            return;
+        }
+        let mut targets: Vec<(u64, PathBuf, FileDiskStamp)> = Vec::new();
+        for group in &self.groups {
+            let Some(tab) = group.tabs.get(group.active_tab) else {
+                continue;
+            };
+            if !tab.is_editor()
+                || self.saving_tabs.contains_key(&tab.nav_id)
+                || tab.external_change.as_ref().is_some_and(|c| c.syncing)
+            {
+                continue;
+            }
+            let (Some(path), Some(disk_stamp)) = (tab.path.clone(), tab.disk_stamp.clone()) else {
+                continue;
+            };
+            let latest_seen = tab
+                .external_change
+                .as_ref()
+                .map(|c| c.stamp.clone())
+                .or_else(|| tab.ignored_external_stamp.clone())
+                .unwrap_or(disk_stamp);
+            targets.push((tab.nav_id, path, latest_seen));
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.external_check_in_flight = true;
+        self.pending_external_recheck = false;
+        self.external_check_seq = self.external_check_seq.wrapping_add(1);
+        let seq = self.external_check_seq;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let updates = executor
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for (nav_id, path, latest_seen) in targets {
+                        if let Some(stamp) = probe_disk_stamp(&path, &latest_seen) {
+                            out.push((nav_id, path, stamp));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.external_check_seq != seq {
+                    return;
+                }
+                this.external_check_in_flight = false;
+                let mut changed = false;
+                for (nav_id, probed_path, new_stamp) in updates {
+                    if this.saving_tabs.contains_key(&nav_id) {
+                        continue;
+                    }
+                    let probed_key = path_key(&probed_path.to_string_lossy());
+                    let Some(tab) = this
+                        .groups
+                        .iter_mut()
+                        .flat_map(|g| g.tabs.iter_mut())
+                        .find(|t| t.nav_id == nav_id)
+                    else {
+                        continue;
+                    };
+                    if tab.external_change.as_ref().is_some_and(|c| c.syncing)
+                        || tab
+                            .path
+                            .as_ref()
+                            .is_none_or(|p| path_key(&p.to_string_lossy()) != probed_key)
+                    {
+                        continue;
+                    }
+                    let Some(known) = tab.disk_stamp.as_ref() else {
+                        continue;
+                    };
+                    if new_stamp.len == known.len && new_stamp.content_crc32 == known.content_crc32 {
+                        tab.disk_stamp = Some(FileDiskStamp { encoding: known.encoding, ..new_stamp });
+                        if tab.external_change.take().is_some() {
+                            changed = true;
+                        }
+                        tab.ignored_external_stamp = None;
+                    } else if tab
+                        .ignored_external_stamp
+                        .as_ref()
+                        .is_some_and(|ig| ig.content_crc32 == new_stamp.content_crc32)
+                    {
+                        tab.ignored_external_stamp = Some(new_stamp);
+                        if tab.external_change.take().is_some() {
+                            changed = true;
+                        }
+                    } else {
+                        match &mut tab.external_change {
+                            Some(existing)
+                                if existing.stamp.content_crc32 == new_stamp.content_crc32 =>
+                            {
+                                existing.stamp = new_stamp;
+                            }
+                            _ => {
+                                tab.external_change = Some(ExternalFileChange {
+                                    stamp: new_stamp,
+                                    syncing: false,
+                                });
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+                if std::mem::take(&mut this.pending_external_recheck) {
+                    this.check_visible_tabs_external_changes(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_tab_from_disk(&mut self, nav_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.replacing || self.saving_tabs.contains_key(&nav_id)
+            || self.confirming_unsaved || self.deleting_files() || self.explorer_paths_busy
+        {
+            self.status_detail = "文件操作尚未完成，请稍后再同步".into();
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self
+            .groups
+            .iter_mut()
+            .flat_map(|g| g.tabs.iter_mut())
+            .find(|t| t.nav_id == nav_id)
+        else {
+            return;
+        };
+        if tab.external_change.as_ref().is_some_and(|c| c.syncing) {
+            return;
+        }
+        let Some(path) = tab.path.clone() else {
+            return;
+        };
+        let Some(editor) = tab.editor() else { return };
+        let before = editor.read(cx).text().clone();
+        let Some(change) = tab.external_change.as_mut() else { return };
+        change.syncing = true;
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let load_path = path.clone();
+            let result = executor
+                .spawn(async move { read_editor_text_with_stamp(&load_path) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let target_key = path_key(&path.to_string_lossy());
+                let meta = this
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.tabs.iter())
+                    .find(|t| t.nav_id == nav_id)
+                    .and_then(|t| {
+                        let matches_path = t
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| path_key(&p.to_string_lossy()) == target_key);
+                        if !matches_path {
+                            return None;
+                        }
+                        t.editor().cloned().map(|editor| {
+                            (editor, t.is_sas(), t.remote_source.clone(), t.title.clone())
+                        })
+                    });
+                let Some((editor, is_sas, remote_source, title)) = meta else {
+                    return;
+                };
+                if editor.read(cx).text() != &before || this.search.replacing {
+                    if let Some(tab) = this.groups.iter_mut().flat_map(|g| &mut g.tabs).find(|t| t.nav_id == nav_id) {
+                        if let Some(change) = tab.external_change.as_mut() { change.syncing = false; }
+                    }
+                    this.status_detail = format!("同步期间内容有变化，已保留 {title} 的本地编辑");
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok((text, stamp)) => {
+                        editor.update(cx, |state, cx| {
+                            let prev = state.cursor_position();
+                            use input::RopeExt as _;
+                            state.set_value(text, window, cx);
+                            let line_count = state.text().lines_len();
+                            let target_line = prev.line.min(line_count.saturating_sub(1) as u32);
+                            state.set_cursor_position(
+                                Position::new(target_line, prev.character),
+                                window,
+                                cx,
+                            );
+                            state.focus(window, cx);
+                        });
+                        let pos = editor.read(cx).cursor_position();
+                        if let Some(tab) = this
+                            .groups
+                            .iter_mut()
+                            .flat_map(|g| g.tabs.iter_mut())
+                            .find(|t| t.nav_id == nav_id)
+                        {
+                            tab.dirty = false;
+                            tab.disk_stamp = Some(stamp);
+                            tab.external_change = None;
+                            tab.ignored_external_stamp = None;
+                            tab.cursor_line = pos.line + 1;
+                            tab.cursor_col = pos.character + 1;
+                        }
+                        if is_sas {
+                            if let Ok(mut nav) = this.macro_nav.write() {
+                                nav.invalidate_file(&path);
+                            }
+                            this.sync_tab_macro_index(
+                                nav_id,
+                                Some(&path),
+                                remote_source.as_deref(),
+                                &title,
+                                editor.read(cx).text(),
+                            );
+                        }
+                        if this.find.target == Some(FindTarget::Editor(editor.entity_id())) {
+                            this.refresh_find(false, cx);
+                        }
+                        this.status_detail = format!("已同步更新 {title}");
+                    }
+                    Err(err) => {
+                        if let Some(tab) = this
+                            .groups
+                            .iter_mut()
+                            .flat_map(|g| g.tabs.iter_mut())
+                            .find(|t| t.nav_id == nav_id)
+                        {
+                            if let Some(change) = tab.external_change.as_mut() {
+                                change.syncing = false;
+                            }
+                        }
+                        let msg = match err {
+                            OpenPathLoadError::Directory => "不是普通文件".to_string(),
+                            OpenPathLoadError::UnsupportedByEditor(m)
+                            | OpenPathLoadError::Io(m) => m,
+                        };
+                        this.push_error(format!("同步更新 {} 失败: {msg}", path.display()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_tab_external_change(&mut self, nav_id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .groups
+            .iter_mut()
+            .flat_map(|g| g.tabs.iter_mut())
+            .find(|t| t.nav_id == nav_id)
+        {
+            if let Some(change) = tab.external_change.take() {
+                tab.ignored_external_stamp = Some(change.stamp);
+                cx.notify();
+            }
+        }
     }
 
     fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6506,7 +7632,7 @@ impl IdeApp {
                 }
                 this.explorer.rows = rows;
                 this.explorer.retain_visible_selection();
-                this.persist_explorer_state();
+                this.persist_explorer_state(cx);
                 cx.notify();
             });
         })
@@ -6522,7 +7648,7 @@ impl IdeApp {
         let depth = row.depth;
         let root = self.workspace_dir.clone();
         self.explorer.rows[index].kind = FileKind::Folder { expanded: true };
-        self.persist_explorer_state();
+        self.persist_explorer_state(cx);
         self.explorer_refresh_seq = self.explorer_refresh_seq.wrapping_add(1);
         let seq = self.explorer_refresh_seq;
         cx.notify();
@@ -6584,7 +7710,7 @@ impl IdeApp {
             }
         };
         if uncollapsed {
-            self.persist_explorer_state();
+            self.persist_explorer_state(cx);
         }
         if let Some(i) = expand_index {
             self.expand_explorer_folder(i, cx);
@@ -6700,7 +7826,7 @@ impl IdeApp {
                 }
                 this.explorer.rows = rows;
                 this.explorer.retain_visible_selection();
-                this.persist_explorer_state();
+                this.persist_explorer_state(cx);
                 if fresh {
                     this.explorer.focused = Some(path.clone());
                     this.explorer.selected.clear();
@@ -6776,7 +7902,7 @@ impl IdeApp {
             let expanded = matches!(self.explorer.rows[index].kind, FileKind::Folder { expanded: true });
             if expanded {
                 self.explorer.toggle(index);
-                self.persist_explorer_state();
+                self.persist_explorer_state(cx);
                 self.explorer_refresh_seq = self.explorer_refresh_seq.wrapping_add(1);
                 cx.notify();
                 return;
@@ -6994,34 +8120,61 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn rewrite_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)]) {
+    fn rewrite_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
         if moves.is_empty() {
             return;
         }
+        let was_sas = self.active_tab().is_some_and(Tab::is_sas);
+        let mut moved_editors = Vec::new();
         for group in &mut self.groups {
             for tab in &mut group.tabs {
                 if let Some(old_path) = tab.path.as_ref()
                     && let Some(new_path) =
                         crate::explorer_ops::remap_path_after_move(old_path, moves)
                 {
+                    let tab_was_sas = tab.is_sas();
                     tab.title = file_title(&new_path);
+                    if let Some(editor) = tab.editor() && let Ok(mut nav) = self.macro_nav.write() {
+                        nav.invalidate_file(old_path);
+                        nav.invalidate_file(&new_path);
+                        if is_sas_path(&new_path) && !tab.detached_remote {
+                            nav.upsert_open_tab(tab.nav_id, Some(new_path.clone()), None, tab.title.clone(), editor.read(cx).text());
+                        } else {
+                            nav.remove_open_tab(tab.nav_id);
+                        }
+                    }
                     tab.path = Some(new_path.clone());
                     if let Ok(mut np) = tab.nav_path.write() {
                         *np = Some(new_path);
                     }
+                    if tab_was_sas != tab.is_sas()
+                        && let Some(editor) = tab.editor()
+                    {
+                        moved_editors.push(editor.entity_id());
+                    }
                 }
             }
+        }
+        for id in moved_editors {
+            self.sync_editor_bracket_marks(id, cx);
+        }
+        if matches!(self.find.target, Some(FindTarget::Editor(_))) && was_sas != self.active_tab().is_some_and(Tab::is_sas) {
+            self.refresh_find(false, cx);
         }
         let old_issues = std::mem::take(&mut self.run_issues);
         for (p, issue) in old_issues {
             let key = crate::explorer_ops::remap_path_after_move(&p, moves).unwrap_or(p);
             self.run_issues.insert(key, issue);
         }
-        for p in &mut self.pending_runs {
-            if let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves) {
-                *p = new_p;
+        for item in self.pending_runs.iter_mut().map(|run| &mut run.item)
+            .chain(self.submitted_batch.iter_mut())
+            .chain(self.batch_history.iter_mut().map(|result| &mut result.item))
+        {
+            if let Some(new_p) = crate::explorer_ops::remap_path_after_move(&item.path, moves) {
+                item.path = new_p;
             }
         }
+        self.skip_pending_runs("已改为非 SAS 文件", |item| !is_sas_path(&item.path));
         for item in &mut self.submitted_files {
             if let Some(p) = item.as_mut()
                 && let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves)
@@ -7041,11 +8194,7 @@ impl IdeApp {
             let next_scope = remap_program_scope(&scope, moves);
             self.saved_outputs.insert(next_scope, out);
         }
-        if let Some(p) = self.pending_run_load.as_mut()
-            && let Some(new_p) = crate::explorer_ops::remap_path_after_move(p, moves)
-        {
-            *p = new_p;
-        }
+        self.invalidate_run_load();
         for row in &mut self.explorer.rows {
             if let Some(new_p) = crate::explorer_ops::remap_path_after_move(&row.path, moves) {
                 row.path = new_p;
@@ -7088,8 +8237,8 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search.replacing {
-            self.status_detail = "正在替换，请稍后粘贴".into();
+        if self.confirming_unsaved || self.file_operation_busy() {
+            self.status_detail = "文件操作尚未完成，请稍后粘贴".into();
             cx.notify();
             return;
         }
@@ -7101,6 +8250,7 @@ impl IdeApp {
         }
         let sources = clip.paths.clone();
         let cut = clip.cut;
+        self.explorer_paths_busy = true;
         let root = self.workspace_dir.clone();
         self.explorer_op_seq = self.explorer_op_seq.wrapping_add(1);
         let op_seq = self.explorer_op_seq;
@@ -7114,13 +8264,31 @@ impl IdeApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.explorer_paths_busy = false;
+                // 等路径重写完成再派发；失败或原地粘贴也必须恢复队列。
+                cx.defer_in(window, |this, _, cx| this.start_next_pending_run(cx));
                 if this.explorer_op_seq != op_seq || this.workspace_dir != root {
                     return;
                 }
                 match result {
                     Err(err) => {
-                        this.status_detail = format!("粘贴失败：{err}");
-                        this.push_error(format!("粘贴失败：{err}"));
+                        let count = err.completed.len();
+                        if count > 0 {
+                            if cut {
+                                let moved: HashSet<_> = err.completed.iter().map(|(p, _)| p).collect();
+                                if let Some(clip) = this.explorer_clipboard.as_mut() {
+                                    clip.paths.retain(|p| !moved.contains(p));
+                                }
+                                this.rewrite_moved_paths(&err.completed, cx);
+                            }
+                            this.refresh_files(cx);
+                        }
+                        this.status_detail = if count > 0 {
+                            format!("已完成 {count} 项，后续粘贴失败：{}", err.message)
+                        } else {
+                            format!("粘贴失败：{}", err.message)
+                        };
+                        this.push_error(this.status_detail.clone());
                         cx.notify();
                     }
                     Ok(moves) => {
@@ -7134,7 +8302,7 @@ impl IdeApp {
                         }
                         if cut {
                             this.explorer_clipboard = None;
-                            this.rewrite_moved_paths(&moves);
+                            this.rewrite_moved_paths(&moves, cx);
                         }
                         let mut expanded: HashSet<PathBuf> = this
                             .explorer
@@ -7204,7 +8372,7 @@ impl IdeApp {
                                 } else {
                                     this.explorer.focused = Some(first_target.clone());
                                 }
-                                this.persist_explorer_state();
+                                this.persist_explorer_state(cx);
                                 this.status_detail = if cut {
                                     format!("已移动 {count} 项")
                                 } else {
@@ -7228,8 +8396,8 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search.replacing {
-            self.status_detail = "正在替换，请稍后重命名".into();
+        if self.confirming_unsaved || self.file_operation_busy() {
+            self.status_detail = "文件操作尚未完成，请稍后重命名".into();
             cx.notify();
             return;
         }
@@ -7339,6 +8507,13 @@ impl IdeApp {
         if blur && (new_name.trim().is_empty() || edit.error.is_some()) {
             return;
         }
+        // 输入文件名期间可能开始了保存或同步；路径变动与这些操作不能并发。
+        if self.confirming_unsaved || self.file_operation_busy() {
+            self.status_detail = "文件操作尚未完成，请稍后重命名".into();
+            if !blur { self.explorer.renaming = Some(edit); }
+            return;
+        }
+        self.explorer_paths_busy = true;
         let root = self.workspace_dir.clone();
         let old_path = edit.path.clone();
         self.explorer_rename_seq = self.explorer_rename_seq.wrapping_add(1);
@@ -7354,6 +8529,9 @@ impl IdeApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.explorer_paths_busy = false;
+                // 等路径重写完成再派发；失败或原地粘贴也必须恢复队列。
+                cx.defer_in(window, |this, _, cx| this.start_next_pending_run(cx));
                 if this.workspace_dir != root {
                     return;
                 }
@@ -7361,7 +8539,7 @@ impl IdeApp {
                     Ok(new_path) => {
                         let fresh = !blur && this.explorer_rename_seq == seq;
                         let is_folder = edit.is_folder;
-                        this.rewrite_moved_paths(&[(old_path.clone(), new_path.clone())]);
+                        this.rewrite_moved_paths(&[(old_path.clone(), new_path.clone())], cx);
                         let expanded: HashSet<PathBuf> = this
                             .explorer
                             .rows
@@ -7388,7 +8566,7 @@ impl IdeApp {
                                 }
                                 this.explorer.rows = rows;
                                 this.explorer.retain_visible_selection();
-                                this.persist_explorer_state();
+                                this.persist_explorer_state(cx);
                                 this.explorer.focused = Some(new_path.clone());
                                 if !is_folder {
                                     this.explorer.selected = [new_path.clone()].into();
@@ -7437,8 +8615,8 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search.replacing {
-            self.status_detail = "正在替换，请稍后删除".into();
+        if self.confirming_unsaved || self.file_operation_busy() {
+            self.status_detail = "文件操作尚未完成，请稍后删除".into();
             cx.notify();
             return;
         }
@@ -7468,7 +8646,7 @@ impl IdeApp {
         if items.is_empty() {
             return;
         }
-        let dirty_count = self
+        let dirty_versions = self
             .groups
             .iter()
             .flat_map(|g| g.tabs.iter())
@@ -7480,7 +8658,8 @@ impl IdeApp {
                             .any(|(target, _)| crate::explorer_ops::path_is_same_or_descendant(tp, target))
                     })
             })
-            .count();
+            .map(|t| (t.nav_id, t.edit_revision))
+            .collect();
         let previous_focus = if let Some(modal) = &self.explorer_delete_modal {
             modal.previous_focus.clone()
         } else {
@@ -7490,7 +8669,7 @@ impl IdeApp {
         focus_handle.focus(window, cx);
         self.explorer_delete_modal = Some(ExplorerDeleteModal {
             items,
-            dirty_count,
+            dirty_versions,
             permanent: false,
             error_hint: None,
             busy: false,
@@ -7501,6 +8680,7 @@ impl IdeApp {
     }
 
     fn close_explorer_delete_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting_files() { return; }
         let Some(modal) = self.explorer_delete_modal.take() else {
             return;
         };
@@ -7513,12 +8693,21 @@ impl IdeApp {
     }
 
     fn confirm_explorer_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(modal) = self.explorer_delete_modal.as_mut() else {
-            return;
-        };
-        if modal.busy {
+        let busy = self.confirming_unsaved || self.file_operation_busy();
+        let Some(modal) = self.explorer_delete_modal.as_mut() else { return };
+        if modal.busy { return; }
+        if busy {
+            modal.error_hint = Some("文件操作尚未完成，请稍后再删除".into());
+            cx.notify();
             return;
         }
+        if self.submitted_files.iter().flatten().any(|p| modal.items.iter().any(|(d, _)|
+            crate::explorer_ops::path_is_same_or_descendant(p, d))) {
+            modal.error_hint = Some("所选程序已提交，请等 SAS 返回结果后再删除".into());
+            cx.notify();
+            return;
+        }
+        let confirmed = modal.dirty_versions.clone();
         let items = modal.items.clone();
         let use_trash = !modal.permanent;
         modal.busy = true;
@@ -7557,31 +8746,15 @@ impl IdeApp {
                     return;
                 }
                 if !deleted.is_empty() {
-                    let to_close: Vec<(u64, Vec<usize>)> = this
-                        .groups
-                        .iter()
-                        .map(|g| {
-                            let idxs: Vec<usize> = g
-                                .tabs
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, tab)| {
-                                    let tp = tab.path.as_ref()?;
-                                    deleted
-                                        .iter()
-                                        .any(|d| crate::explorer_ops::path_is_same_or_descendant(tp, d))
-                                        .then_some(i)
-                                })
-                                .collect();
-                            (g.id, idxs)
-                        })
-                        .filter(|(_, idxs)| !idxs.is_empty())
+                    // 删除对话框已警告未保存内容；弹窗之后有新编辑的标签必须保留。
+                    let to_close: Vec<_> = this.groups.iter().flat_map(|g| &g.tabs)
+                        .filter(|t| !t.dirty || confirmed.get(&t.nav_id) == Some(&t.edit_revision))
+                        .filter(|t| t.path.as_ref().is_some_and(|p| deleted.iter()
+                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))))
+                        .map(|t| t.nav_id)
                         .collect();
-                    for (gid, mut idxs) in to_close {
-                        idxs.sort_unstable_by(|a, b| b.cmp(a));
-                        for idx in idxs {
-                            this.close_tab(gid, idx, window, cx);
-                        }
+                    for id in to_close {
+                        this.close_confirmed_tab(id, window, cx);
                     }
                     this.run_issues.retain(|p, _| {
                         !deleted
@@ -7595,11 +8768,11 @@ impl IdeApp {
                         let _ = this.take_live_output();
                         this.active_output_scope = ProgramScope::Global;
                     }
-                    this.pending_runs.retain(|p| {
-                        !deleted
-                            .iter()
-                            .any(|d| crate::explorer_ops::path_is_same_or_descendant(p, d))
-                    });
+                    this.invalidate_run_load();
+                    let removed = |item: &BatchItem| deleted.iter().any(|d|
+                        crate::explorer_ops::path_is_same_or_descendant(&item.path, d));
+                    this.batch_history.retain(|result| !removed(&result.item));
+                    this.skip_pending_runs("文件已删除", removed);
                     this.explorer.selected.retain(|p| {
                         !deleted
                             .iter()
@@ -7662,6 +8835,7 @@ impl IdeApp {
                         cx.notify();
                     }
                 }
+                this.start_next_pending_run(cx);
             });
         })
         .detach();
@@ -7740,6 +8914,8 @@ impl IdeApp {
             .on_action(|_: &SaveFile, _, _| {})
             .on_action(|_: &CommentLines, _, _| {})
             .on_action(|_: &UncommentLines, _, _| {})
+            .on_action(|_: &TransformToLowercase, _, _| {})
+            .on_action(|_: &TransformToUppercase, _, _| {})
             .on_action(|_: &NewFile, _, _| {})
             .on_action(|_: &OpenFile, _, _| {})
             .on_action(|_: &GoToLine, _, _| {})
@@ -7825,7 +9001,7 @@ impl IdeApp {
                                 }),
                         )
                     })
-                    .when(modal.dirty_count > 0, |s| {
+                    .when(!modal.dirty_versions.is_empty(), |s| {
                         s.child(
                             div()
                                 .id("explorer-delete-dirty-warning")
@@ -7839,7 +9015,7 @@ impl IdeApp {
                                 .text_color(hsla(WARNING_FG))
                                 .child(format!(
                                     "注意：其中包含 {} 个有未保存修改的打开文件，删除后未保存内容将丢失。",
-                                    modal.dirty_count
+                                    modal.dirty_versions.len()
                                 )),
                         )
                     })
@@ -8202,6 +9378,8 @@ impl IdeApp {
             .on_action(|_: &SaveFile, _, _| {})
             .on_action(|_: &CommentLines, _, _| {})
             .on_action(|_: &UncommentLines, _, _| {})
+            .on_action(|_: &TransformToLowercase, _, _| {})
+            .on_action(|_: &TransformToUppercase, _, _| {})
             .on_action(|_: &NewFile, _, _| {})
             .on_action(|_: &OpenFile, _, _| {})
             .on_action(|_: &GoToLine, _, _| {})
@@ -8334,7 +9512,13 @@ impl IdeApp {
             .into_any_element()
     }
 
-    fn run_explorer_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn run_explorer_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_run(cx) { return; }
+        if self.confirming_unsaved || self.file_operation_busy() || self.pending_run_load.is_some() {
+            self.status_detail = "正在处理文件或准备运行，请稍后重试".into();
+            cx.notify();
+            return;
+        }
         let paths: Vec<PathBuf> = self.explorer.rows.iter()
             .filter_map(FileRow::file)
             .filter(|p| is_sas_path(p) && self.explorer.selected.contains(*p))
@@ -8343,21 +9527,219 @@ impl IdeApp {
         if paths.is_empty() {
             return;
         }
-        self.pending_runs = paths.into_iter().collect();
-        self.pending_run_clear_log = true;
-        if self.status != EngineStatus::Running {
-            self.start_next_pending_run(cx);
+        let selected = paths.iter().map(|p| path_key(&p.to_string_lossy())).collect::<HashSet<_>>();
+        let versions = self.groups.iter().flat_map(|g| &g.tabs).filter_map(|tab| {
+            let path = tab.path.as_ref()?;
+            let key = path_key(&path.to_string_lossy());
+            (tab.is_editor() && selected.contains(&key)).then(||
+                (key, (tab.nav_id, tab.edit_revision, tab.dirty, tab.title.clone())))
+        }).collect::<HashMap<_, _>>();
+        let dirty = versions.values().filter(|v| v.2).collect::<Vec<_>>();
+        if dirty.is_empty() {
+            self.prepare_run_batch(paths, cx);
+            return;
+        }
+        self.confirming_unsaved = true;
+        let seq = self.run_load_seq;
+        let names = dirty.iter().take(6).map(|v| v.3.as_str()).collect::<Vec<_>>().join("\n");
+        let answer = window.prompt(PromptLevel::Warning,
+            &format!("选中的 {} 个程序尚未保存，如何运行？", dirty.len()), Some(&names), &[
+                PromptButton::Ok("保存并运行".into()),
+                PromptButton::Other("使用编辑器内容运行".into()),
+                PromptButton::Cancel("取消".into()),
+            ], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let save = matches!(answer, Ok(0));
+            let mut approved = matches!(answer, Ok(0 | 1));
+            if save {
+                for &(id, revision, dirty, _) in versions.values() {
+                    if !dirty { continue; }
+                    let task = this.update_in(cx, |this, window, cx| {
+                        if this.run_load_seq != seq || !this.groups.iter().flat_map(|g| &g.tabs)
+                            .any(|t| t.nav_id == id && t.edit_revision == revision) {
+                            return Task::ready(false);
+                        }
+                        this.save_tab(id, window, cx)
+                    });
+                    let Ok(task) = task else { return };
+                    if !task.await { approved = false; break; }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.confirming_unsaved = false;
+                if !approved || this.run_load_seq != seq { return; }
+                // 保存冲突另存为、变更路径或确认期间继续编辑都不能改跑另一个版本。
+                let current = this.groups.iter().flat_map(|g| &g.tabs).filter_map(|t| {
+                    let key = path_key(&t.path.as_ref()?.to_string_lossy());
+                    (t.is_editor() && selected.contains(&key)).then_some((key, t))
+                }).collect::<HashMap<_,_>>();
+                if current.len() != versions.len() || versions.iter().any(|(key, v)| {
+                    !current.get(key).is_some_and(|t| t.nav_id == v.0 && t.edit_revision == v.1 && (!save || !t.dirty))
+                }) {
+                    this.status_detail = "确认期间程序已变化，请重新运行".into();
+                    cx.notify();
+                    return;
+                }
+                this.prepare_run_batch(paths, cx);
+            });
+        }).detach();
+    }
+
+    fn prepare_run_batch(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        const MAX_BATCH_BYTES: usize = 128 * 1024 * 1024;
+        let editors = self.groups.iter().flat_map(|g| &g.tabs).filter_map(|t| {
+            Some((path_key(&t.path.as_ref()?.to_string_lossy()), (t.editor()?, t.dirty)))
+        }).collect::<HashMap<_, _>>();
+        let mut snapshots = Vec::with_capacity(paths.len());
+        let mut budget = MAX_BATCH_BYTES;
+        for path in &paths {
+            let open = editors.get(&path_key(&path.to_string_lossy())).map(|(editor, dirty)| {
+                (editor.read(cx).value().to_string(), if *dirty { "未保存编辑器" } else { "编辑器" })
+            });
+            if let Some((code, _)) = &open {
+                let Some(remaining) = budget.checked_sub(code.len()) else {
+                    self.push_error("批量源码超过 128 MiB，请分批运行".into());
+                    cx.notify();
+                    return;
+                };
+                budget = remaining;
+            }
+            snapshots.push((path.clone(), open));
+        }
+        self.invalidate_run_load();
+        let seq = self.run_load_seq;
+        self.pending_run_load = paths.into_iter().next();
+        self.status_detail = "正在准备批量运行快照…".into();
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            // 全批读取成功后才提交第一份，后续出队不再访问文件系统。
+            let result = executor.spawn(async move {
+                let mut runs = VecDeque::new();
+                for (ordinal, (path, open)) in snapshots.into_iter().enumerate() {
+                    let (code, source) = match open {
+                        Some(snapshot) => snapshot,
+                        None => {
+                            let code = read_editor_text(&path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+                            budget = budget.checked_sub(code.len()).ok_or("批量源码超过 128 MiB，请分批运行")?;
+                            (code, "磁盘")
+                        }
+                    };
+                    if !code.trim().is_empty() {
+                        let key = BatchKey { batch: seq, ordinal };
+                        runs.push_back(PendingRun { item: BatchItem { key, path, source }, code });
+                    }
+                }
+                Ok::<_, String>(runs)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.run_load_seq != seq { return; }
+                this.pending_run_load = None;
+                match result {
+                    Ok(runs) if runs.is_empty() => this.status_detail = "没有可执行的 SAS 代码".into(),
+                    Ok(runs) => {
+                        this.status_detail = format!("已排队 {} 个程序", runs.len());
+                        this.pending_runs.extend(runs);
+                        this.start_next_pending_run(cx);
+                    }
+                    Err(e) => {
+                        this.status_detail = "批量运行已取消".into();
+                        this.push_error(e);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn invalidate_run_load(&mut self) {
+        self.run_load_seq = self.run_load_seq.wrapping_add(1);
+        self.pending_run_load = None;
+    }
+
+    fn record_batch_result(&mut self, item: BatchItem, outcome: BatchOutcome) {
+        self.batch_history.push_front(BatchResult { item, outcome });
+        self.batch_history.truncate(BATCH_HISTORY_LIMIT);
+    }
+
+    fn skip_pending_runs(&mut self, reason: &'static str, skip: impl Fn(&BatchItem) -> bool) {
+        for run in std::mem::take(&mut self.pending_runs) {
+            if skip(&run.item) {
+                self.record_batch_result(run.item, BatchOutcome::Skipped(reason));
+            } else {
+                self.pending_runs.push_back(run);
+            }
         }
     }
 
-    fn finish_run(&mut self, issue: Option<RunIssue>, cx: &mut Context<Self>) {
-        if let Some(Some(path)) = self.submitted_files.pop_front() {
-            if let Some(issue) = issue {
-                self.run_issues.insert(path, issue);
-            } else {
-                self.run_issues.remove(&path);
+    fn discard_pending_runs(&mut self, reason: &'static str) {
+        self.skip_pending_runs(reason, |_| true);
+        self.invalidate_run_load();
+    }
+
+    fn edit_pending_run(&mut self, key: BatchKey, action: QueueAction, cx: &mut Context<Self>) {
+        // 按身份重新查找，不使用渲染时的列表位置操作已经出队的条目。
+        let Some(i) = self.pending_runs.iter().position(|run| run.item.key == key) else { return };
+        match action {
+            QueueAction::Up if i > 0 => self.pending_runs.swap(i, i - 1),
+            QueueAction::Down if i + 1 < self.pending_runs.len() => self.pending_runs.swap(i, i + 1),
+            QueueAction::Remove => {
+                let run = self.pending_runs.remove(i).unwrap();
+                self.record_batch_result(run.item, BatchOutcome::Skipped("已从队列移除"));
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn finish_run(&mut self, outcome: BatchOutcome, cx: &mut Context<Self>) {
+        let issue = outcome.issue();
+        if !matches!(outcome, BatchOutcome::Cancelled { .. } | BatchOutcome::Skipped(_)) {
+            if let Some(Some(path)) = self.submitted_files.front() {
+                if let Some(issue) = issue {
+                    self.run_issues.insert(path.clone(), issue);
+                } else {
+                    self.run_issues.remove(path);
+                }
+            } else if let Some(ProgramScope::Untitled(eid)) = self.submitted_scopes.front() {
+                if let Some(issue) = issue {
+                    self.untitled_run_issues.insert(*eid, issue);
+                } else {
+                    self.untitled_run_issues.remove(eid);
+                }
             }
         }
+        self.finish_submitted_batch(outcome);
+        self.dequeue_run(cx);
+    }
+
+    fn finish_submitted_batch(&mut self, outcome: BatchOutcome) {
+        let Some(item) = self.submitted_batch.take() else { return };
+        // 未收到 RunStarted 就失败或被跳过时，没有可供定位的回显。不能清掉同文件后续 F3 的快照。
+        let scope = ProgramScope::file(&item.path);
+        let index = if scope == self.active_output_scope {
+            Some(&mut self.log_index)
+        } else {
+            self.saved_outputs.get_mut(&scope).map(|out| &mut out.log_index)
+        };
+        if let Some(index) = index && index.batch_key == Some(item.key) {
+            if index.source.as_ref().is_some_and(|s| s.rows.is_empty()) {
+                index.source = None;
+            } else if matches!(outcome, BatchOutcome::Unknown(_)) {
+                index.end_step();
+            }
+            if matches!(outcome, BatchOutcome::Skipped(_)) { index.batch_key = None; }
+        }
+        if self.batch_stop_on_error && outcome.issue() == Some(RunIssue::Error) {
+            self.skip_pending_runs("本批前序程序出错", |other| other.key.batch == item.key.batch);
+        }
+        self.record_batch_result(item, outcome);
+    }
+
+    // 被跳过的程序也要按提交顺序出队，但不修改上一次运行的错误标记。
+    fn dequeue_run(&mut self, cx: &mut Context<Self>) {
+        self.submitted_files.pop_front();
         if let Some(ProgramScope::Untitled(eid)) = self.submitted_scopes.pop_front() {
             let scope = ProgramScope::Untitled(eid);
             if !self.has_untitled_tab(eid)
@@ -8366,69 +9748,31 @@ impl IdeApp {
             {
                 self.saved_outputs.remove(&scope);
             }
+            if !self.has_untitled_tab(eid) && !self.submitted_scopes.contains(&scope) {
+                self.untitled_run_issues.remove(&eid);
+            }
         }
         if self.submitted_files.is_empty() {
+            if let Some(result) = self.stop_request.take().and_then(|stop| stop.result) && !self.recovering_session {
+                self.status_detail = result;
+            }
+            if matches!(self.status, EngineStatus::Failed(_)) || self.recovering_session { return; }
             self.status = if self.resetting_libraries {
                 EngineStatus::Connecting
             } else {
                 EngineStatus::Ready
             };
             self.start_next_pending_run(cx);
-        } else {
+        } else if !self.recovering_session && !matches!(self.status, EngineStatus::Failed(_)) {
             self.status = EngineStatus::Running;
         }
     }
 
     fn start_next_pending_run(&mut self, cx: &mut Context<Self>) {
-        if self.pending_run_load.is_some() {
-            return;
-        }
-        let Some(path) = self.pending_runs.pop_front() else {
-            return;
-        };
-        self.run_load_seq = self.run_load_seq.wrapping_add(1);
-        let seq = self.run_load_seq;
-        self.pending_run_load = Some(path.clone());
-        cx.notify();
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let read_path = path.clone();
-            let result = executor.spawn(async move { read_editor_text(&read_path) }).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.run_load_seq != seq || this.pending_run_load.as_ref() != Some(&path) {
-                    return;
-                }
-                this.pending_run_load = None;
-                match result {
-                    Ok(code) if code.trim().is_empty() => {
-                        this.start_next_pending_run(cx);
-                    }
-                    Ok(code) => {
-                        // 读取期间若已有其他程序在执行，重新排队，保持提交顺序。
-                        if this.status == EngineStatus::Running || !this.submitted_files.is_empty() {
-                            this.pending_runs.push_front(path);
-                        } else {
-                            let _ = std::mem::take(&mut this.pending_run_clear_log);
-                            let scope = ProgramScope::file(&path);
-                            this.with_output_scope(scope, cx, |this, cx| {
-                                this.clear_log(cx);
-                                this.push_log_lines(
-                                    LogKind::Separator,
-                                    &format!("──── 运行 {} ────", file_title(&path)),
-                                );
-                            });
-                            this.submit_code(code, Some(path), false, false, cx);
-                        }
-                    }
-                    Err(e) => {
-                        this.push_error(format!("无法读取 {}: {e}", path.display()));
-                        this.start_next_pending_run(cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if self.status == EngineStatus::Running || !self.submitted_files.is_empty()
+            || self.explorer_paths_busy || self.deleting_files() { return; }
+        let Some(PendingRun { item, code }) = self.pending_runs.pop_front() else { return };
+        self.submit_code(code, Some(item.path.clone()), Some(item), None, false, cx);
     }
 
     fn activate_view(&mut self, view: ActivityView, window: &mut Window, cx: &mut Context<Self>) {
@@ -8746,6 +10090,23 @@ impl IdeApp {
         out
     }
 
+    fn project_switch_blocked_by_run(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.resetting_libraries || self.iom_connecting {
+            self.status_detail = "正在连接 SAS，请等待连接结束后再切换项目".into();
+            cx.notify();
+            return true;
+        }
+        // 引擎按提交顺序发送日志和结束事件；状态栏可能因连接事件先变为 Ready。
+        if self.status == EngineStatus::Running || !self.submitted_files.is_empty()
+            || !self.submitted_scopes.is_empty() || self.active_running_scope.is_some()
+        {
+            self.status_detail = "SAS 任务尚未结束，请等待或点击停止，待任务结束后再切换项目".into();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn open_project_path(
         &mut self,
         raw_root: &str,
@@ -8762,11 +10123,18 @@ impl IdeApp {
         }
         let root = normalize_path(raw_root);
         let state_path = self.explorer_state_path.clone();
+        let saving = self.workspace_saving.clone();
         let fallback_state = self.explorer_state.clone();
         self.project_open_seq = self.project_open_seq.wrapping_add(1);
         let seq = self.project_open_seq;
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
+            if let Some(wait) = saving {
+                let _ = wait.recv().await;
+                if !matches!(this.update(cx, |this, _| this.project_open_seq == seq), Ok(true)) {
+                    return;
+                }
+            }
             let load_root = root.clone();
             let loaded = executor
                 .spawn(async move {
@@ -8806,6 +10174,7 @@ impl IdeApp {
                 if this.project_open_seq != seq {
                     return;
                 }
+                this.show_config_recovery();
                 let ProjectOpenLoad::Ready {
                     display,
                     workspace_dir,
@@ -8822,11 +10191,11 @@ impl IdeApp {
                 let target_key = path_key(&root);
                 let display_key = path_key(&display);
                 let current_key = path_key(&this.workspace_dir.to_string_lossy());
-                this.sidebar_visible = true;
-                this.active_view = ActivityView::Explorer;
                 if target_key == current_key || display_key == current_key {
+                    this.sidebar_visible = true;
+                    this.active_view = ActivityView::Explorer;
                     this.explorer.collapsed = false;
-                    this.persist_explorer_state();
+                    this.persist_explorer_state(cx);
                     this.refresh_files(cx);
                     let name = this.current_project_name();
                     this.status_detail = format!("当前项目：{name}");
@@ -8834,52 +10203,67 @@ impl IdeApp {
                     cx.notify();
                     return;
                 }
-                this.reset_editors();
-                this.reset_libraries(true, cx);
-                this.saved_outputs.clear();
-                this.submitted_scopes.clear();
-                this.active_running_scope = None;
-                this.clear_output(cx);
-                this.active_output_scope = ProgramScope::Global;
-                this.search = WorkspaceSearch::new(window, cx);
-                this.workspace_dir = workspace_dir.clone();
-                if let Ok(mut nav) = this.macro_nav.write() {
-                    nav.set_workspace_dir(workspace_dir);
-                }
-                this.nav_back_stack.clear();
-                this.macro_fetch_seq = this.macro_fetch_seq.wrapping_add(1);
-                this.macro_nav_seq = this.macro_nav_seq.wrapping_add(1);
-                this.explorer = FileTree::from_rows(rows);
-                this.explorer.collapsed = collapsed;
-                this.explorer_delete_modal = None;
-                this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
-                this.explorer_rename_seq = this.explorer_rename_seq.wrapping_add(1);
-                this.explorer_op_seq = this.explorer_op_seq.wrapping_add(1);
-                this.persist_explorer_state();
-
-                let now = now_unix();
-                let mut changed = false;
-                for p in &mut this.projects {
-                    let key = path_key(&p.root_path);
-                    if key == target_key || key == display_key {
-                        p.last_opened = now;
-                        changed = true;
+                if this.project_switch_blocked_by_run(cx) { return; }
+                this.confirm_unsaved(None, "切换项目", window, cx, move |this, window, cx| {
+                    if this.project_open_seq != seq || this.project_switch_blocked_by_run(cx) { return; }
+                    // 只在切换真正生效时丢弃未提交的批次，使旧项目的后台读取回调失效。
+                    this.pending_runs.clear();
+                    this.invalidate_run_load();
+                    this.batch_history.clear();
+                    this.run_issues.clear();
+                    this.untitled_run_issues.clear();
+                    this.pending_rtf_checks.clear();
+                    this.sidebar_visible = true;
+                    this.active_view = ActivityView::Explorer;
+                    this.reset_diff_tabs_for_workspace(cx);
+                    this.reset_editors(cx);
+                    this.external_check_seq = this.external_check_seq.wrapping_add(1);
+                    this.external_check_in_flight = false;
+                    this.pending_external_recheck = false;
+                    this.reset_libraries(true, cx);
+                    this.saved_outputs.clear();
+                    this.clear_output(cx);
+                    this.active_output_scope = ProgramScope::Global;
+                    this.search = WorkspaceSearch::new(window, cx);
+                    this.workspace_epoch = this.workspace_epoch.wrapping_add(1);
+                    this.workspace_dir = workspace_dir.clone();
+                    if let Ok(mut nav) = this.macro_nav.write() {
+                        nav.set_workspace_dir(workspace_dir);
                     }
-                }
-                if changed {
-                    if let Err(e) = save_projects(&this.projects) {
-                        this.push_error(e);
-                    }
-                }
+                    this.nav_back_stack.clear();
+                    this.cancel_macro_jump();
+                    this.explorer = FileTree::from_rows(rows);
+                    this.explorer.collapsed = collapsed;
+                    this.explorer_delete_modal = None;
+                    this.explorer_refresh_seq = this.explorer_refresh_seq.wrapping_add(1);
+                    this.explorer_rename_seq = this.explorer_rename_seq.wrapping_add(1);
+                    this.explorer_op_seq = this.explorer_op_seq.wrapping_add(1);
+                    this.persist_explorer_state(cx);
 
-                let name = this.current_project_name();
-                this.status_detail = format!("已打开项目：{name}");
-                if let Some(first) = first {
-                    this.open_paths(&[first], None, Some(""), window, cx);
-                } else {
-                    this.new_untitled(None, window, cx);
-                }
-                cx.notify();
+                    let now = now_unix();
+                    let mut changed = false;
+                    for p in &mut this.projects {
+                        let key = path_key(&p.root_path);
+                        if (key == target_key || key == display_key) && p.last_opened < now {
+                            p.last_opened = now;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        this.queue_workspace_write(WorkspaceWrite::Recent {
+                            target_key, display_key, opened: now,
+                        }, cx);
+                    }
+
+                    let name = this.current_project_name();
+                    this.status_detail = format!("已打开项目：{name}");
+                    if let Some(first) = first {
+                        this.open_paths(&[first], None, Some(""), window, cx);
+                    } else {
+                        this.new_untitled(None, window, cx);
+                    }
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -9079,6 +10463,11 @@ impl IdeApp {
         if !self.iom_open || self.iom_connecting {
             return;
         }
+        if self.resetting_libraries || self.has_run_work() || self.status == EngineStatus::Connecting {
+            self.iom_error = Some("SAS 正在运行或连接，请稍后再切换会话".into());
+            cx.notify();
+            return;
+        }
         self.iom_scan_seq = self.iom_scan_seq.wrapping_add(1);
         let host = self.iom_host_input.read(cx).value().trim().to_string();
         let port_raw = self.iom_port_input.read(cx).value().trim().to_string();
@@ -9128,8 +10517,10 @@ impl IdeApp {
         self.iom_connecting = true;
         self.status = EngineStatus::Connecting;
         self.status_detail = format!("正在连接 SAS IOM 工作区 {host}:{port}...");
-        self.engine
-            .connect(ConnectionConfig::iom(host, port, user, password));
+        self.engine.pause_session();
+        if !self.engine.connect(ConnectionConfig::iom(host, port, user, password)) {
+            self.on_engine_event(EngineEvent::Stopped, window, cx);
+        }
         cx.notify();
     }
 
@@ -9359,6 +10750,7 @@ impl IdeApp {
         }
         self.detected_projects = Vec::new();
         self.scan_detected_projects(cx, ProjectScanNotice::Refresh);
+        self.show_config_recovery();
         cx.notify();
     }
 
@@ -9391,6 +10783,7 @@ impl IdeApp {
                 }
             }
         }
+        self.show_config_recovery();
     }
 
     fn cycle_project_sort(&mut self, cx: &mut Context<Self>) {
@@ -9451,8 +10844,72 @@ impl IdeApp {
 
     fn repaint_theme(&mut self, cx: &mut Context<Self>) {
         apply_color_theme(self.current_theme(), self.appearance, cx);
+        self.repaint_bracket_marks(cx);
+        if !self.ensure_find_current(cx) { return; }
         self.paint_find_marks(cx);
         self.show_find_hit(false, cx);
+    }
+
+    fn sync_tab_bracket_marks(&mut self, gi: usize, ti: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.groups.get_mut(gi).and_then(|g| g.tabs.get_mut(ti)) else {
+            return;
+        };
+        let is_sas = tab.is_sas();
+        let (selection, text) = match &tab.content {
+            TabContent::Editor(editor) => {
+                let state = editor.read(cx);
+                (state.selected_range(), state.text().clone())
+            }
+            _ => return,
+        };
+        let Some(marks) = tab.bracket_marks.as_mut() else {
+            return;
+        };
+        if marks.last_is_sas == is_sas
+            && marks.last_selection.as_ref() == Some(&selection)
+            && marks
+                .last_source
+                .as_ref()
+                .is_some_and(|s| rope_chunks_eq(s, &text))
+        {
+            return;
+        }
+        marks.last_source = Some(text.clone());
+        marks.last_selection = Some(selection.clone());
+        marks.last_is_sas = is_sas;
+        let next = if is_sas && rope_has_candidate_bracket(&text, &selection) {
+            crate::syntax::find_matching_bracket(&text.to_string(), selection)
+        } else {
+            None
+        };
+        if marks.matched != next {
+            marks.matched = next;
+            paint_bracket_marks(marks, cx);
+        }
+    }
+
+    fn sync_editor_bracket_marks(&mut self, editor_id: EntityId, cx: &mut Context<Self>) {
+        let Some((gi, ti)) = self.groups.iter().enumerate().find_map(|(gi, g)| {
+            g.tabs
+                .iter()
+                .position(|t| t.editor().is_some_and(|e| e.entity_id() == editor_id))
+                .map(|ti| (gi, ti))
+        }) else {
+            return;
+        };
+        self.sync_tab_bracket_marks(gi, ti, cx);
+    }
+
+    fn repaint_bracket_marks(&self, cx: &mut Context<Self>) {
+        for group in &self.groups {
+            for tab in &group.tabs {
+                if let Some(marks) = &tab.bracket_marks
+                    && marks.matched.is_some()
+                {
+                    paint_bracket_marks(marks, cx);
+                }
+            }
+        }
     }
 
     fn open_theme_picker(&mut self, previous_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
@@ -9580,11 +11037,18 @@ impl IdeApp {
             }
             let save_path = settings_path.clone();
             let result = executor
-                .spawn(async move { save_color_theme(&save_path, choice_id) })
+                .spawn(async move {
+                    save_color_theme(&save_path, choice_id).map(|text| {
+                        let stamp = read_editor_text_with_stamp(&save_path)
+                            .ok()
+                            .map(|(_, s)| s);
+                        (text, stamp)
+                    })
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let updated = match result {
-                    Ok(text) => text,
+                let (updated, stamp) = match result {
+                    Ok(pair) => pair,
                     Err(e) => {
                         if let Some(picker) = &mut this.theme_picker {
                             picker.confirming = false;
@@ -9595,6 +11059,8 @@ impl IdeApp {
                     }
                 };
                 this.project_settings.color_theme = choice_id.into();
+                let editor_ids: HashSet<EntityId> =
+                    editors.iter().map(|e| e.entity_id()).collect();
                 for editor in editors {
                     editor.update(cx, |state, cx| {
                         let range = state.selected_range();
@@ -9604,6 +11070,16 @@ impl IdeApp {
                     });
                     if this.find.target == Some(FindTarget::Editor(editor.entity_id())) {
                         this.refresh_find(false, cx);
+                    }
+                }
+                for tab in this.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
+                    if tab
+                        .editor()
+                        .is_some_and(|e| editor_ids.contains(&e.entity_id()))
+                    {
+                        tab.disk_stamp = stamp.clone();
+                        tab.external_change = None;
+                        tab.ignored_external_stamp = None;
                     }
                 }
                 if this.theme_picker.is_some() {
@@ -9828,6 +11304,61 @@ impl IdeApp {
                 state.replace(edit.replacement, window, cx);
                 state.set_selected_range_with_direction(edit.new_selection, reversed, cx);
             }
+        });
+    }
+
+    fn transform_active_editor_case(
+        &mut self,
+        uppercase: bool,
+        require_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_picker.is_some()
+            || self.iom_open
+            || self.picker_open
+            || self.save_project_open
+            || self.search.replacing
+            || self.snippet_modal.is_some()
+            || self.file_properties.is_some()
+            || self.explorer_delete_modal.is_some()
+        {
+            return;
+        }
+        let Some(editor) = self.active_tab().and_then(Tab::editor).cloned() else {
+            return;
+        };
+        if require_focus && !editor.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if !require_focus {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        }
+        editor.update(cx, |state, cx| {
+            let sel = state.selected_range();
+            if sel.is_empty() {
+                return;
+            }
+            let text = state.value().to_string();
+            let start = sel.start.min(sel.end).min(text.len());
+            let end = sel.start.max(sel.end).min(text.len());
+            if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                return;
+            }
+            let selected = &text[start..end];
+            let transformed = if uppercase {
+                selected.to_uppercase()
+            } else {
+                selected.to_lowercase()
+            };
+            if transformed == selected {
+                return;
+            }
+            let reversed = state.is_selection_reversed();
+            let new_end = start + transformed.len();
+            state.set_selected_range(start..end, cx);
+            state.replace(transformed, window, cx);
+            state.set_selected_range_with_direction(start..new_end, reversed, cx);
         });
     }
 
@@ -10447,6 +11978,8 @@ impl IdeApp {
             .on_action(|_: &SaveFile, _, _| {})
             .on_action(|_: &CommentLines, _, _| {})
             .on_action(|_: &UncommentLines, _, _| {})
+            .on_action(|_: &TransformToLowercase, _, _| {})
+            .on_action(|_: &TransformToUppercase, _, _| {})
             .on_action(|_: &NewFile, _, _| {})
             .on_action(|_: &OpenFile, _, _| {})
             .on_action(|_: &GoToLine, _, _| {})
@@ -10702,6 +12235,12 @@ impl IdeApp {
         }
     }
 
+    fn reset_hidden_find(&mut self, cx: &mut App) {
+        if self.find.target.is_some_and(|t| !self.target_visible(t)) {
+            self.find.reset(cx);
+        }
+    }
+
     fn focus_target(&self, target: FindTarget, window: &mut Window, cx: &mut Context<Self>) {
         if target == FindTarget::Log {
             self.log_focus.focus(window, cx);
@@ -10720,6 +12259,7 @@ impl IdeApp {
                 || self.find.replacement.read(cx).focus_handle(cx).is_focused(window))
         {
             self.find.replace_mode = replace;
+            self.sync_find_selection_focus(cx);
             self.focus_find_input(false, window, cx);
             cx.notify();
             return;
@@ -10746,14 +12286,22 @@ impl IdeApp {
             self.find.target = Some(target);
             if let FindTarget::Editor(_) = target {
                 let editor = self.active_tab().and_then(Tab::editor).unwrap().clone();
+                self.find.editor = Some(editor.downgrade());
                 self.find.track_selection(editor.read(cx).selected_range());
-                let (marks, current) = editor.update(cx, |state, cx| (
+                let (marks, current, selection_mark) = editor.update(cx, |state, cx| (
+                    state.create_range_decorations_collection(Vec::new(), cx),
                     state.create_range_decorations_collection(Vec::new(), cx),
                     state.create_range_decorations_collection(Vec::new(), cx),
                 ));
                 self.find.marks = Some(marks);
                 self.find.current_mark = Some(current);
+                self.find.selection_mark = Some(selection_mark);
             }
+        }
+        if let FindTarget::Editor(_) = target {
+            let editor = self.active_tab().and_then(Tab::editor).unwrap();
+            self.find.track_selection(editor.read(cx).selected_range());
+            self.sync_find_selection_focus(cx);
         }
         self.find.replace_mode = replace;
         if let Some(text) = seed.filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(['\n', '\r', '\t'])) {
@@ -10761,7 +12309,8 @@ impl IdeApp {
             self.find.input.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
             self.find.query.text = text;
         }
-        self.refresh_find(true, cx);
+        let preserve_selection = matches!(target, FindTarget::Editor(_)) && self.find.selection.is_some();
+        self.refresh_find(!preserve_selection, cx);
         self.focus_find_input(false, window, cx);
     }
 
@@ -10782,32 +12331,157 @@ impl IdeApp {
     }
 
     fn refresh_find(&mut self, reveal: bool, cx: &mut Context<Self>) {
-        let Some(target) = self.find.target.filter(|t| self.target_visible(*t)) else { return };
-        let mut results = FindResults::compile(&self.find.query);
+        self.reset_hidden_find(cx);
+        let Some(target) = self.find.target else { return };
+        self.find.pending = None;
+        let mut results;
         match target {
             FindTarget::Log => {
+                results = FindResults::compile(&self.find.query);
                 results.append_log(&self.log_lines, &self.log_index);
                 let (start, end) = self.log_selection.ordered();
                 if start != end { results.seek(start.row, start.byte); }
             }
-            FindTarget::Editor(_) => {
+            FindTarget::Editor(id) => {
                 let tab = self.active_tab().unwrap();
                 let scope = if tab.is_sas() { self.find.scope } else { FindScope::All };
+                let revision = tab.edit_revision;
                 let editor = tab.editor().unwrap().read(cx);
-                if results.pattern.is_some() {
-                    results.scan(0, &editor.text().to_string(), scope);
-                    results.seek(0, editor.selected_range().start);
-                }
-                if !reveal {
-                    // 文本已变更，旧的选区字节位置不再可靠。
+                let selection = editor.selected_range();
+                let source = editor.text();
+                let background = source.len() >= FIND_ASYNC_BYTES;
+                // 小文件立即使用结果，在这里核对；大文件只在防抖后的回填处核对分块。
+                if !reveal || self.find.document.as_ref().is_some_and(|d| {
+                    d.editor != id || d.revision != revision || d.source.len() != source.len()
+                        || (!background && !d.matches_source(source))
+                }) {
+                    self.find.document = None;
                     self.find.revealed = None;
-                    self.find.track_selection(editor.selected_range());
+                    self.find.track_selection(selection.clone());
+                }
+                if self.find.query.text.is_empty() {
+                    self.find.document = None;
+                    results = FindResults::default();
+                } else {
+                    let document = self.find.document.get_or_insert_with(|| Arc::new(FindDocument {
+                        editor: id, revision, source: source.clone(),
+                        text: Default::default(), comments: Default::default(),
+                    }));
+                    if background {
+                        self.schedule_find(scope, reveal.then_some(selection), cx);
+                        return;
+                    }
+                    results = document.search(&self.find.query, scope, || false);
+                    results.seek(0, selection.start);
                 }
             }
         }
         self.find.results = results;
         self.paint_find_marks(cx);
         self.show_find_hit(reveal, cx);
+    }
+
+    fn schedule_find(&mut self, scope: FindScope, reveal_at: Option<Range<usize>>, cx: &mut Context<Self>) {
+        // 等待期间不保留可以执行跳转或替换的旧范围。连续键入时只需清除一次装饰。
+        if !self.find.results.hits.is_empty() {
+            if let Some(marks) = &self.find.marks { marks.clear(cx); }
+            if let Some(mark) = &self.find.current_mark { mark.clear(cx); }
+        }
+        self.find.results = FindResults::default();
+        let query = search::Query {
+            text: self.find.query.text.clone(),
+            match_case: self.find.query.match_case,
+            whole_word: self.find.query.whole_word,
+            regex: self.find.query.regex,
+            ..Default::default()
+        };
+        let document = self.find.document.as_ref().unwrap().clone();
+        let ticket = Arc::new(());
+        let request = Arc::downgrade(&ticket);
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            executor.timer(std::time::Duration::from_millis(FIND_DEBOUNCE_MS)).await;
+            if request.strong_count() == 0 { return; }
+            let snapshot = document.clone();
+            let cancel = request.clone();
+            let results = executor.spawn(async move {
+                snapshot.search(&query, scope, || cancel.strong_count() == 0)
+            }).await;
+            let _ = this.update(cx, |this, cx| this.finish_find(&request, &document, scope, results, cx));
+        });
+        self.find.pending = Some(PendingFind { ticket, _task: task, reveal_at, steps: 0 });
+        cx.notify();
+    }
+
+    // 只在使用命中范围前核对快照，不在大文件查找框每次输入时遍历正文。
+    fn ensure_find_current(&mut self, cx: &mut Context<Self>) -> bool {
+        self.reset_hidden_find(cx);
+        let Some(doc) = &self.find.document else { return true };
+        if self.active_tab().is_some_and(|tab| tab.edit_revision == doc.revision
+            && tab.editor().is_some_and(|e| e.entity_id() == doc.editor && doc.matches_source(e.read(cx).text())))
+        {
+            return true;
+        }
+        self.refresh_find(false, cx);
+        false
+    }
+
+    fn finish_find(
+        &mut self, request: &std::sync::Weak<()>, document: &Arc<FindDocument>, scope: FindScope,
+        mut results: FindResults, cx: &mut Context<Self>,
+    ) {
+        if !self.find.pending.as_ref().is_some_and(|p| request.ptr_eq(&Arc::downgrade(&p.ticket)))
+            || !self.find.document.as_ref().is_some_and(|d| Arc::ptr_eq(d, document))
+            || self.find.target != Some(FindTarget::Editor(document.editor))
+        {
+            return;
+        }
+        if !self.ensure_find_current(cx) { return; }
+        let Some(pending) = self.find.pending.take() else { return };
+        let tab = self.active_tab().unwrap();
+        let editor = tab.editor().unwrap().read(cx);
+        let current_scope = if tab.is_sas() { self.find.scope } else { FindScope::All };
+        if current_scope != scope {
+            self.refresh_find(false, cx);
+            return;
+        }
+        let selection = editor.selected_range();
+        results.seek(0, selection.start);
+        let reveal = pending.reveal_at.as_ref() == Some(&selection);
+        if reveal { results.advance(pending.steps); }
+        self.find.results = results;
+        self.paint_find_marks(cx);
+        self.show_find_hit(reveal, cx);
+    }
+
+    fn sync_find_selection_focus(&self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.find.editor.as_ref().and_then(WeakEntity::upgrade) {
+            editor.update(cx, |state, cx| {
+                state.set_selection_focus(Some(self.find.focus.clone()), cx);
+            });
+        }
+    }
+
+    fn paint_find_selection_mark(&self, cx: &mut Context<Self>) {
+        if let Some(mark) = &self.find.selection_mark {
+            if let Some(sel) = &self.find.selection
+                && self.find.revealed.as_ref().is_some_and(|r| r != sel)
+            {
+                let fill = if ACTIVE_PALETTE.get() == Palette::OneDarkPro {
+                    hsla(SELECTION)
+                } else {
+                    hsla(SELECTION).opacity(0.55)
+                };
+                mark.set(
+                    vec![input::RangeDecoration::new(sel.clone())
+                        .with_style(input::RangeDecorationStyle::Fill)
+                        .with_color(fill)],
+                    cx,
+                );
+            } else {
+                mark.clear(cx);
+            }
+        }
     }
 
     fn paint_find_marks(&self, cx: &mut Context<Self>) {
@@ -10823,6 +12497,7 @@ impl IdeApp {
                     .with_color(fill)
             }).collect(), cx);
         }
+        self.paint_find_selection_mark(cx);
     }
 
     fn show_find_hit(&mut self, reveal: bool, cx: &mut Context<Self>) {
@@ -10844,10 +12519,23 @@ impl IdeApp {
                 None => {}
             }
         }
+        self.paint_find_selection_mark(cx);
         cx.notify();
     }
 
     fn step_find(&mut self, previous: bool, cx: &mut Context<Self>) {
+        if !self.ensure_find_current(cx) { return; }
+        if self.find.pending.is_some() {
+            let Some(editor) = self.active_tab().and_then(Tab::editor) else { return };
+            let selection = editor.read(cx).selected_range();
+            let pending = self.find.pending.as_mut().unwrap();
+            if pending.reveal_at.as_ref() != Some(&selection) {
+                pending.reveal_at = Some(selection);
+                pending.steps = 0;
+            }
+            pending.steps += if previous { -1 } else { 1 };
+            return;
+        }
         self.find.results.step(previous);
         self.show_find_hit(true, cx);
     }
@@ -10855,10 +12543,11 @@ impl IdeApp {
     fn replace_find(&mut self, target: ReplaceTarget, window: &mut Window, cx: &mut Context<Self>) {
         let Some(FindTarget::Editor(id)) = self.find.target else { return };
         let Some(editor) = self.active_tab().and_then(Tab::editor).filter(|e| e.entity_id() == id).cloned() else { return };
-        if !self.find.replace_mode || !editor.read(cx).is_replaceable() { return; }
-        let text = editor.read(cx).text().to_string();
+        if !self.find.replace_mode || self.find.pending.is_some() || self.find.results.hits.is_empty()
+            || !editor.read(cx).is_replaceable() || !self.ensure_find_current(cx) { return; }
+        let Some(text) = self.find.document.as_ref().and_then(|doc| doc.text.get()) else { return };
         let replacement = self.find.replacement.read(cx).value();
-        let Some((range, output)) = self.find.replacement_edit(target, &text, &replacement) else { return };
+        let Some((range, output)) = self.find.replacement_edit(target, text, &replacement) else { return };
         editor.update(cx, |state, cx| {
             if target == ReplaceTarget::All {
                 state.replace_all(output, window, cx);
@@ -10874,8 +12563,15 @@ impl IdeApp {
         if target == ReplaceTarget::Selection { return; }
         // Change 订阅更新匹配范围，替换后再定位，普通编辑则不能移动用户的光标。
         cx.defer_in(window, move |app, _, cx| {
-            if app.find.target == Some(FindTarget::Editor(id)) {
-                app.show_find_hit(true, cx);
+            if app.find.target == Some(FindTarget::Editor(id)) && app.target_visible(FindTarget::Editor(id))
+                && app.ensure_find_current(cx)
+            {
+                if app.find.pending.is_some() {
+                    let editor = app.active_tab().unwrap().editor().unwrap().read(cx);
+                    app.find.pending.as_mut().unwrap().reveal_at = Some(editor.selected_range());
+                } else {
+                    app.show_find_hit(true, cx);
+                }
             }
         });
     }
@@ -10962,7 +12658,12 @@ impl IdeApp {
             if scope.as_ref().is_some_and(|paths| !paths.contains(&key)) {
                 continue;
             }
-            let buffer = search::Buffer { text: editor.read(cx).text().to_string(), dirty: tab.dirty };
+            let mut text = editor.read(cx).text().to_string();
+            // 搜索坐标基于解码后的 UTF-8 快照；只有磁盘 BOM 需要补回。
+            if !tab.dirty && tab.disk_stamp.as_ref().is_some_and(|s| s.encoding == SourceEncoding::Utf8Bom) {
+                text.insert(0, '\u{feff}');
+            }
+            let buffer = search::Buffer { text, dirty: tab.dirty };
             if buffers.insert(key, buffer).is_some() {
                 return Err(format!("请先处理重复打开的文件：{}", path.display()));
             }
@@ -11035,8 +12736,9 @@ impl IdeApp {
         let Some(file) = results.files.get(i) else { return };
         let Some(hit) = file.hits.get(j) else { return };
         let key = path_key(&file.path.to_string_lossy());
-        let range = hit.range.clone();
-        let expected_text = file.text.clone();
+        let prefix = file.text.len() - file.editor_text(&file.text).len();
+        let range = hit.range.start - prefix..hit.range.end - prefix;
+        let snapshot = results.clone();
         let action = Box::new(move |this: &mut Self, _window: &mut Window, cx: &mut Context<Self>| {
             let Some(editor) = this
                 .active_tab()
@@ -11050,17 +12752,23 @@ impl IdeApp {
             else {
                 return;
             };
-            if editor.read(cx).text().to_string() != expected_text {
+            let source = &snapshot.files[i];
+            if editor.read(cx).text() != source.editor_text(&source.text) {
                 this.run_workspace_search(false, cx);
                 this.search.message = "内容已变化，正在刷新匹配项".into();
                 return;
-            }
+            };
             editor.update(cx, |state, cx| state.set_selected_range(range, cx));
         });
         self.open_paths_with(&[file.path.clone()], None, None, Some(action), window, cx);
     }
 
     fn replace_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming_unsaved || self.file_operation_busy() {
+            self.search.message = "文件操作尚未完成，请稍后再替换".into();
+            cx.notify();
+            return;
+        }
         let panel = &mut self.search;
         if !panel.confirming || panel.replacing || !panel.replace_mode {
             return;
@@ -11087,12 +12795,23 @@ impl IdeApp {
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let report = results.replace(&checked, &buffers, &replacement);
-            (results, report)
+            let mut stamps: HashMap<String, FileDiskStamp> = HashMap::new();
+            for change in &report.changes {
+                let file = &results.files[change.index];
+                if let (Some((len, content_crc32)), Some(encoding)) = (change.written, file.encoding) {
+                    // 以实际写出的字节为基线；重新自动探测会把替换后只剩 ASCII 的旧编码误判成 UTF-8。
+                    let modified = std::fs::metadata(&file.path).ok().and_then(|m| m.modified().ok());
+                    stamps.insert(path_key(&file.path.to_string_lossy()), FileDiskStamp {
+                        encoding, len, modified, content_crc32,
+                    });
+                }
+            }
+            (results, report, stamps)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (results, report) = task.await;
+            let (results, report, stamps) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_workspace_replace(&results, report, window, cx);
+                this.finish_workspace_replace(&results, report, &stamps, window, cx);
             });
         }).detach();
     }
@@ -11101,15 +12820,20 @@ impl IdeApp {
         &mut self,
         results: &search::Results,
         report: search::Report,
+        stamps: &HashMap<String, FileDiskStamp>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.search.replacing = false;
         let (mut files, mut hits, mut unsaved) = (0, 0, 0);
         let mut errors = report.errors;
+        let mut refresh_find = false;
         for change in report.changes {
             let file = &results.files[change.index];
             let key = path_key(&file.path.to_string_lossy());
+            if !change.buffer_only && is_sas_path(&file.path) && let Ok(mut nav) = self.macro_nav.write() {
+                nav.invalidate_file(&file.path);
+            }
             let mut updated = false;
             for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs) {
                 let Some(path) = &tab.path else { continue };
@@ -11117,7 +12841,8 @@ impl IdeApp {
                     continue;
                 }
                 let Some(editor) = tab.editor() else { continue };
-                if tab.dirty != change.buffer_only || editor.read(cx).text().to_string() != file.text {
+                let expected = file.editor_text(&file.text);
+                if tab.dirty != change.buffer_only || editor.read(cx).text() != expected {
                     errors.push(format!("{}：编辑器已变化，未覆盖编辑内容", path.display()));
                     continue;
                 }
@@ -11125,9 +12850,20 @@ impl IdeApp {
                     if change.buffer_only {
                         state.replace_all(change.text.clone(), window, cx);
                     } else {
-                        state.set_value(change.text.clone(), window, cx);
+                        state.set_value(file.editor_text(&change.text).to_string(), window, cx);
                     }
                 });
+                if !change.buffer_only {
+                    refresh_find |= self.find.target == Some(FindTarget::Editor(editor.entity_id()));
+                    if tab.is_sas() && !tab.detached_remote && let Ok(mut nav) = self.macro_nav.write() {
+                        nav.upsert_open_tab(tab.nav_id, Some(path.clone()), None, tab.title.clone(), editor.read(cx).text());
+                    }
+                    if let Some(stamp) = stamps.get(&key) {
+                        tab.disk_stamp = Some(stamp.clone());
+                    }
+                    tab.external_change = None;
+                    tab.ignored_external_stamp = None;
+                }
                 updated = true;
             }
             if change.buffer_only {
@@ -11139,6 +12875,7 @@ impl IdeApp {
             files += 1;
             hits += file.hits.len();
         }
+        if refresh_find { self.refresh_find(false, cx); }
         let mut message = format!("已替换 {files} 个文件中的 {hits} 处");
         if unsaved > 0 {
             message.push_str(&format!("，其中 {unsaved} 个待保存"));
@@ -11483,11 +13220,16 @@ impl IdeApp {
         cx.notify();
     }
 
-    fn restart_and_apply_update(&mut self, staged_exe: PathBuf, cx: &mut Context<Self>) {
-        let release_url = match &self.update_status {
-            UpdateStatus::ReadyToRestart { release, .. } => release.html_url.clone(),
-            _ => crate::updater::releases_latest_page_url(),
-        };
+    fn restart_and_apply_update(&mut self, staged_exe: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_unsaved(None, "重启更新", window, cx, move |this, window, cx| {
+            this.finish_exit(Some(staged_exe), window, cx);
+        });
+    }
+
+    fn apply_confirmed_update(&mut self, staged_exe: PathBuf, cx: &mut Context<Self>) {
+        let UpdateStatus::ReadyToRestart { release, staged_exe: current, .. } = &self.update_status else { return };
+        if current != &staged_exe { return; }
+        let release_url = release.html_url.clone();
         match crate::updater::apply_and_spawn_restart(&staged_exe, Some(&self.workspace_dir)) {
             Ok(()) => {
                 self.engine.shutdown();
@@ -11521,17 +13263,40 @@ impl IdeApp {
         }
     }
 
+    fn accepts_run(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.stop_request.is_some() { return false; }
+        if !self.engine.session_open() || self.resetting_libraries || self.iom_connecting || matches!(self.status, EngineStatus::Failed(_)) {
+            self.status_detail = "SAS 会话尚未就绪，程序未提交，请在连接成功后重新运行".into();
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     fn submit_code(
         &mut self,
         code: String,
         running_file: Option<PathBuf>,
-        clear_log_first: bool,
+        batch: Option<BatchItem>,
+        selection: Option<Range<usize>>,
         debug: bool,
         cx: &mut Context<Self>,
     ) {
-        if code.trim().is_empty() {
+        if code.trim().is_empty() || !self.accepts_run(cx) {
+            if let Some(item) = batch {
+                self.discard_pending_runs("会话不可用");
+                self.record_batch_result(item, BatchOutcome::Skipped("未提交"));
+            }
             return;
         }
+        if self.explorer_delete_modal.as_ref().is_some_and(|modal| modal.busy
+            && running_file.as_ref().is_some_and(|p| modal.items.iter().any(|(d, _)|
+                crate::explorer_ops::path_is_same_or_descendant(p, d)))) {
+            self.status_detail = "文件正在删除，未提交程序".into();
+            cx.notify();
+            return;
+        }
+        let batch_source = batch.as_ref().map(|item| item.source);
         let scope = match running_file.as_ref() {
             Some(path) => ProgramScope::file(path),
             None => self
@@ -11539,26 +13304,68 @@ impl IdeApp {
                 .and_then(|t| t.editor().map(|e| ProgramScope::Untitled(e.entity_id())))
                 .unwrap_or_else(|| self.active_output_scope.clone()),
         };
+        let line_count = code.lines().count();
+        let expanded = crate::annotations::expand_annotations(&code);
+        let code_to_submit = if self.fast_ods_staging {
+            crate::sas::fast_io::stage_ods_outputs(&expanded.code).code
+        } else {
+            expanded.code
+        };
+        // 改写后的注解和 ODS 暂存代码不猜测映射；批量以排队快照而非当前磁盘为准。
+        let log_source = (code_to_submit == code).then(|| {
+            let document = if batch_source.is_some() {
+                input::Rope::from(code.as_str())
+            } else {
+                self.active_tab()?.editor()?.read(cx).text().clone()
+            };
+            let selection = selection.unwrap_or(0..document.len());
+            Some(LogSource { document, selection, rows: 0..0 })
+        }).flatten();
+        let sent = if debug {
+            self.engine.submit_debug(&code_to_submit)
+        } else {
+            self.engine.submit(code_to_submit)
+        };
+        if !sent {
+            self.discard_pending_runs("引擎不可用");
+            if let Some(item) = batch {
+                self.record_batch_result(item, BatchOutcome::Failed("引擎已停止，未提交".into()));
+            }
+            self.status_detail = "SAS 引擎已停止，无法提交程序".into();
+            self.push_error(self.status_detail.clone());
+            cx.notify();
+            return;
+        }
+        let batch_file = batch_source.and_then(|_| running_file.as_deref().map(file_title));
+        let source = batch_source.unwrap_or_else(|| if self.active_tab().is_some_and(|t| t.dirty) {
+            "未保存编辑器"
+        } else { "编辑器" });
+        let batch_key = batch.as_ref().map(|item| item.key);
+        if let Some(item) = batch {
+            debug_assert!(self.submitted_files.is_empty() && self.submitted_batch.is_none());
+            self.submitted_batch = Some(item);
+        }
         self.submitted_files.push_back(running_file);
         self.submitted_scopes.push_back(scope.clone());
         self.status = EngineStatus::Running;
-        self.status_detail = "正在执行 SAS 程序...".to_string();
+        self.status_detail = format!("SAS 已提交，等待执行（{} 项未结束）", self.submitted_files.len());
         if debug || self.bottom_tab != BottomTab::Datasets {
             self.bottom_tab = BottomTab::Log;
         }
         self.panel_visible = true;
-        let line_count = code.lines().count();
-        let expanded = crate::annotations::expand_annotations(&code);
         self.with_output_scope(scope, cx, |this, cx| {
-            if clear_log_first {
-                this.clear_log(cx);
+            this.clear_log(cx);
+            this.log_index.batch_key = batch_key;
+            this.log_index.source = log_source;
+            if let Some(name) = batch_file {
+                this.push_log_lines(LogKind::Separator, &format!("──── 运行 {name} ────"));
             }
             this.summary = LogSummary::default();
             this.last_elapsed_ms = None;
-            this.push_log_lines(
-                LogKind::Separator,
-                &format!("──── 提交 {line_count} 行 SAS 代码 ────"),
-            );
+            let secs = crate::projects::now_unix() % 86400;
+            this.push_log_lines(LogKind::Separator, &format!(
+                "──── 提交 {line_count} 行 SAS 代码 · {source}快照 · {:02}:{:02}:{:02} UTC ────",
+                secs / 3600, secs / 60 % 60, secs % 60));
             for d in &expanded.diagnostics {
                 this.push_log_lines(
                     LogKind::IdeWarning,
@@ -11566,16 +13373,6 @@ impl IdeApp {
                 );
             }
         });
-        let code_to_submit = if self.fast_ods_staging {
-            crate::sas::fast_io::stage_ods_outputs(&expanded.code).code
-        } else {
-            expanded.code
-        };
-        if debug {
-            self.engine.submit_debug(&code_to_submit);
-        } else {
-            self.engine.submit(code_to_submit);
-        }
         cx.notify();
     }
 
@@ -11593,6 +13390,7 @@ impl IdeApp {
                 );
             }
         }
+        self.show_config_recovery();
     }
 
     fn toggle_slow_disk_accel(&mut self, cx: &mut Context<Self>) {
@@ -11646,7 +13444,7 @@ impl IdeApp {
         };
         let code = editor.read(cx).value().to_string();
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, true, false, cx);
+        self.submit_code(code, path, None, None, false, cx);
     }
 
     fn run_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -11666,19 +13464,44 @@ impl IdeApp {
             crate::annotations::prepend_adjacent_annotations(&full, sel_range.start, &selected)
         };
         let path = self.active_tab().and_then(|tab| tab.path.clone());
-        self.submit_code(code, path, true, debug, cx);
+        self.submit_code(code, path, None, (!selected.trim().is_empty()).then_some(sel_range), debug, cx);
+    }
+
+    fn has_run_work(&self) -> bool {
+        self.status == EngineStatus::Running || !self.submitted_files.is_empty()
+            || self.pending_run_load.is_some() || !self.pending_runs.is_empty()
     }
 
     fn cancel_run(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.status == EngineStatus::Running {
-            self.pending_runs.clear();
-            self.pending_run_clear_log = false;
-            self.submitted_files.truncate(1);
-            self.submitted_scopes.truncate(1);
-            self.run_load_seq = self.run_load_seq.wrapping_add(1);
-            self.pending_run_load = None;
-            self.engine.cancel();
-            self.status_detail = "正在请求中断 SAS 任务...".to_string();
+        if self.stop_request.is_some() { return; }
+        if self.pending_run_load.is_some() || !self.pending_runs.is_empty() {
+            self.status_detail = "已取消待运行的程序".into();
+            cx.notify();
+        }
+        self.discard_pending_runs("用户请求停止");
+        if self.status == EngineStatus::Running || !self.submitted_files.is_empty() {
+            // 不能猜测哪些提交已在执行。保留作用域直到引擎发来完成、失败或跳过的回执。
+            if !self.engine.cancel() {
+                self.on_engine_event(EngineEvent::Stopped, _window, cx);
+                return;
+            }
+            self.status_detail = "已请求停止，等待 SAS 回执…".into();
+            let executor = cx.background_executor().clone();
+            let timeout = cx.spawn(async move |this, cx| {
+                executor.timer(std::time::Duration::from_secs(5)).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(stop) = &mut this.stop_request else { return };
+                    stop.timed_out = true;
+                    let message = "等待停止回执超时，SAS 可能仍在执行；可排队重置逻辑库，需等待当前调用返回";
+                    this.status_detail = message.into();
+                    let scope = this.active_running_scope.clone().unwrap_or_else(|| this.next_running_scope());
+                    this.with_output_scope(scope, cx, |this, _| {
+                        this.push_log_lines(LogKind::IdeWarning, &format!("[SASIDE] {message}"));
+                    });
+                    cx.notify();
+                });
+            });
+            self.stop_request = Some(StopRequest { _timeout: timeout, timed_out: false, result: None });
             cx.notify();
         }
     }
@@ -11716,6 +13539,7 @@ impl IdeApp {
             let gid = self.groups[gi].id;
             self.groups[gi].active_tab = ti;
             self.active_group_id = gid;
+            self.reset_hidden_find(cx);
             view.update(cx, |v, cx| v.reload(local_path, window, cx));
             cx.notify();
             return;
@@ -11740,13 +13564,20 @@ impl IdeApp {
             path: None,
             title,
             dirty: false,
+            edit_revision: 0,
+            detached_remote: false,
+            disk_stamp: None,
+            external_change: None,
+            ignored_external_stamp: None,
             content: TabContent::RtfPreview(view),
             cursor_line: 1,
             cursor_col: 1,
+            bracket_marks: None,
             _sub: None,
             _cursor_sub: None,
         });
         group.active_tab = group.tabs.len() - 1;
+        self.reset_hidden_find(cx);
         cx.notify();
     }
 
@@ -11878,6 +13709,7 @@ impl IdeApp {
     }
 
     fn apply_dataset_filter_by_input(&mut self, input_id: EntityId, cx: &mut Context<Self>) {
+        if !self.engine.session_open() { return; }
         let mut request: Option<(String, String, Option<String>, u64)> = None;
         let next_seq = self.next_id;
         for tab in self.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
@@ -11922,6 +13754,7 @@ impl IdeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.engine.session_open() { return; }
         let mut request: Option<(String, String, u64)> = None;
         let mut cleared_input: Option<Entity<InputState>> = None;
         let mut changed = false;
@@ -12028,6 +13861,7 @@ impl IdeApp {
     }
 
     fn open_dataset(&mut self, info: DatasetInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.iom_connecting || self.resetting_libraries { return; }
         if let Some((gi, ti)) = self.groups.iter().enumerate().find_map(|(gi, g)| {
             g.tabs
                 .iter()
@@ -12044,6 +13878,7 @@ impl IdeApp {
             let gid = self.groups[gi].id;
             self.groups[gi].active_tab = ti;
             self.active_group_id = gid;
+            self.reset_hidden_find(cx);
             let req_seq = self.alloc_id();
             let mut table_to_focus = None;
             let mut reload_filter = None;
@@ -12122,6 +13957,11 @@ impl IdeApp {
             path: None,
             title: format!("{}.{}", info.lib, info.name),
             dirty: false,
+            edit_revision: 0,
+            detached_remote: false,
+            disk_stamp: None,
+            external_change: None,
+            ignored_external_stamp: None,
             content: TabContent::Dataset {
                 info,
                 status: DatasetStatus::Loading,
@@ -12135,10 +13975,12 @@ impl IdeApp {
             },
             cursor_line: 1,
             cursor_col: 1,
+            bracket_marks: None,
             _sub: None,
             _cursor_sub: None,
         });
         group.active_tab = group.tabs.len() - 1;
+        self.reset_hidden_find(cx);
         self.engine
             .load_dataset_filtered(&lib, &name, MAX_DATASET_ROWS, None, req_seq);
         table.update(cx, |state, cx| {
@@ -12199,6 +14041,13 @@ impl IdeApp {
         }
     }
 
+    fn pending_diff(&self, seq: u64, cx: &App) -> Option<Entity<DiffView>> {
+        self.groups.iter().flat_map(|g| &g.tabs).find_map(|t| match &t.content {
+            TabContent::Diff(view) if view.read(cx).pending_seq == Some(seq) => Some(view.clone()),
+            _ => None,
+        })
+    }
+
     fn open_diff_tab(
         &mut self,
         initial: Option<CompareRequest>,
@@ -12228,20 +14077,19 @@ impl IdeApp {
             let gid = self.groups[gi].id;
             self.groups[gi].active_tab = ti;
             self.active_group_id = gid;
+            self.reset_hidden_find(cx);
             view.update(cx, |v, cx| {
                 v.sync_libraries(libs, members, cx);
                 if let Some(req) = &initial {
-                    let seq = v.seq;
-                    v.mark_loading(req, cx);
-                    self.engine.load_diff(seq, req.clone(), MAX_DIFF_ROWS);
+                    let seq = v.mark_loading(req, window, cx);
+                    if !self.engine.load_diff(seq, req.clone(), MAX_DIFF_ROWS) { v.load_failed(cx); }
                 }
             });
             cx.notify();
             return;
         }
 
-        self.diff_seq = self.diff_seq.wrapping_add(1);
-        let seq = self.diff_seq;
+        let nav_id = self.alloc_id();
         let ide_entity = cx.entity().clone();
         let on_req_lib = std::rc::Rc::new({
             let app = ide_entity.clone();
@@ -12267,12 +14115,16 @@ impl IdeApp {
         });
         let on_req_diff = std::rc::Rc::new({
             let app = ide_entity.clone();
-            move |req: CompareRequest, _window: &mut Window, cx: &mut App| {
+            move |seq: u64, req: CompareRequest, full: Option<crate::diff::engine::FullOptions>, cx: &mut App| {
                 let app = app.clone();
                 cx.defer(move |cx| {
                     app.update(cx, |this, cx| {
-                        this.engine.load_diff(seq, req, MAX_DIFF_ROWS);
-                        cx.notify();
+                        let Some(view) = this.pending_diff(seq, cx) else { return };
+                        let sent = match full {
+                            Some(options) => this.engine.full_diff(seq, req, options),
+                            None => this.engine.load_diff(seq, req, MAX_DIFF_ROWS),
+                        };
+                        if !sent { view.update(cx, |v, cx| v.load_failed(cx)); }
                     });
                 });
             }
@@ -12283,13 +14135,8 @@ impl IdeApp {
                 let app = app.clone();
                 cx.defer(move |cx| {
                     app.update(cx, |this, cx| {
-                        for tab in this.groups.iter_mut().flat_map(|g| g.tabs.iter_mut()) {
-                            if let TabContent::Diff(view) = &tab.content {
-                                if view.read(cx).seq == seq {
-                                    tab.title = new_title.clone();
-                                    break;
-                                }
-                            }
+                        if let Some(tab) = this.groups.iter_mut().flat_map(|g| &mut g.tabs).find(|t| t.nav_id == nav_id) {
+                            tab.title = new_title;
                         }
                         cx.notify();
                     });
@@ -12304,7 +14151,6 @@ impl IdeApp {
         let req_to_load = initial.clone();
         let diff_view = cx.new(|cx| {
             DiffView::new(
-                seq,
                 initial,
                 libs,
                 members,
@@ -12316,7 +14162,7 @@ impl IdeApp {
             )
         });
 
-        let nav_id = self.alloc_id();
+        let pending_seq = diff_view.read(cx).pending_seq;
         let gi = self.ensure_active_group();
         let group = &mut self.groups[gi];
         group.tabs.push(Tab {
@@ -12326,16 +14172,26 @@ impl IdeApp {
             path: None,
             title,
             dirty: false,
+            edit_revision: 0,
+            detached_remote: false,
+            disk_stamp: None,
+            external_change: None,
+            ignored_external_stamp: None,
             content: TabContent::Diff(diff_view),
             cursor_line: 1,
             cursor_col: 1,
+            bracket_marks: None,
             _sub: None,
             _cursor_sub: None,
         });
         group.active_tab = group.tabs.len() - 1;
+        self.reset_hidden_find(cx);
 
-        if let Some(req) = req_to_load {
-            self.engine.load_diff(seq, req, MAX_DIFF_ROWS);
+        if let (Some(seq), Some(req)) = (pending_seq, req_to_load)
+            && !self.engine.load_diff(seq, req, MAX_DIFF_ROWS)
+            && let Some(view) = self.pending_diff(seq, cx)
+        {
+            view.update(cx, |v, cx| v.load_failed(cx));
         }
         cx.notify();
     }
@@ -12349,8 +14205,8 @@ impl IdeApp {
             .unwrap_or_else(|| self.workspace_dir.display().to_string());
         let has_tabs = !self.groups.is_empty();
         let has_editor = self.active_tab().and_then(|t| t.editor()).is_some();
-        let can_run = self.active_tab().is_some_and(Tab::is_sas);
-        let running = self.status == EngineStatus::Running;
+        let can_run = self.active_tab().is_some_and(Tab::is_sas) && self.stop_request.is_none();
+        let running = self.has_run_work() && self.stop_request.is_none();
         let sidebar_on_explorer =
             self.sidebar_visible && self.active_view == ActivityView::Explorer;
         let sidebar_on_projects =
@@ -12470,6 +14326,20 @@ impl IdeApp {
                 .action(Box::new(UncommentLines))
                 .disabled(!has_editor),
             )
+            .item(
+                menu_item(&e, "转为小写", |this, w, cx| {
+                    this.transform_active_editor_case(false, false, w, cx)
+                })
+                .action(Box::new(TransformToLowercase))
+                .disabled(!has_editor || !has_selection),
+            )
+            .item(
+                menu_item(&e, "转为大写", |this, w, cx| {
+                    this.transform_active_editor_case(true, false, w, cx)
+                })
+                .action(Box::new(TransformToUppercase))
+                .disabled(!has_editor || !has_selection),
+            )
             .separator()
             .item(
                 menu_item(&e, "查找", move |this, w, cx| {
@@ -12526,9 +14396,7 @@ impl IdeApp {
         let slow_disk_accel = self.iom_slow_disk_accel;
         let fast_ods_staging = self.fast_ods_staging;
         let has_fast_cache = !self.cached_libs.is_empty() || !self.sasfile_pins.is_empty();
-        let can_reset_libraries = matches!(self.status, EngineStatus::Ready | EngineStatus::Failed(_))
-            && !self.refreshing_libraries
-            && !self.resetting_libraries;
+        let can_reset_libraries = self.can_reset_libraries();
         let run_menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             menu.item(
                 menu_item(&e, "运行全部 SAS 程序", |this, w, cx| {
@@ -12758,7 +14626,11 @@ impl IdeApp {
                     .child(ws_name),
             );
 
+        let app = entity.clone();
         TitleBar::new()
+            .on_close_window(move |_, window, cx| {
+                app.update(cx, |this, cx| this.request_close_window(window, cx));
+            })
             .bg(hsla(TITLE_ACTIVITY_BG))
             .border_color(hsla(BORDER))
             .child(left)
@@ -12781,6 +14653,7 @@ impl IdeApp {
             top_items.push(
                 div()
                     .id(("activity", view as usize))
+                    .test_support()
                     .w_full()
                     .h(px(48.))
                     .flex()
@@ -13222,7 +15095,10 @@ impl IdeApp {
                 controls = controls.child(div().text_color(hsla(WARNING_FG)).child("已达结果上限，请缩小范围。"));
             }
             if result.skipped > 0 {
-                controls = controls.child(format!("跳过 {} 项（非 UTF-8、二进制、超过 8 MiB 或不可读）", result.skipped));
+                let reasons = result.skip_reasons.join("\n");
+                controls = controls.child(div().id("search-skipped").test_support().text_color(hsla(WARNING_FG))
+                    .child(format!("跳过 {} 项（悬停查看原因，最多 5 项）", result.skipped))
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(reasons.clone()).build(w, cx)));
             }
             if panel.replace_mode && count > 0 {
                 controls = controls.child(self.render_replace_controls(result, cx));
@@ -13315,7 +15191,8 @@ impl IdeApp {
         }
         let path = file.path.clone();
         let relative = path.strip_prefix(&self.workspace_dir).unwrap_or(&path).display().to_string();
-        let tooltip = relative.clone();
+        let encoding = file.encoding.map(SourceEncoding::label).unwrap_or_else(|| "未保存".into());
+        let tooltip = format!("{relative} · {encoding}");
         let collapsed = panel.collapsed.contains(&i);
         Some(base.id(("search-file", i))
             .when(panel.replace_mode, |el| {
@@ -13337,6 +15214,7 @@ impl IdeApp {
                 .child(svg_icon(if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, 14., hsla(MUTED)))
                 .child(file_icon(14.))
                 .child(div().min_w_0().flex_1().truncate().child(relative))
+                .child(div().flex_none().text_color(hsla(MUTED)).text_size(px(11.)).child(encoding))
                 .child(div().flex_none().px_1p5().rounded_full().bg(hsla(SELECTED_BG))
                     .text_size(px(11.)).child(file.hits.len().to_string())))
             .into_any_element())
@@ -13372,7 +15250,7 @@ impl IdeApp {
                 app.cancel_explorer_create(w, cx);
                 app.cancel_explorer_rename(w, cx);
                 app.explorer.collapse_folders();
-                app.persist_explorer_state();
+                app.persist_explorer_state(cx);
                 app.explorer_refresh_seq = app.explorer_refresh_seq.wrapping_add(1);
             }))
     }
@@ -13393,6 +15271,8 @@ impl IdeApp {
                     .on_action(|_: &SaveFile, _, _| {})
                     .on_action(|_: &CommentLines, _, _| {})
                     .on_action(|_: &UncommentLines, _, _| {})
+                    .on_action(|_: &TransformToLowercase, _, _| {})
+                    .on_action(|_: &TransformToUppercase, _, _| {})
                     .on_action(|_: &AddSelectionToSnippet, _, _| {})
                     .on_action(|_: &OpenSnippetManager, _, _| {})
                     .child(if edit.folder { svg_icon(ICON_FOLDER, 16., hsla(FOLDER_ICON)) } else { file_icon(15.) })
@@ -13467,6 +15347,8 @@ impl IdeApp {
                     .on_action(|_: &SaveFile, _, _| {})
                     .on_action(|_: &CommentLines, _, _| {})
                     .on_action(|_: &UncommentLines, _, _| {})
+                    .on_action(|_: &TransformToLowercase, _, _| {})
+                    .on_action(|_: &TransformToUppercase, _, _| {})
                     .on_action(|_: &AddSelectionToSnippet, _, _| {})
                     .on_action(|_: &OpenSnippetManager, _, _| {})
                     .child(icon_el)
@@ -13662,8 +15544,8 @@ impl IdeApp {
                 let app = cx.entity();
                 let target = path.clone();
                 let explorer_focus = self.explorer_focus.clone();
-                // 窄侧栏下为图标、文件名和完整的 WARNING 标记留出空间。
-                let padding = (indent + 20.).min(self.sidebar_width - if issue.is_some() { 122. } else { 80. });
+                // 窄侧栏下为图标、问题圆标和文件名留出空间。
+                let padding = (indent + 20.).min(self.sidebar_width - if issue.is_some() { 98. } else { 80. });
                 base.id(("file-row", i)).test_support().pl(px(padding))
                     .cursor_pointer()
                     .when(selected || (active && self.explorer.selected.is_empty() && self.explorer.focused.is_none()), |s| s.bg(hsla(SELECTED_BG)))
@@ -13675,16 +15557,14 @@ impl IdeApp {
                         this.on_explorer_click(i, event.modifiers(), event.click_count(), window, cx)
                     }))
                     .child(if is_sas_path(path) { file_icon(15.) } else { file_icon(15.).text_color(hsla(MUTED)) })
-                    .child(label.when(issue.is_some(), |s| s.flex_1()))
                     .when_some(issue, |s, issue| {
-                        let (id, text, fg, bg) = match issue {
-                            RunIssue::Error => ("file-error", "ERROR", ERROR_FG, ERROR_BG),
-                            RunIssue::Warning => ("file-warning", "WARNING", WARNING_FG, WARNING_BG),
+                        let id = match issue {
+                            RunIssue::Error => "file-error",
+                            RunIssue::Warning => "file-warning",
                         };
-                        s.child(div().id((id, i)).test_support().flex_none().whitespace_nowrap()
-                            .rounded(px(3.)).px(px(4.)).text_size(px(11.)).font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(fg)).bg(hsla(bg)).child(text))
+                        s.child(run_issue_circle_icon((id, i), issue, 14.))
                     })
+                    .child(label.id(("file-label", i)).test_support().flex_1())
                     .when(running, |s| s.child(loading_icon(("file-spinner", i), 14., hsla(INFO_FG))))
                     .context_menu(move |menu, window, cx| {
                         let (count, programs, targets, has_clipboard, paste_dir) = app.update(cx, |this, cx| {
@@ -13813,9 +15693,135 @@ impl IdeApp {
         }
     }
 
+    fn batch_log_available(&self, key: BatchKey, path: &Path) -> bool {
+        if !is_sas_path(path) { return false; }
+        let scope = ProgramScope::file(path);
+        if scope == self.active_output_scope {
+            self.log_index.batch_key == Some(key)
+        } else {
+            self.saved_outputs.get(&scope).is_some_and(|out| out.log_index.batch_key == Some(key))
+        }
+    }
+
+    fn open_batch_log(&mut self, key: BatchKey, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.batch_log_available(key, path) {
+            self.status_detail = "该次运行日志已清除或被后续提交替换".into();
+            cx.notify();
+            return;
+        }
+        let scope = ProgramScope::file(path);
+        let show = Box::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            if this.active_output_scope == scope && this.log_index.batch_key == Some(key) {
+                this.panel_visible = true;
+                this.bottom_tab = BottomTab::Log;
+            } else {
+                this.status_detail = "打开期间运行日志已变化，请重新选择".into();
+            }
+            cx.notify();
+        });
+        self.open_paths_internal(&[path.to_path_buf()], None, None, Some(show),
+            Some(OpenGuard::BatchLog(key)), true, false, window, cx);
+    }
+
+    fn render_batch_row(&self, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let active = usize::from(self.submitted_batch.is_some());
+        let pending = (active..active + self.pending_runs.len()).contains(&row);
+        let (item, label, color, detail) = if row < active {
+            let label = if self.stop_request.is_some() { "等待停止回执" }
+                else if self.active_running_scope.is_some() { "运行中" } else { "已提交" };
+            (self.submitted_batch.as_ref()?, label, ACCENT, String::new())
+        } else if pending {
+            (&self.pending_runs.get(row - active)?.item, "待运行", MUTED, String::new())
+        } else {
+            let result = self.batch_history.get(row - active - self.pending_runs.len())?;
+            let (label, color, detail) = match &result.outcome {
+                BatchOutcome::Finished { summary, elapsed_ms, rtf_mismatch } => {
+                    let (label, color) = if *rtf_mismatch { ("RTF 页码不一致", ERROR_FG) }
+                        else if summary.errors > 0 { ("错误", ERROR_FG) }
+                        else if summary.warnings > 0 { ("警告", WARNING_FG) }
+                        else { ("完成", SUCCESS_FG) };
+                    (label, color, format!("{} 错 · {} 警 · {elapsed_ms} ms", summary.errors, summary.warnings))
+                }
+                BatchOutcome::Failed(e) => ("失败", ERROR_FG, e.clone()),
+                BatchOutcome::Unknown(reason) => ("结果未知", ERROR_FG, (*reason).into()),
+                BatchOutcome::Skipped(reason) => ("跳过", MUTED, (*reason).into()),
+                BatchOutcome::Cancelled { elapsed_ms, reset } => ("已停止", WARNING_FG,
+                    format!("{}{} ms", if *reset { "已重置 · " } else { "" }, elapsed_ms)),
+            };
+            (&result.item, label, color, detail)
+        };
+        let key = item.key;
+        let path = item.path.clone();
+        let available = !pending && self.batch_log_available(key, &path);
+        let relative = path.strip_prefix(&self.workspace_dir).unwrap_or(&path).display().to_string();
+        let hint = if available { "点击查看本次日志" } else if pending { "仅待运行项可调整" } else { "本次日志不可用" };
+        let tooltip = format!("{}\n批次 #{} · {}快照\n{label} {detail}\n{hint}", path.display(), key.batch, item.source);
+        let title = h_flex().id(("batch-log", row)).test_support().w_full().gap_1()
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx))
+            .child(div().flex_1().min_w_0().truncate().child(relative))
+            .child(div().flex_none().text_color(hsla(MUTED)).child(format!("#{}", key.batch)))
+            .when(available, |el| el.cursor_pointer()
+                .child(div().flex_none().text_color(hsla(ACCENT)).child("日志"))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_batch_log(key, &path, window, cx))));
+        let mut line = h_flex().gap_1().w_full().text_size(px(11.))
+            .child(div().flex_none().text_color(hsla(color)).child(label))
+            .child(div().min_w_0().flex_1().truncate().text_color(hsla(MUTED))
+                .child(if detail.is_empty() { item.source.to_string() } else { detail }));
+        if pending {
+            for (id, label, action, enabled) in [
+                ("batch-up", "上移", QueueAction::Up, row > active),
+                ("batch-down", "下移", QueueAction::Down, row + 1 < active + self.pending_runs.len()),
+                ("batch-remove", "移除", QueueAction::Remove, true),
+            ] {
+                line = line.child(Button::new((id, row)).xsmall().compact().ghost().label(label)
+                    .disabled(!enabled).on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_pending_run(key, action, cx);
+                    })));
+            }
+        }
+        Some(v_flex().w_full().h(px(50.)).px_2().justify_center().text_size(px(12.))
+            .hover(|s| s.bg(hsla(HOVER_BG))).child(title).child(line).into_any_element())
+    }
+
+    fn render_batch_queue(&self, cx: &Context<Self>) -> AnyElement {
+        let count = usize::from(self.submitted_batch.is_some()) + self.pending_runs.len() + self.batch_history.len();
+        let message = if self.pending_run_load.is_some() { "正在准备批量运行快照…" }
+            else if self.submitted_batch.is_none() && !self.pending_runs.is_empty() {
+                if self.explorer_paths_busy || self.deleting_files() { "等待文件操作结束" } else { "等待已提交程序结束" }
+            } else if count == 0 { "在资源管理器中选择 SAS 文件，右键运行。" } else { "" };
+        v_flex().size_full().text_color(hsla(FG))
+            .child(v_flex().p_2().gap_2().flex_none().text_size(px(12.))
+                .child(Checkbox::new("batch-stop-on-error").small().label("遇错停止本批")
+                    .checked(self.batch_stop_on_error).on_change(cx.listener(|this, checked, _, cx| {
+                        this.batch_stop_on_error = *checked;
+                        cx.notify();
+                    })))
+                .child(h_flex().flex_wrap().justify_between().gap_1()
+                    .child(format!("待运行 {} · 结果 {}", self.pending_runs.len(), self.batch_history.len()))
+                    .child(Button::new("batch-clear").xsmall().compact().ghost().label("清空结果")
+                        .tooltip(format!("仅清空最近 {BATCH_HISTORY_LIMIT} 条摘要，不删除日志"))
+                        .disabled(self.batch_history.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.batch_history.clear();
+                            cx.notify();
+                        }))))
+                .when(!message.is_empty(), |el| el.child(div().text_color(hsla(MUTED)).child(message))))
+            .child(div().flex_1().min_h_0().overflow_hidden().child(
+                uniform_list("batch-queue", count, cx.processor(|this, range: Range<usize>, _, cx| {
+                    range.filter_map(|row| this.render_batch_row(row, cx)).collect::<Vec<_>>()
+                })).h_full(),
+            )).into_any_element()
+    }
+
     fn render_sidebar(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
         let header_right: AnyElement = if self.active_view == ActivityView::Search {
             self.render_search_actions(cx)
+        } else if self.active_view == ActivityView::Run {
+            Button::new("batch-stop").xsmall().ghost().label("停止全部")
+                .tooltip("取消待运行项并请求停止已提交的程序（含 F3）")
+                .disabled(!self.has_run_work() || self.stop_request.is_some())
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_run(window, cx)))
+                .into_any_element()
         } else if self.active_view == ActivityView::Explorer {
             div().into_any_element()
         } else if self.active_view == ActivityView::Projects {
@@ -13879,6 +15885,8 @@ impl IdeApp {
 
         let content: AnyElement = if self.active_view == ActivityView::Search {
             self.render_workspace_search(cx)
+        } else if self.active_view == ActivityView::Run {
+            self.render_batch_queue(cx)
         } else if self.active_view == ActivityView::Projects {
             self.render_projects_sidebar(entity, cx)
         } else if self.active_view == ActivityView::Explorer {
@@ -13903,7 +15911,7 @@ impl IdeApp {
                                 this.explorer.focused = None;
                                 this.explorer.collapsed = !this.explorer.collapsed;
                                 this.explorer_focus.focus(window, cx);
-                                this.persist_explorer_state();
+                                this.persist_explorer_state(cx);
                                 cx.notify();
                             }))
                             .context_menu(move |menu, window, cx| {
@@ -14057,11 +16065,7 @@ impl IdeApp {
                                 .ghost()
                                 .label("重置")
                                 .tooltip("重连 SAS 服务器，销毁已占用逻辑库并清空 WORK")
-                                .disabled(
-                                    self.refreshing_libraries
-                                        || self.resetting_libraries
-                                        || !matches!(self.status, EngineStatus::Ready | EngineStatus::Failed(_)),
-                                )
+                                .disabled(!self.can_reset_libraries())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_libraries(false, cx);
                                 })),
@@ -14204,6 +16208,23 @@ impl IdeApp {
         .into_any_element()
     }
 
+    fn tab_run_issue(&self, tab: &Tab) -> Option<RunIssue> {
+        if !tab.is_sas() {
+            return None;
+        }
+        if let Some(path) = tab.path.as_ref() {
+            let running = self.submitted_files.front().and_then(Option::as_ref) == Some(path)
+                || self.pending_run_load.as_ref() == Some(path);
+            if running { None } else { self.run_issues.get(path).copied() }
+        } else if let Some(editor) = tab.editor() {
+            let eid = editor.entity_id();
+            let running = self.submitted_scopes.front() == Some(&ProgramScope::Untitled(eid));
+            if running { None } else { self.untitled_run_issues.get(&eid).copied() }
+        } else {
+            None
+        }
+    }
+
     // ---------- 标签栏 ----------
     fn render_tab_bar(
         &self,
@@ -14224,6 +16245,7 @@ impl IdeApp {
             let is_dataset = tab.is_dataset();
             let is_diff = tab.is_diff();
             let is_rtf_preview = tab.is_rtf_preview();
+            let tab_issue = self.tab_run_issue(tab);
             let show_left = matches!(
                 self.tab_drop_target,
                 Some(TabDropTarget::TabBar { group_id, index }) if group_id == gid && index == i
@@ -14302,16 +16324,30 @@ impl IdeApp {
                         file_icon(15.)
                     })
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(hsla(if active {
-                                TAB_ACTIVE_FG
-                            } else if selected {
-                                FG
-                            } else {
-                                MUTED
-                            }))
-                            .child(tab.title.clone()),
+                        h_flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .when_some(tab_issue, |s, issue| {
+                                let prefix = match issue {
+                                    RunIssue::Error => "tab-error",
+                                    RunIssue::Warning => "tab-warning",
+                                };
+                                s.child(run_issue_circle_icon(format!("{prefix}-{gid}-{i}"), issue, 14.))
+                            })
+                            .child(
+                                div()
+                                    .id(format!("tab-title-{gid}-{i}"))
+                                    .test_support()
+                                    .text_size(px(13.))
+                                    .text_color(hsla(if active {
+                                        TAB_ACTIVE_FG
+                                    } else if selected {
+                                        FG
+                                    } else {
+                                        MUTED
+                                    }))
+                                    .child(tab.title.clone()),
+                            ),
                     )
                     .when(tab.dirty, |s| {
                         s.child(
@@ -14386,7 +16422,7 @@ impl IdeApp {
 
         let right_controls: Option<AnyElement> = if is_active_group {
             let can_run = self.active_tab().is_some_and(Tab::is_sas);
-            let running = self.status == EngineStatus::Running;
+            let running = self.has_run_work();
             let run_btn = {
                 let app = entity.clone();
                 icon_action(
@@ -14480,7 +16516,8 @@ impl IdeApp {
                     .h_full()
                     .items_center()
                     .gap_0p5()
-                    .when(running, |s| s.child(stop_btn))
+                    .when(running && self.stop_request.is_none(), |s| s.child(stop_btn))
+                    .when(self.stop_request.is_some(), |s| s.child(loading_icon("waiting-for-stop", 15., hsla(WARNING_FG))))
                     .when(!running && can_run, |s| s.child(run_btn).child(debug_btn))
                     .child(panel_btn)
                     .child(more_btn)
@@ -15600,6 +17637,8 @@ impl IdeApp {
                 .on_action(|_: &SaveFile, _, _| {})
                 .on_action(|_: &CommentLines, _, _| {})
                 .on_action(|_: &UncommentLines, _, _| {})
+                .on_action(|_: &TransformToLowercase, _, _| {})
+                .on_action(|_: &TransformToUppercase, _, _| {})
                 .on_action(|_: &AddSelectionToSnippet, _, _| {})
                 .on_action(|_: &OpenSnippetManager, _, _| {})
                 .on_action(|_: &NewFile, _, _| {})
@@ -16094,7 +18133,7 @@ impl IdeApp {
                 cx.listener(move |this: &mut IdeApp, _event: &MouseDownEvent, _window, cx| {
                     if this.active_group_id != gid && this.group_index(gid).is_some() {
                         this.active_group_id = gid;
-                        this.sync_output_scope_to_active_tab();
+                        this.sync_output_scope_to_active_tab(cx);
                         cx.notify();
                     }
                 }),
@@ -16134,7 +18173,10 @@ impl IdeApp {
         let results = &panel.results;
         let editor = matches!(panel.target, Some(FindTarget::Editor(_)));
         let empty = results.hits.is_empty();
-        let count = if results.error.is_some() {
+        let pending = panel.pending.is_some();
+        let count = if pending {
+            "查找中…".to_string()
+        } else if results.error.is_some() {
             "正则错误".to_string()
         } else if panel.query.text.is_empty() {
             String::new()
@@ -16166,7 +18208,7 @@ impl IdeApp {
             } else {
                 ("find-next", IconName::ArrowDown, "下一个 (Enter)")
             };
-            button(id, title).icon(icon).disabled(empty).on_click(cx.listener(move |this, _, w, cx| {
+            button(id, title).icon(icon).disabled(empty && !pending).on_click(cx.listener(move |this, _, w, cx| {
                 this.step_find(previous, cx);
                 this.find.input.update(cx, |state, cx| state.focus(w, cx));
             }))
@@ -16185,7 +18227,7 @@ impl IdeApp {
                 Input::new(&panel.input).small().w_full().suffix(options),
             ))
             .child(div().flex_none().min_w(px(48.)).px_1().text_center().text_size(px(11.5))
-                .text_color(hsla(if empty { ERROR_FG } else { FG })).child(count))
+                .text_color(hsla(if empty && !pending { ERROR_FG } else { FG })).child(count))
             .child(navigation(true)).child(navigation(false))
             .child(button("find-close", "关闭 (Esc)").icon(IconName::Close)
                 .on_click(cx.listener(|this, _, w, cx| this.close_find(w, cx))));
@@ -16195,7 +18237,7 @@ impl IdeApp {
         )
         .test_support().absolute().left_0().top_0()
         .capture_any_mouse_down(|_, window, _| window.prevent_default());
-        let widget = v_flex().id("find-widget").test_support().relative().w_full().max_w(px(panel.width)).min_w_0()
+        let widget = v_flex().id("find-widget").test_support().track_focus(&panel.focus).relative().w_full().max_w(px(panel.width)).min_w_0()
             .p(px(4.)).pl(px(7.)).gap(px(3.)).rounded_b(px(5.)).bg(hsla(SURFACE))
             .border_1().border_color(hsla(STRONG_BORDER)).shadow_md()
             .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_find(w, cx)))
@@ -16352,10 +18394,69 @@ impl IdeApp {
             .with_line_number_color(hsla(LINE_NUMBER))
             .with_active_line_number_color(hsla(FG));
 
+        let external_banner = tab.external_change.as_ref().map(|change| {
+            let nav_id = tab.nav_id;
+            let dirty = tab.dirty;
+            let syncing = change.syncing;
+            let message = if dirty {
+                "该文件已在外部被修改（当前有未保存更改），是否放弃未保存更改并同步更新？"
+            } else {
+                "该文件已在外部被修改，是否同步更新为最新内容？"
+            };
+            let sync_btn = Button::new(("external-change-sync", nav_id as usize))
+                .xsmall()
+                .compact()
+                .label(if dirty { "放弃更改并同步" } else { "同步更新" })
+                .loading(syncing)
+                .disabled(syncing)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.sync_tab_from_disk(nav_id, window, cx);
+                }));
+            let sync_btn = if dirty { sync_btn.danger() } else { sync_btn.primary() };
+            let dismiss_btn = Button::new(("external-change-dismiss", nav_id as usize))
+                .ghost()
+                .xsmall()
+                .compact()
+                .label(if dirty { "保留当前内容" } else { "暂不同步" })
+                .disabled(syncing)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_tab_external_change(nav_id, cx);
+                }));
+            h_flex()
+                .id(("external-change-banner", nav_id as usize))
+                .test_support()
+                .flex_none()
+                .w_full()
+                .px(px(14.))
+                .py(px(6.))
+                .gap_2()
+                .items_center()
+                .bg(hsla(WARNING_BG))
+                .border_b_1()
+                .border_color(hsla(WARNING_FG).opacity(0.45))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(hsla(WARNING_FG))
+                        .child(message),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1p5()
+                        .items_center()
+                        .child(sync_btn)
+                        .child(dismiss_btn),
+                )
+        });
+
         let pane = v_flex()
             .size_full()
             .bg(hsla(EDITOR_BG))
             .child(crumbs)
+            .when_some(external_banner, |pane, banner| pane.child(banner))
             .when(is_active_group && self.find.target == Some(FindTarget::Editor(editor.entity_id())), |pane| {
                 pane.child(self.render_find(cx))
             })
@@ -16821,12 +18922,35 @@ impl IdeApp {
         cx.notify();
     }
 
+    fn jump_diagnostic(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let target = (|| {
+            let tab = self.active_tab()?;
+            if tab_output_scope(tab)? != self.active_output_scope { return None; }
+            let editor = tab.editor()?.clone();
+            let index = &self.log_index;
+            let echo = index.diagnostic_echo(&self.log_lines, row)?;
+            let code = direct_echo(&self.log_lines[echo])?;
+            let range = index.source.as_ref()?.locate(editor.read(cx).text(), code)?;
+            Some((editor, range))
+        })();
+        if let Some((editor, range)) = target {
+            self.cancel_goto();
+            editor.update(cx, |state, cx| state.set_selected_range(range, cx));
+            self.focus_active_editor(window, cx);
+            self.status_detail = format!("已定位日志第 {} 行对应的源码", row + 1);
+        } else {
+            self.status_detail = "源码已变化或无法唯一匹配，请查看原始日志上下文".into();
+        }
+        cx.notify();
+    }
+
     fn log_gutter(&self) -> f32 {
         if self.log_index.filter.is_some() || self.log_jump.is_some()
             || self.goto_target == Some(FindTarget::Log) || self.find.target == Some(FindTarget::Log)
         {
             let digits = self.log_lines.len().max(1).ilog10() + 1;
-            12. + digits.max(3) as f32 * 8.
+            let badge = if self.log_index.filter == Some(LogFilter::Diagnostics) { 154. } else { 0. };
+            badge + 12. + digits.max(3) as f32 * 8.
         } else { 0. }
     }
 
@@ -17106,6 +19230,7 @@ impl IdeApp {
             ("log-filter-warning", LogFilter::Warning, "警告", self.log_index.warnings.len(), WARNING_FG),
             ("log-filter-note", LogFilter::Note, "NOTE", self.log_index.notes.len(), INFO_FG),
             ("log-filter-chklog", LogFilter::Chklog, "CHKLOG", self.log_index.chklog.len(), CHKLOG_FG),
+            ("log-filter-diagnostics", LogFilter::Diagnostics, "诊断", self.log_index.diagnostics.rows.len(), ACCENT),
         ] {
             if count == 0 { continue; }
             let active = self.log_index.filter == Some(kind);
@@ -17283,6 +19408,8 @@ impl IdeApp {
                                             );
                                             let current = active.is_some_and(|p| p.row == ix);
                                             let shift = this.log_shift(ix, window, cx);
+                                            let diagnostic = (this.log_index.filter == Some(LogFilter::Diagnostics))
+                                                .then(|| this.log_index.diagnostics.get(ix)).flatten();
                                             items.push(
                                                 h_flex()
                                                     .min_w_full()
@@ -17297,8 +19424,20 @@ impl IdeApp {
                                                     .when(this.log_index.divider_before(ix), |row| {
                                                         row.border_t_1().border_color(hsla(MUTED).opacity(0.55))
                                                     })
+                                                    .when_some(diagnostic, |row, d| {
+                                                        let can_jump = this.log_index.diagnostic_echo(&this.log_lines, ix).is_some();
+                                                        let action = if can_jump { "点击核对并定位源码" } else { "无可靠源码回显" };
+                                                        let tip = format!("{} · {action}", d.hint);
+                                                        row.child(div().id(("log-diagnostic", ix)).test_support()
+                                                            .flex_none().w(px(154.)).truncate().text_size(px(11.5)).text_color(color)
+                                                            .child(format!("{} ×{}{}", d.category, d.count, if can_jump { " · 定位" } else { "" }))
+                                                            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                                                            .when(can_jump, |el| el.cursor_pointer()
+                                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                                .on_click(cx.listener(move |this, _, w, cx| this.jump_diagnostic(ix, w, cx)))))
+                                                    })
                                                     .when(gutter > 0., |row| row.child(
-                                                        div().flex_none().w(px(gutter)).pr(px(12.)).text_right()
+                                                        div().flex_none().w(px(gutter - if diagnostic.is_some() { 154. } else { 0. })).pr(px(12.)).text_right()
                                                             .font_family(mono.clone()).text_size(px(11.5))
                                                             .text_color(hsla(if current { FG_BRIGHT } else { MUTED_DIM }))
                                                             .child((ix + 1).to_string()),
@@ -17949,7 +20088,12 @@ impl IdeApp {
                         });
                     })
                     .child(div().size(px(8.)).rounded_full().bg(status_color))
-                    .child(div().child(self.status_detail.clone())),
+                    .child(div().child(match &self.stop_request {
+                        Some(_) if self.resetting_libraries => "重置逻辑库已排队，等待当前 SAS 调用返回".to_string(),
+                        Some(stop) if stop.timed_out => "停止等待超时，SAS 可能仍在执行".to_string(),
+                        Some(_) => "已请求停止，等待 SAS 回执…".to_string(),
+                        None => self.status_detail.clone(),
+                    })),
             )
             .child(
                 h_flex()
@@ -17978,7 +20122,12 @@ impl IdeApp {
             )
             .child(position)
             .child(div().child("空格: 4"))
-            .child(div().child("UTF-8"))
+            .when_some(self.active_tab().filter(|t| t.is_editor()), |s, tab| {
+                let encoding = source_encoding(tab.disk_stamp.as_ref()).unwrap_or(if tab.is_sas() {
+                    SourceEncoding::Utf8Bom
+                } else { SourceEncoding::Utf8 });
+                s.child(div().child(encoding.label()))
+            })
             .child(div().child("LF"))
             .when_some(self.active_tab().filter(|t| t.is_editor()), |s, tab| {
                 s.child(div().child(if tab.is_sas() { "SAS" } else { "纯文本" }))
@@ -18333,9 +20482,9 @@ impl IdeApp {
                         .px_3()
                         .rounded(px(5.))
                         .text_size(px(12.5))
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             app.update(cx, |this, cx| {
-                                this.restart_and_apply_update(staged.clone(), cx)
+                                this.restart_and_apply_update(staged.clone(), window, cx)
                             });
                         })
                         .into_any_element(),
@@ -18487,9 +20636,7 @@ impl IdeApp {
 
 impl Render for IdeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.find.target.is_some_and(|t| !self.target_visible(t)) {
-            self.find.reset(cx);
-        }
+        self.reset_hidden_find(cx);
         if self.goto_target.is_some_and(|t| !self.target_visible(t)) {
             self.cancel_goto();
         }
@@ -18667,6 +20814,12 @@ impl Render for IdeApp {
             .on_action(cx.listener(|this, _: &UncommentLines, window, cx| {
                 this.comment_active_editor(true, true, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &TransformToLowercase, window, cx| {
+                this.transform_active_editor_case(false, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TransformToUppercase, window, cx| {
+                this.transform_active_editor_case(true, true, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &AddSelectionToSnippet, window, cx| {
                 this.open_add_snippet_from_selection(window, cx);
             }))
@@ -18837,6 +20990,10 @@ mod search_tests {
         Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
     };
     use std::{fs, path::Path};
+
+    fn successful_run() -> super::BatchOutcome {
+        super::BatchOutcome::Finished { summary: Default::default(), elapsed_ms: 0, rtf_mismatch: false }
+    }
 
     fn open_workspace<'a>(
         cx: &'a mut TestAppContext,
@@ -19171,6 +21328,46 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn theme_reload_reports_recovery_without_rewriting_empty_main(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (view, cx) = open_workspace(cx, dir.path());
+        fs::write(&path, "").unwrap();
+        fs::write(crate::projects::backup_path(&path), r#"{"workbench.colorTheme":"One Dark"}"#).unwrap();
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            app.maybe_reload_config_after_save(&path, cx);
+            assert_eq!(app.current_theme().id, "One Dark");
+            assert!(app.log_lines.iter().any(|line| line.text.contains("settings.json 文件损坏")));
+            assert!(app.status_detail.contains("已从备份"));
+        }));
+        assert_eq!(fs::read_to_string(path).unwrap(), "");
+    }
+
+    #[gpui_kit::test]
+    fn theme_settings_bom_editor_saves_and_reloads(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = "\u{feff}{}\r\n";
+        fs::write(&path, original).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.open_path(path.clone(), w, cx)));
+        cx.run_until_parked();
+        let draft = r#"{"workbench.colorTheme":"One Dark"}"#;
+        press(cx, "ctrl-a");
+        cx.simulate_input(draft);
+        press(cx, "ctrl-s");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("\u{feff}{draft}"));
+        assert_eq!(fs::read_to_string(crate::projects::backup_path(&path)).unwrap(), original);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.current_theme().id, "One Dark");
+            assert!(!app.active_tab().unwrap().dirty);
+            assert!(!app.log_lines.iter().any(|line| line.text.contains("settings.json 文件损坏")));
+        });
+    }
+
+    #[gpui_kit::test]
     fn theme_settings_editor_reload_and_conflict(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -19208,6 +21405,7 @@ mod search_tests {
         press(cx, "ctrl-s");
         cx.run_until_parked();
         cx.update(|_, cx| {
+            assert_eq!(fs::read_to_string(crate::projects::backup_path(&path)).unwrap(), saved);
             assert_eq!(view.read(cx).current_theme().id, "Dark High Contrast");
             assert_eq!(super::ACTIVE_PALETTE.get(), super::Palette::ContrastDark);
         });
@@ -19425,24 +21623,24 @@ mod search_tests {
         for (range, expected) in [(0..15, "data test;\nrun;"), (15..15, full), (15..16, full)] {
             cx.update(|_, cx| editor.update(cx, |state, cx| state.set_selected_range(range, cx)));
             press(cx, "f3");
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == expected));
             // 执行期间绿色播放按钮应切换为红色停止按钮。
             cx.update(|w, cx| {
                 let gid = view.read(cx).active_group_id;
                 w.render_frame(cx);
                 assert!(w.try_find(format!("tab-bar-run-{gid}")).is_none());
                 assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_some());
-                view.update(cx, |app, cx| app.finish_run(None, cx));
+                view.update(cx, |app, cx| app.finish_run(successful_run(), cx));
                 w.render_frame(cx);
                 assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_none());
                 w.click(format!("tab-bar-run-{gid}"), cx);
             });
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == expected));
             cx.update(|_, cx| {
-                view.update(cx, |app, cx| app.finish_run(None, cx));
+                view.update(cx, |app, cx| app.finish_run(successful_run(), cx));
             });
         }
-        // 点击红色停止按钮应发送 Cancel 并裁剪排队的 submitted_files。
+        // 停止后等待每条提交的实际回执，不能提前进入 Ready。
         press(cx, "f3");
         press(cx, "f3");
         assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
@@ -19452,8 +21650,10 @@ mod search_tests {
             assert_eq!(view.read(cx).submitted_files.len(), 2);
             w.render_frame(cx);
             w.click(format!("tab-bar-stop-{gid}"), cx);
-            assert_eq!(view.read(cx).submitted_files.len(), 1);
-            view.update(cx, |app, cx| app.finish_run(None, cx));
+            assert_eq!(view.read(cx).submitted_files.len(), 2);
+            view.update(cx, |app, cx| app.finish_run(successful_run(), cx));
+            assert!(view.read(cx).status == super::EngineStatus::Running);
+            view.update(cx, |app, cx| app.on_engine_event(EngineEvent::RunSkipped, w, cx));
             assert!(view.read(cx).status == super::EngineStatus::Ready);
         });
         assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
@@ -19491,6 +21691,608 @@ mod search_tests {
     fn choose_find_scope(cx: &mut VisualTestContext, index: usize) {
         cx.update(|w, cx| { w.render_frame(cx); w.click("find-scope", cx); });
         cx.update(|w, cx| { w.render_frame(cx); w.within("popup-menu").click(index, cx); });
+    }
+
+    fn large_find_text(tail: &str) -> String {
+        format!("{}{tail}", "x='中文';\r\n".repeat(11000))
+    }
+
+    fn advance_find(cx: &mut VisualTestContext, millis: u64) {
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(millis));
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_debounce_cache_scope_and_pending_steps(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let text = large_find_text("目标; 目标x;\r\n/* 目标 */\r\n'目标';");
+        let ranges: Vec<_> = text.match_indices("目标").map(|(i, s)| i..i + s.len()).collect();
+        fs::write(dir.path().join("large.sas"), &text).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|_, cx| view.read(cx).active_tab().unwrap().editor().unwrap().clone());
+        press(cx, "ctrl-f");
+        cx.simulate_input("目");
+        advance_find(cx, 80);
+        let (old, doc) = cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            (Arc::downgrade(&panel.pending.as_ref().unwrap().ticket), panel.document.clone().unwrap())
+        });
+        cx.simulate_input("标");
+        press(cx, "enter");
+        press(cx, "shift-enter");
+        cx.update(|w, cx| w.click("find-previous", cx));
+        advance_find(cx, 119);
+        assert_eq!(old.strong_count(), 0);
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            // 同一份正文、不同的请求：迟到的错误不能覆盖新查询，也不能拿走它的步进。
+            let stale = super::FindResults { error: Some("old".into()), ..Default::default() };
+            app.finish_find(&old, &doc, super::FindScope::All, stale, cx);
+            assert_eq!(app.find.pending.as_ref().unwrap().steps, -1);
+            assert!(app.find.results.hits.is_empty() && app.find.results.error.is_none());
+            assert!(doc.text.get().is_none());
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+        }));
+        advance_find(cx, 1);
+        cx.update(|w, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.pending.is_none());
+            assert_eq!(panel.marks.as_ref().unwrap().get_ranges(cx), ranges);
+            assert_eq!(editor.read(cx).selected_range(), ranges[3]);
+            assert_eq!(panel.results.current, 3);
+            assert!(doc.text.get().is_some() && doc.comments.get().is_none());
+            w.render_frame(cx);
+            w.click("find-word", cx);
+        });
+        cx.update(|w, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.results.hits.is_empty());
+            assert!(panel.marks.as_ref().unwrap().get_ranges(cx).is_empty());
+            assert!(panel.current_mark.as_ref().unwrap().get_ranges(cx).is_empty());
+            w.render_frame(cx);
+            w.click("find-next", cx);
+        });
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert_eq!(panel.results.hits.len(), 3);
+            assert_eq!(editor.read(cx).selected_range(), ranges[0]);
+        });
+        choose_find_scope(cx, 1);
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert_eq!(panel.marks.as_ref().unwrap().get_ranges(cx), [ranges[0].clone(), ranges[3].clone()]);
+            assert_eq!(doc.comments.get().unwrap().len(), 1);
+        });
+        choose_find_scope(cx, 2);
+        advance_find(cx, 120);
+        cx.update(|w, cx| {
+            let panel = &view.read(cx).find;
+            assert!(Arc::ptr_eq(panel.document.as_ref().unwrap(), &doc));
+            assert_eq!(panel.marks.as_ref().unwrap().get_ranges(cx), [ranges[2].clone()]);
+            w.render_frame(cx);
+            w.click("find-regex", cx);
+        });
+        press(cx, "ctrl-a");
+        cx.simulate_input("[");
+        advance_find(cx, 120);
+        cx.update(|_, cx| assert!(view.read(cx).find.results.error.is_some()));
+        press(cx, "ctrl-a");
+        cx.simulate_input("^目标");
+        choose_find_scope(cx, 1);
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.results.error.is_none());
+            assert_eq!(panel.marks.as_ref().unwrap().get_ranges(cx), [ranges[0].clone()]);
+            assert!(Arc::ptr_eq(panel.document.as_ref().unwrap(), &doc));
+        });
+        press(cx, "ctrl-f");
+        press(cx, "backspace");
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.query.text.is_empty() && panel.pending.is_none() && panel.document.is_none());
+            assert!(panel.marks.as_ref().unwrap().get_ranges(cx).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_cursor_edit_and_undo_supersede_navigation(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let text = large_find_text("one; one;");
+        fs::write(dir.path().join("large.sas"), &text).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|_, cx| view.read(cx).active_tab().unwrap().editor().unwrap().clone());
+        press(cx, "ctrl-f");
+        cx.simulate_input("one");
+        press(cx, "enter");
+        let doc = cx.update(|w, cx| {
+            let doc = view.read(cx).find.document.clone().unwrap();
+            editor.update(cx, |state, cx| {
+                state.set_selected_range(1..1, cx);
+                state.focus(w, cx);
+            });
+            doc
+        });
+        cx.update(|_, cx| {
+            let pending = view.read(cx).find.pending.as_ref().unwrap();
+            assert!(pending.reveal_at.is_none());
+            assert_eq!(pending.steps, 0);
+        });
+        advance_find(cx, 120);
+        cx.update(|_, cx| assert_eq!(editor.read(cx).selected_range(), 1..1));
+        cx.simulate_input("one;");
+        let changed = cx.update(|_, cx| {
+            let app = view.read(cx);
+            let changed = app.find.document.clone().unwrap();
+            assert!(!Arc::ptr_eq(&doc, &changed));
+            assert_eq!(changed.revision, app.active_tab().unwrap().edit_revision);
+            assert!(changed.revision > doc.revision);
+            assert!(app.find.results.hits.is_empty());
+            changed
+        });
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).find.results.hits.len(), 3);
+            assert_eq!(editor.read(cx).selected_range(), 5..5);
+        });
+        press(cx, "ctrl-z");
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert!(!Arc::ptr_eq(&changed, panel.document.as_ref().unwrap()));
+            assert_eq!(panel.results.hits.len(), 2);
+            assert!(editor.read(cx).text() == text.as_str());
+            assert_eq!(editor.read(cx).selected_range(), 1..1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_replace_waits_then_reselects_and_undoes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let original = large_find_text("中文 v12;\r\nv34; v56;");
+        fs::write(dir.path().join("large.sas"), &original).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|_, cx| view.read(cx).active_tab().unwrap().editor().unwrap().clone());
+        press(cx, "ctrl-h");
+        cx.update(|w, cx| w.click("find-regex", cx));
+        cx.simulate_input(r"v(\d+)");
+        press(cx, "tab");
+        cx.simulate_input("值$1");
+        press(cx, "enter");
+        press(cx, "ctrl-enter");
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            assert!(!view.read(cx).active_tab().unwrap().dirty);
+            assert!(editor.read(cx).text() == original.as_str());
+            assert_eq!(editor.read(cx).selected_text().to_string(), "v12");
+        });
+        press(cx, "enter");
+        press(cx, "ctrl-enter");
+        advance_find(cx, 120);
+        let first = original.replacen("v12", "值12", 1);
+        cx.update(|_, cx| {
+            assert!(editor.read(cx).text() == first.as_str());
+            assert_eq!(editor.read(cx).selected_text().to_string(), "v34");
+            assert_eq!(view.read(cx).find.results.hits.len(), 2);
+        });
+        press(cx, "ctrl-enter");
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            assert!(editor.read(cx).text() == original.replace('v', "值").as_str());
+            assert!(view.read(cx).find.results.hits.is_empty());
+        });
+        press(cx, "escape");
+        press(cx, "ctrl-z");
+        cx.update(|_, cx| assert!(editor.read(cx).text() == first.as_str()));
+        press(cx, "ctrl-z");
+        cx.update(|_, cx| assert!(editor.read(cx).text() == original.as_str()));
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_replace_selection_preserves_user_range(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let original = large_find_text("中文 v0; v1; /* v2 */\r\nv3; v4;");
+        fs::write(dir.path().join("large.sas"), &original).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let range = original.find('0').unwrap()..original.find('4').unwrap();
+        let editor = cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |s, cx| {
+                s.set_selected_range(range.clone(), cx);
+                s.focus(w, cx);
+            });
+            editor
+        });
+        press(cx, "ctrl-h");
+        cx.update(|w, cx| w.click("find-regex", cx));
+        cx.simulate_input(r"v(\d+)");
+        press(cx, "tab");
+        cx.simulate_input("值$1");
+        choose_find_scope(cx, 1);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.replace_find(super::ReplaceTarget::Selection, w, cx);
+            assert!(editor.read(cx).text() == original.as_str());
+        }));
+        advance_find(cx, 120);
+        cx.update(|w, cx| {
+            let panel = &view.read(cx).find;
+            assert_eq!(panel.selection, Some(range));
+            assert_eq!(panel.selection_hits().len(), 2);
+            w.render_frame(cx);
+            w.click("replace-selection", cx);
+        });
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let expected = original.replace("v1", "值1").replace("v3", "值3");
+            assert!(editor.read(cx).text() == expected.as_str());
+            assert_eq!(editor.read(cx).selected_text().to_string(), "0; 值1; /* v2 */\r\n值3; v");
+            assert!(view.read(cx).find.selection_hits().is_empty());
+            assert_eq!(view.read(cx).find.results.hits.len(), 2);
+        });
+        press(cx, "escape");
+        press(cx, "ctrl-z");
+        cx.update(|_, cx| assert!(editor.read(cx).text() == original.as_str()));
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_same_size_change_blocks_old_replace_and_navigation(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let a = large_find_text("old; new; new;");
+        let b = large_find_text("new; old; new;");
+        let c = large_find_text("new; new; old;");
+        fs::write(dir.path().join("large.sas"), &a).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-h");
+        cx.simulate_input("old");
+        press(cx, "tab");
+        cx.simulate_input("bad");
+        advance_find(cx, 120);
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            let original = app.find.document.clone().unwrap();
+            assert_eq!(app.find.results.active().unwrap().range.start, a.find("old").unwrap());
+            // set_value 不发送 Change；模拟在调用方显式刷新之前立即执行替换。
+            editor.update(cx, |s, cx| s.set_value(b.clone(), w, cx));
+            assert_eq!(app.active_tab().unwrap().edit_revision, original.revision);
+            app.replace_find(super::ReplaceTarget::All, w, cx);
+            assert!(editor.read(cx).text() == b.as_str());
+            assert!(!Arc::ptr_eq(app.find.document.as_ref().unwrap(), &original));
+            assert!(app.find.pending.is_some() && app.find.results.hits.is_empty());
+            editor
+        }));
+        advance_find(cx, 120);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.find.results.active().unwrap().range.start, b.find("old").unwrap());
+            editor.update(cx, |s, cx| s.set_value(c.clone(), w, cx));
+            app.step_find(false, cx);
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+            assert!(app.find.pending.is_some() && app.find.results.hits.is_empty());
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).find.results.active().unwrap().range.start, c.find("old").unwrap());
+            assert!(!view.read(cx).active_tab().unwrap().dirty);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_same_size_change_during_scan_rejects_old_result(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let before = large_find_text("old; new;");
+        let after = large_find_text("new; old;");
+        fs::write(dir.path().join("large.sas"), &before).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-f");
+        cx.simulate_input("old");
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            let request = std::sync::Arc::downgrade(&app.find.pending.as_ref().unwrap().ticket);
+            let doc = app.find.document.clone().unwrap();
+            let results = doc.search(&app.find.query, super::FindScope::All, || request.strong_count() == 0);
+            assert_eq!(results.active().unwrap().range.start, before.find("old").unwrap());
+            editor.update(cx, |s, cx| s.set_value(after.clone(), w, cx));
+            app.finish_find(&request, &doc, super::FindScope::All, results, cx);
+            assert!(app.find.pending.is_some() && app.find.results.hits.is_empty());
+            assert!(app.find.marks.as_ref().unwrap().get_ranges(cx).is_empty());
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+            editor
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).find.results.active().unwrap().range.start, after.find("old").unwrap());
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_disk_sync_and_extension_change_refresh_scope(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.sas");
+        let plain = path.with_extension("txt");
+        let before = large_find_text("old; new; /* old */");
+        let after = large_find_text("new; old; /* old */");
+        fs::write(&path, &before).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-f");
+        cx.simulate_input("old");
+        choose_find_scope(cx, 1);
+        advance_find(cx, 120);
+        let old = cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.find.results.hits.len(), 1);
+            assert_eq!(app.find.results.active().unwrap().range.start, before.find("old").unwrap());
+            app.refresh_find(true, cx);
+            fs::write(&path, &after).unwrap();
+            app.check_visible_tabs_external_changes(w, cx);
+            (Arc::downgrade(&app.find.pending.as_ref().unwrap().ticket), app.find.document.clone().unwrap())
+        }));
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let tab = app.active_tab().unwrap();
+            assert!(tab.external_change.is_some());
+            app.sync_tab_from_disk(tab.nav_id, w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            let tab = app.active_tab().unwrap();
+            assert!(tab.external_change.is_none() && !tab.dirty);
+            assert!(tab.editor().unwrap().read(cx).text() == after.as_str());
+            assert_eq!(old.0.strong_count(), 0);
+            assert!(!Arc::ptr_eq(app.find.document.as_ref().unwrap(), &old.1));
+            let current = Arc::downgrade(&app.find.pending.as_ref().unwrap().ticket);
+            // 即使票据匹配，旧的正文快照也不能取走当前任务。
+            for request in [&old.0, &current] {
+                app.finish_find(request, &old.1, super::FindScope::Code, Default::default(), cx);
+                assert_eq!(current.strong_count(), 1);
+            }
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.find.results.hits.len(), 1);
+            assert_eq!(app.find.results.active().unwrap().range.start, after.find("old").unwrap());
+            fs::rename(&path, &plain).unwrap();
+            app.rewrite_moved_paths(&[(path.clone(), plain.clone())], cx);
+            assert!(app.find.results.hits.is_empty());
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.find.results.hits.len(), 2);
+            fs::rename(&plain, &path).unwrap();
+            app.rewrite_moved_paths(&[(plain, path)], cx);
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| assert_eq!(view.read(cx).find.results.hits.len(), 1));
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_workspace_replace_updates_clean_buffer(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.sas");
+        let body = large_find_text("old; new;");
+        fs::write(&path, format!("\u{feff}{body}")).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-shift-h");
+        cx.simulate_input("old");
+        press(cx, "enter");
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.search.results.as_ref().unwrap().files.len(), 1);
+            app.search.replacement.update(cx, |s, cx| s.set_value("new", w, cx));
+            app.focus_active_editor(w, cx);
+        }));
+        press(cx, "ctrl-f");
+        cx.simulate_input("new");
+        advance_find(cx, 120);
+        cx.update(|w, cx| {
+            assert_eq!(view.read(cx).find.results.hits.len(), 1);
+            w.render_frame(cx);
+            w.click("search-prepare-replace", cx);
+            w.click("search-confirm", cx);
+        });
+        advance_find(cx, 120);
+        let expected = body.replace("old", "new");
+        assert_eq!(fs::read_to_string(path).unwrap(), format!("\u{feff}{expected}"));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert!(!tab.dirty && tab.editor().unwrap().read(cx).text() == expected.as_str());
+            assert_eq!(app.find.results.hits.len(), 2);
+            assert_eq!(app.find.results.active().unwrap().range.start, expected.find("new").unwrap());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_theme_write_replaces_snapshot(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = serde_json::json!({ "custom": vec!["中文内容"; 11000], "workbench.colorTheme": "One Dark" });
+        fs::write(&path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.open_path(path.clone(), w, cx)));
+        cx.run_until_parked();
+        press(cx, "ctrl-f");
+        cx.simulate_input("System");
+        advance_find(cx, 120);
+        let doc = cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.results.hits.is_empty());
+            panel.document.clone().unwrap()
+        });
+        theme_shortcut(cx);
+        cx.simulate_input("system");
+        press(cx, "enter");
+        advance_find(cx, 120);
+        let saved = fs::read_to_string(&path).unwrap();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert!(!tab.dirty && tab.editor().unwrap().read(cx).text() == saved.as_str());
+            assert!(!std::sync::Arc::ptr_eq(app.find.document.as_ref().unwrap(), &doc));
+            assert_eq!(app.find.results.active().unwrap().range.start, saved.find("System").unwrap());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_panel_tabs_and_workspace_discard_pending(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("large.sas"), large_find_text("needle;")).unwrap();
+        fs::write(next.path().join("next.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-f");
+        cx.simulate_input("needle");
+        let ticket = |app: &IdeApp| Arc::downgrade(&app.find.pending.as_ref().unwrap().ticket);
+        let closed = cx.update(|_, cx| ticket(view.read(cx)));
+        press(cx, "escape");
+        assert_eq!(closed.strong_count(), 0);
+        press(cx, "ctrl-f");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let gid = app.active_group_id;
+            let old = ticket(app);
+            let doc = app.find.document.clone().unwrap();
+            app.push_tab(None, "other.sas".into(), &large_find_text("needle; needle;"), None, w, cx);
+            assert!(app.find.target.is_none() && app.find.document.is_none());
+            assert_eq!(old.strong_count(), 0);
+            let other = app.active_tab().unwrap().editor().unwrap().clone();
+            let other_id = app.active_tab().unwrap().nav_id;
+            app.open_find(false, w, cx);
+            let current = ticket(app);
+            let stale = super::FindResults { error: Some("old".into()), ..Default::default() };
+            app.finish_find(&old, &doc, super::FindScope::All, stale, cx);
+            assert_eq!(app.find.target, Some(FindTarget::Editor(other.entity_id())));
+            assert!(ticket(app).ptr_eq(&current) && app.find.results.error.is_none());
+            assert_eq!(other.read(cx).selected_range(), 0..0);
+            app.activate_tab(gid, 0, w, cx);
+            app.activate_tab(gid, 1, w, cx);
+            assert_eq!(current.strong_count(), 0);
+            assert!(app.find.target.is_none());
+            app.open_find(false, w, cx);
+            let closing = ticket(app);
+            app.close_confirmed_tab(other_id, w, cx);
+            assert_eq!(closing.strong_count(), 0);
+            // 新建及复用空白 QC 标签；在下一帧之前就要清掉任务。
+            for _ in 0..2 {
+                app.open_find(false, w, cx);
+                let active = ticket(app);
+                app.open_diff_tab(None, w, cx);
+                assert!(app.find.target.is_none() && app.find.document.is_none());
+                assert_eq!(active.strong_count(), 0);
+                app.activate_tab(gid, 0, w, cx);
+            }
+            assert_eq!(app.groups[0].tabs.len(), 2);
+            app.open_find(false, w, cx);
+        }));
+        advance_find(cx, 120);
+        let switching = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let marks = app.find.marks.clone().unwrap();
+            assert_eq!(marks.get_ranges(cx).len(), 1);
+            app.refresh_find(true, cx);
+            assert!(marks.get_ranges(cx).is_empty());
+            app.open_project_path(&next.path().to_string_lossy(), w, cx);
+            ticket(app)
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(switching.strong_count(), 0);
+            assert_eq!(app.workspace_dir, next.path());
+            assert!(app.find.target.is_none() && app.find.pending.is_none() && app.find.document.is_none());
+            assert_eq!(app.active_tab().unwrap().editor().unwrap().read(cx).selected_range(), 0..0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_small_unchanged_hits_now_in_a_comment_cannot_be_replaced(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let code = "   old; old;   ";
+        let comment = "/* old; old; */";
+        fs::write(dir.path().join("scope.sas"), code).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-h");
+        cx.simulate_input("old");
+        press(cx, "tab");
+        cx.simulate_input("bad");
+        choose_find_scope(cx, 1);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            assert_eq!(app.find.results.hits.len(), 2);
+            editor.update(cx, |s, cx| s.set_value(comment, w, cx));
+            app.replace_find(super::ReplaceTarget::All, w, cx);
+            assert!(editor.read(cx).text() == comment);
+            assert!(app.find.pending.is_none() && app.find.results.hits.is_empty());
+            editor.update(cx, |s, cx| s.set_value(code, w, cx));
+            app.refresh_find(true, cx);
+            assert_eq!(app.find.results.hits.len(), 2);
+            editor.update(cx, |s, cx| s.set_value(comment, w, cx));
+            app.step_find(false, cx);
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+            assert!(app.find.results.hits.is_empty());
+            assert!(app.find.marks.as_ref().unwrap().get_ranges(cx).is_empty());
+        }));
+        cx.update(|_, cx| assert!(!view.read(cx).active_tab().unwrap().dirty));
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_unchanged_hits_now_in_a_comment_clear_on_repaint(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let code = large_find_text(&format!("   old; old;   \r\n{}", large_find_text("")));
+        let comment = code.replace("   old; old;   ", "/* old; old; */");
+        assert_eq!(code.len(), comment.len());
+        assert_eq!(code.find("old"), comment.find("old"));
+        fs::write(dir.path().join("scope.sas"), code).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-f");
+        cx.simulate_input("old");
+        choose_find_scope(cx, 1);
+        advance_find(cx, 120);
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            assert_eq!(app.find.results.hits.len(), 2);
+            editor.update(cx, |s, cx| s.set_value(comment, w, cx));
+            app.repaint_theme(cx);
+            assert!(app.find.pending.is_some() && app.find.results.hits.is_empty());
+            assert!(app.find.marks.as_ref().unwrap().get_ranges(cx).is_empty());
+            assert!(app.find.current_mark.as_ref().unwrap().get_ranges(cx).is_empty());
+            editor
+        }));
+        advance_find(cx, 120);
+        cx.update(|_, cx| {
+            let panel = &view.read(cx).find;
+            assert!(panel.pending.is_none() && panel.results.hits.is_empty());
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn local_find_large_limit_blocks_bulk_replace_but_keeps_navigation(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "x='中文';\r\n";
+        let text = line.repeat(super::FIND_LIMIT + 1);
+        fs::write(dir.path().join("limit.sas"), &text).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        press(cx, "ctrl-h");
+        cx.simulate_input("中");
+        advance_find(cx, 120);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            assert!(app.find.results.limited);
+            assert_eq!(app.find.results.hits.len(), super::FIND_LIMIT);
+            app.find.selection = Some(0..text.len());
+            app.replace_find(super::ReplaceTarget::All, w, cx);
+            app.replace_find(super::ReplaceTarget::Selection, w, cx);
+            assert!(editor.read(cx).text() == text.as_str());
+            app.step_find(true, cx);
+            let last = (super::FIND_LIMIT - 1) * line.len() + line.find('中').unwrap();
+            assert_eq!(editor.read(cx).selected_range(), last..last + '中'.len_utf8());
+            assert_eq!(app.find.marks.as_ref().unwrap().get_ranges(cx).len(), super::FIND_LIMIT);
+        }));
+        cx.update(|_, cx| assert!(!view.read(cx).active_tab().unwrap().dirty));
     }
 
     #[gpui_kit::test]
@@ -19627,7 +22429,7 @@ mod search_tests {
                 w.within("popup-menu").click(index, cx);
             });
         };
-        choose_edit(cx, 12); // 编辑 > 查找
+        choose_edit(cx, 14); // 编辑 > 查找
         cx.update(|w, cx| {
             w.render_frame(cx);
             let app = view.read(cx);
@@ -19640,7 +22442,7 @@ mod search_tests {
             w.click("find-next", cx);
             assert_eq!(view.read(cx).find.results.current, 1);
         });
-        choose_edit(cx, 16); // 编辑 > 跳转到行
+        choose_edit(cx, 18); // 编辑 > 跳转到行
         cx.update(|w, cx| {
             w.render_frame(cx);
             let app = view.read(cx);
@@ -19649,14 +22451,14 @@ mod search_tests {
         });
         press(cx, "escape");
         cx.update(|w, cx| view.update(cx, |app, cx| app.focus_active_editor(w, cx)));
-        choose_edit(cx, 12);
+        choose_edit(cx, 14);
         cx.update(|w, cx| {
             w.render_frame(cx);
             assert!(matches!(view.read(cx).find.target, Some(FindTarget::Editor(_))));
             view.update(cx, |app, cx| app.close_active_tab(w, cx));
             assert!(view.read(cx).active_tab().is_none());
         });
-        choose_edit(cx, 12);
+        choose_edit(cx, 14);
         cx.update(|w, cx| {
             w.render_frame(cx);
             assert_eq!(view.read(cx).find.target, Some(FindTarget::Log));
@@ -19729,6 +22531,80 @@ mod search_tests {
             w.click(id, cx);
         });
         cx.update(|w, cx| w.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn log_diagnostics_locate_selection_and_reject_stale_editor(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let code = "set work.x;\r\n/* 中文 */\r\ndata b;\r\n  set work.x;\r\nrun;";
+        fs::write(dir.path().join("demo.sas"), code).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+        let editor = cx.update(|_, cx| view.update(cx, |app, cx| {
+            let editor = app.active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |s, cx| s.set_selected_range(code.find("data").unwrap()..code.len(), cx));
+            app.submit_selection(true, cx);
+            editor
+        }));
+        events.try_send(EngineEvent::RunStarted { debug: true }).unwrap();
+        events.try_send(EngineEvent::LogChunk("982     set work.x;\nERROR: File WORK.X does not exist.\n".into())).unwrap();
+        cx.run_until_parked();
+        append_run(&view, cx, "ERROR: File WORK.X does not exist.");
+        click_log_filter(cx, "log-filter-diagnostics");
+        let row = cx.update(|w, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.log_index.len(), 1);
+            let row = app.log_index.row(0).unwrap();
+            assert_eq!(app.log_index.diagnostics.get(row).unwrap().count, 2);
+            assert_eq!(app.log_index.errors.len(), 2);
+            w.click(("log-diagnostic", row), cx);
+            row
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let start = code.rfind("set").unwrap();
+            assert_eq!(editor.read(cx).selected_range(), start..start + "set work.x;".len());
+            editor.update(cx, |s, cx| {
+                s.set_value(code.replace("data b", "data c"), w, cx);
+                s.set_selected_range(0..0, cx);
+            });
+            view.update(cx, |app, cx| {
+                app.jump_diagnostic(row, w, cx);
+                assert!(app.status_detail.contains("变化"));
+                assert_eq!(editor.read(cx).selected_range(), 0..0);
+                app.clear_log(cx);
+                assert!(app.log_index.source.is_none() && app.log_index.diagnostics.rows.is_empty());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn log_diagnostics_reject_ambiguous_echo_and_previous_submission(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let code = "data a;\nset b;\nset b;\nrun;";
+        fs::write(dir.path().join("a.sas"), code).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, _events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_all(w, cx);
+            app.run_all(w, cx);
+            app.on_engine_event(EngineEvent::RunStarted { debug: false }, w, cx);
+        }));
+        append_run(&view, cx, "2 data a;\nWARNING: old");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(EngineEvent::RunStarted { debug: false }, w, cx);
+            app.on_engine_event(EngineEvent::LogChunk("3 set b;\nERROR: partial".into()), w, cx);
+            app.on_engine_event(EngineEvent::RunCancelled {
+                listing: String::new(), elapsed: Default::default(), reset: false, libraries: vec![],
+            }, w, cx);
+            let rows = &app.log_index.diagnostics.rows;
+            assert_eq!(rows.len(), 2);
+            assert!(app.log_index.diagnostic_echo(&app.log_lines, rows[0]).is_none());
+            let last = rows[1];
+            assert!(app.log_index.diagnostic_echo(&app.log_lines, last).is_some());
+            app.jump_diagnostic(last, w, cx);
+            assert!(app.status_detail.contains("唯一"));
+        }));
     }
 
     fn open_log_menu(cx: &mut VisualTestContext, position: Point<Pixels>) {
@@ -19834,14 +22710,14 @@ mod search_tests {
                 w.render_frame(cx);
                 assert!(w.try_find(format!("tab-bar-debug-{gid}")).is_none());
                 assert!(w.try_find(format!("tab-bar-stop-{gid}")).is_some());
-                assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: true }) if code == expected.replace("'test.log'", "log")));
+                assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: true, .. }) if code == expected.replace("'test.log'", "log")));
                 assert_eq!(editor.read(cx).value().to_string(), full);
                 assert!(!view.read(cx).active_tab().unwrap().dirty);
-                view.update(cx, |app, cx| app.finish_run(None, cx));
+                view.update(cx, |app, cx| app.finish_run(successful_run(), cx));
             });
             press(cx, "f3");
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
-            cx.update(|_, cx| view.update(cx, |app, cx| app.finish_run(None, cx)));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == expected));
+            cx.update(|_, cx| view.update(cx, |app, cx| app.finish_run(successful_run(), cx)));
         }
         assert_eq!(fs::read_to_string(path).unwrap(), full);
     }
@@ -20896,25 +23772,24 @@ mod search_tests {
         cx.update(|w, cx| {
             w.render_frame(cx);
             let file = w.find(("file-row", row)).bounds();
+            let label = w.find(("file-label", row)).bounds();
             for (id, issue, bg) in [
-                ("file-error", super::RunIssue::Error, super::ERROR_BG),
-                ("file-warning", super::RunIssue::Warning, super::WARNING_BG),
+                ("file-error", super::RunIssue::Error, super::ERROR_FG),
+                ("file-warning", super::RunIssue::Warning, super::WARNING_FG),
             ] {
                 let badge = w.try_find((id, row));
                 assert_eq!(badge.is_some(), expected == Some(issue), "{id} at row {row}");
                 if let Some(badge) = badge {
                     let bounds = badge.bounds();
-                    assert!(bounds.size.width > px(30.) && bounds.right() <= file.right());
-                    assert!(file.right() - bounds.right() <= px(10.));
-                    // GPUI 分块绘制圆角背景，分别检查左右边缘与中心的实际可见颜色。
+                    assert!((bounds.size.width - bounds.size.height).abs() <= px(0.5));
+                    assert!(bounds.size.width >= px(12.) && bounds.size.width <= px(18.));
+                    assert!(bounds.left() >= file.left() && bounds.right() <= label.left());
                     let quads = w.painted_quads();
-                    for x in [bounds.left() + px(2.), bounds.center().x, bounds.right() - px(2.)] {
-                        let sample = point(x, bounds.center().y).scale(w.scale_factor());
-                        assert!(quads.iter().any(|q| {
-                            q.background.as_solid() == Some(super::hsla(bg))
-                                && q.bounds.intersect(&q.content_mask.bounds).contains(&sample)
-                        }), "missing {id} background at {sample:?}");
-                    }
+                    let sample = bounds.center().scale(w.scale_factor());
+                    assert!(quads.iter().any(|q| {
+                        q.background.as_solid() == Some(super::hsla(bg))
+                            && q.bounds.intersect(&q.content_mask.bounds).contains(&sample)
+                    }), "missing {id} circle background at {sample:?}");
                 }
             }
         });
@@ -20942,7 +23817,7 @@ mod search_tests {
         cx.update(|w, cx| w.click(("file-row", 2usize), cx));
         cx.run_until_parked();
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "run;"));
         append_run(&view, cx, "WARNING: check\nERROR 180-322: invalid statement\n警告：检查");
         assert_run_badge(cx, 2, Some(super::RunIssue::Error));
         press(cx, "f3");
@@ -20993,7 +23868,7 @@ mod search_tests {
         cx.run_until_parked();
         press(cx, "f3");
         for expected in ["run;", "quit;", "data b; run;"] {
-            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == expected));
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == expected));
         }
         assert!(commands.try_recv().is_err());
         append_run(&view, cx, "错误：语句无效");
@@ -21015,6 +23890,651 @@ mod search_tests {
         });
     }
 
+    fn queue_programs(view: &Entity<IdeApp>, cx: &mut VisualTestContext, names: &[&str]) {
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer.selected.clear();
+            for name in names {
+                app.explorer.selected.insert(app.workspace_dir.join(name));
+            }
+            app.run_explorer_selected(w, cx);
+        }));
+        cx.run_until_parked();
+    }
+
+    fn click_queue(cx: &mut VisualTestContext, id: impl Into<ElementId>) {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(id, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_sidebar_reorders_snapshots_and_opens_only_matching_log(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.sas", "b.sas", "c.sas", "d.sas"];
+        for name in files { fs::write(dir.path().join(name), format!("%put {name};")).unwrap(); }
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put a.sas;"));
+        click_queue(cx, ("activity", ActivityView::Run as usize));
+        let c_key = cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("batch-remove", 0usize)).is_none());
+            let app = view.read(cx);
+            assert!(app.active_view == ActivityView::Run && !app.batch_stop_on_error);
+            assert_eq!(app.submitted_batch.as_ref().unwrap().source, "编辑器");
+            app.pending_runs[1].item.key
+        });
+        click_queue(cx, ("batch-up", 2usize));     // c, b, d
+        click_queue(cx, ("batch-down", 2usize));   // c, d, b
+        click_queue(cx, ("batch-remove", 2usize)); // c, b
+        fs::write(dir.path().join("c.sas"), "changed;").unwrap();
+        append_run(&view, cx, "NOTE: first");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put c.sas;"));
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            app.edit_pending_run(c_key, super::QueueAction::Remove, cx);
+            assert_eq!(app.submitted_batch.as_ref().unwrap().key, c_key);
+            assert_eq!(app.pending_runs.len(), 1);
+            assert_eq!(app.batch_history[1].item.path, dir.path().join("d.sas"));
+            assert!(matches!(app.batch_history[1].outcome, super::BatchOutcome::Skipped("已从队列移除")));
+        }));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: "WARNING: from C\nERROR: from C".into(), listing: String::new(),
+            elapsed: std::time::Duration::from_millis(23), datasets: Ok(vec![]), libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put b.sas;"));
+        append_run(&view, cx, "NOTE: last");
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            assert!(!app.has_run_work() && app.submitted_batch.is_none());
+            assert_eq!(app.batch_history.len(), 4);
+            let result = &app.batch_history[1];
+            assert_eq!(result.item.key, c_key);
+            assert_eq!(result.item.source, "磁盘");
+            assert!(matches!(result.outcome, super::BatchOutcome::Finished { summary, elapsed_ms: 23, rtf_mismatch: false }
+                if summary.errors == 1 && summary.warnings == 1));
+            app.bottom_tab = super::BottomTab::Listing;
+            app.panel_visible = false;
+        }));
+        click_queue(cx, ("batch-log", 1usize));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_tab().unwrap().path.as_ref().unwrap(), &dir.path().join("c.sas"));
+            assert!(app.panel_visible && app.bottom_tab == super::BottomTab::Log);
+            assert_eq!(app.log_index.batch_key, Some(c_key));
+            assert!(app.log_lines.iter().any(|l| l.text == "ERROR: from C"));
+        });
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "changed;"));
+        append_run(&view, cx, "NOTE: new run");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.open_batch_log(c_key, &dir.path().join("c.sas"), w, cx);
+            assert!(app.status_detail.contains("后续提交替换"));
+            assert_eq!(app.batch_history.len(), 4);
+        }));
+        click_queue(cx, "batch-clear");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.batch_history.is_empty());
+            assert!(app.log_lines.iter().any(|l| l.text == "NOTE: new run"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_stop_on_error_skips_only_its_batch_and_preserves_f3_fifo(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.sas", "b.sas", "c.sas"];
+        for name in files { fs::write(dir.path().join(name), format!("%put {name};")).unwrap(); }
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &files);
+        queue_programs(&view, cx, &files[1..]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put a.sas;"));
+        click_queue(cx, ("activity", ActivityView::Run as usize));
+        click_queue(cx, "batch-stop-on-error");
+        click_queue(cx, ("batch-up", 3usize)); // b1, b2, c1, c2
+        let (first, second) = cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.batch_stop_on_error);
+            let first = app.submitted_batch.as_ref().unwrap().key.batch;
+            let second = app.pending_runs[1].item.key.batch;
+            assert_ne!(first, second);
+            app.new_untitled(Some("quit;"), w, cx);
+            (first, second)
+        }));
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "quit;"));
+        append_run(&view, cx, "ERROR: stop first");
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.submitted_batch.is_none());
+            assert_eq!(app.submitted_files.front(), Some(&None));
+            assert_eq!(app.batch_history.len(), 3);
+            assert!(app.batch_history.iter().all(|r| r.item.key.batch == first));
+            assert!(app.batch_history.iter().skip(1).all(|r| matches!(r.outcome, super::BatchOutcome::Skipped("本批前序程序出错"))));
+            assert_eq!(app.pending_runs.len(), 2);
+            assert!(app.pending_runs.iter().all(|r| r.item.key.batch == second));
+        });
+        append_run(&view, cx, "ERROR: unrelated F3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put b.sas;"));
+        append_run(&view, cx, "WARNING: continue");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put c.sas;"));
+        append_run(&view, cx, "");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 5);
+            assert!(app.batch_history[1].outcome.issue() == Some(super::RunIssue::Warning));
+            assert!(app.batch_history[0].outcome.issue().is_none());
+            assert!(!app.has_run_work() && app.submitted_scopes.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_stop_waits_for_cancel_or_skip_and_keeps_previous_badge(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sas");
+        fs::write(&a, "run;").unwrap();
+        fs::write(dir.path().join("b.sas"), "quit;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|_, cx| view.update(cx, |app, _| { app.run_issues.insert(a.clone(), super::RunIssue::Error); }));
+        queue_programs(&view, cx, &["a.sas", "b.sas"]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        cx.run_until_parked();
+        click_queue(cx, ("activity", ActivityView::Run as usize));
+        click_queue(cx, "batch-stop");
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.stop_request.is_some() && app.pending_runs.is_empty());
+            assert_eq!(app.submitted_batch.as_ref().unwrap().path, a);
+            assert_eq!(app.batch_history.len(), 1);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Skipped("用户请求停止")));
+        });
+        events.try_send(EngineEvent::RunCancelled {
+            listing: "partial".into(), elapsed: std::time::Duration::from_millis(18), reset: true, libraries: vec![],
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.has_run_work() && app.stop_request.is_none());
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Cancelled { elapsed_ms: 18, reset: true }));
+            assert_eq!(app.listing_lines, ["partial"]);
+        });
+        queue_programs(&view, cx, &["a.sas"]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        click_queue(cx, "batch-stop");
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        events.try_send(EngineEvent::RunSkipped).unwrap();
+        events.try_send(EngineEvent::RunSkipped).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 3);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Skipped("引擎未执行")));
+            assert!(app.log_index.source.is_none());
+            assert!(app.run_issues.get(&a) == Some(&super::RunIssue::Error));
+            assert!(!app.has_run_work() && app.submitted_batch.is_none());
+        });
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_failure_and_rtf_mismatch_stop_without_inventing_sas_errors(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.sas", "b.sas"];
+        for name in files { fs::write(dir.path().join(name), "run;").unwrap(); }
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|_, cx| view.update(cx, |app, _| app.batch_stop_on_error = true));
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunFailed("失败".repeat(200))).unwrap();
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 2);
+            assert!(matches!(&app.batch_history[0].outcome, super::BatchOutcome::Failed(e) if e.chars().count() == 256));
+            assert!(matches!(app.batch_history[1].outcome, super::BatchOutcome::Skipped(_)));
+            assert!(app.log_index.source.is_none());
+        });
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::RtfPageChecks(vec![super::RtfPageCheck {
+            path: "bad.rtf".into(), file_name: "bad.rtf".into(),
+            result: Ok(crate::rtf::RtfPageCount { actual: 4, planned: 2 }),
+        }])).unwrap();
+        cx.run_until_parked();
+        append_run(&view, cx, "NOTE: done");
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 4);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Finished { summary, rtf_mismatch: true, .. }
+                if summary.errors == 0));
+            assert!(app.batch_history[0].outcome.issue() == Some(super::RunIssue::Error));
+            assert!(matches!(app.batch_history[1].outcome, super::BatchOutcome::Skipped("本批前序程序出错")));
+            assert_eq!(app.summary.errors, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_disconnect_stop_and_closed_sender_never_replay(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a.sas", "b.sas"];
+        for name in files { fs::write(dir.path().join(name), "run;").unwrap(); }
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunConnectionLost("lost".into())).unwrap();
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        events.try_send(EngineEvent::LibrariesReset {
+            libraries: Ok(libs(&["WORK"])), notice: Ok("reset".into()), reconnected: true,
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 2);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Unknown("连接中断，未重跑")));
+            assert!(matches!(app.batch_history[1].outcome, super::BatchOutcome::Skipped("连接中断")));
+            assert!(!app.has_run_work() && app.submitted_batch.is_none());
+        });
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::Stopped).unwrap();
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 4);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Unknown("引擎停止，未收到回执")));
+            assert!(matches!(app.batch_history[1].outcome, super::BatchOutcome::Skipped("引擎已停止")));
+            assert!(!app.has_run_work() && app.submitted_batch.is_none());
+        });
+        let (next, events) = mock_iom(&view, cx);
+        events.try_send(EngineEvent::WorkspaceReady { info: "next".into(), libraries: Ok(vec![]) }).unwrap();
+        cx.run_until_parked();
+        assert!(next.try_recv().is_err());
+        drop(next);
+        queue_programs(&view, cx, &files);
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history.len(), 6);
+            assert!(matches!(&app.batch_history[0].outcome, super::BatchOutcome::Failed(e) if e.contains("未提交")));
+            assert!(matches!(app.batch_history[1].outcome, super::BatchOutcome::Skipped("引擎不可用")));
+            assert!(!app.has_run_work() && app.submitted_batch.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_session_change_invalidates_inflight_load_and_approval(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sas");
+        fs::write(&a, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        let ready = || EngineEvent::WorkspaceReady { info: "new workspace".into(), libraries: Ok(vec![]) };
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer.selected.insert(a.clone());
+            app.run_explorer_selected(w, cx);
+            assert!(app.pending_run_load.is_some());
+            app.on_engine_event(ready(), w, cx);
+        }));
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        edit_active(&view, cx, "quit;");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_explorer_selected(w, cx);
+            assert!(app.confirming_unsaved);
+            app.on_engine_event(ready(), w, cx);
+        }));
+        cx.simulate_prompt_answer("使用编辑器内容运行");
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| assert!(!view.read(cx).has_run_work() && !view.read(cx).confirming_unsaved));
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_stale_log_open_cannot_activate_new_run_or_cleared_log(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let b = dir.path().join("b.sas");
+        fs::write(dir.path().join("a.sas"), "run;").unwrap();
+        fs::write(&b, "quit;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &["b.sas"]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        append_run(&view, cx, "NOTE: first B");
+        queue_programs(&view, cx, &["a.sas", "b.sas"]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        let old = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let key = app.batch_history[0].item.key;
+            app.open_batch_log(key, &b, w, cx);
+            // 读取 B 尚未回调，A 完成并触发下一次 B 提交。
+            app.finish_run(successful_run(), cx);
+            key
+        }));
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "quit;"));
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert!(app.status_detail.contains("打开期间运行日志已变化"));
+            assert_eq!(app.active_tab().unwrap().title, "a.sas");
+            let key = app.submitted_batch.as_ref().unwrap().key;
+            assert!(!app.batch_log_available(old, &b) && app.batch_log_available(key, &b));
+            app.with_output_scope(super::ProgramScope::file(&b), cx, |app, cx| app.clear_log(cx));
+            assert!(!app.batch_log_available(key, &b));
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_rename_waits_for_result_and_resumes_after_conflict_and_noop(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = ["a.sas", "b.sas", "c.sas", "d.sas", "e.sas"];
+        for name in files { fs::write(root.join(name), format!("%put {name};")).unwrap(); }
+        let (view, cx) = open_workspace(cx, root);
+        let (commands, _events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put a.sas;"));
+        let rename = |cx: &mut VisualTestContext, old: &str, new: &str| {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.start_explorer_rename(root.join(old), w, cx);
+                let input = app.explorer.renaming.as_ref().unwrap().input.clone();
+                input.update(cx, |state, cx| state.set_value(new.to_owned(), w, cx));
+                app.finish_explorer_rename(false, w, cx);
+                // 上一程序先结束，路径操作尚未回调，不能提前派发旧路径。
+                app.finish_run(successful_run(), cx);
+                assert!(app.explorer_paths_busy && app.submitted_files.is_empty());
+                assert!(commands.try_recv().is_err());
+            }));
+            cx.run_until_parked();
+        };
+        rename(cx, "b.sas", "c.sas");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put b.sas;"));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.explorer.renaming.as_ref().unwrap().error.is_some());
+            app.cancel_explorer_rename(w, cx);
+        }));
+        rename(cx, "c.sas", "c.txt");
+        assert!(root.join("c.txt").is_file());
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put d.sas;"));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.batch_history[0].item.path, root.join("c.txt"));
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Skipped("已改为非 SAS 文件")));
+            app.set_explorer_clipboard(vec![root.join("e.sas")], true, w, cx);
+            app.paste_explorer_into(root.to_owned(), w, cx);
+            app.finish_run(successful_run(), cx);
+            assert!(commands.try_recv().is_err());
+        }));
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put e.sas;"));
+        append_run(&view, cx, "NOTE: done");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.has_run_work() && app.batch_history.len() == files.len());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_directory_move_tracks_live_saved_and_pending_programs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = ["a.sas", "b.sas", "c.sas"];
+        for name in files { fs::write(root.join(name), format!("%put {name};")).unwrap(); }
+        let pack = root.join("pack");
+        let dest = root.join("dest");
+        fs::create_dir(&pack).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let (view, cx) = open_workspace(cx, root);
+        let (commands, events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put a.sas;"));
+        append_run(&view, cx, "WARNING: A");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put b.sas;"));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        cx.run_until_parked();
+        for (sources, target) in [(files.map(|name| root.join(name)).to_vec(), &pack), (vec![pack.clone()], &dest)] {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.set_explorer_clipboard(sources, true, w, cx);
+                app.paste_explorer_into(target.clone(), w, cx);
+            }));
+            cx.run_until_parked();
+        }
+        let moved = dest.join("pack");
+        let [a, b, c] = files.map(|name| moved.join(name));
+        assert!(a.is_file() && b.is_file() && c.is_file());
+        let key = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let scope = super::ProgramScope::file(&b);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&a));
+            assert_eq!(app.active_output_scope, super::ProgramScope::file(&a));
+            assert_eq!(app.batch_history[0].item.path, a);
+            assert!(app.batch_log_available(app.batch_history[0].item.key, &a));
+            assert!(app.run_issues.get(&a) == Some(&super::RunIssue::Warning));
+            let item = app.submitted_batch.as_ref().unwrap();
+            assert_eq!(item.path, b);
+            let key = item.key;
+            assert!(app.batch_log_available(key, &b) && !app.batch_log_available(key, &root.join("b.sas")));
+            assert_eq!(app.submitted_files[0].as_ref(), Some(&b));
+            assert_eq!(app.submitted_scopes[0], scope);
+            assert_eq!(app.active_running_scope.as_ref(), Some(&scope));
+            assert_eq!(app.pending_runs[0].item.path, c);
+            app.request_explorer_delete(vec![moved.clone()], w, cx);
+            app.confirm_explorer_delete(w, cx);
+            assert!(!app.deleting_files());
+            assert!(app.explorer_delete_modal.as_ref().unwrap().error_hint.as_deref().unwrap().contains("已提交"));
+            app.close_explorer_delete_modal(w, cx);
+            key
+        }));
+        fs::write(&c, "changed;").unwrap();
+        append_run(&view, cx, "ERROR: moved B");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put c.sas;"));
+        append_run(&view, cx, "NOTE: C");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.run_issues.get(&b) == Some(&super::RunIssue::Error));
+            assert_eq!(app.batch_history[0].item.path, c);
+            assert_eq!(app.batch_history[1].item.key, key);
+            app.open_batch_log(key, &b, w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&b));
+            assert!(app.log_lines.iter().any(|l| l.text == "ERROR: moved B"));
+            assert!(!app.has_run_work());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_partial_move_resumes_at_actual_paths(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = ["a.sas", "b.sas", "c.sas"];
+        for name in files { fs::write(root.join(name), format!("%put {name};")).unwrap(); }
+        let dest = root.join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("c.sas"), "existing;").unwrap();
+        let (view, cx) = open_workspace(cx, root);
+        let (commands, _events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &files);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put a.sas;"));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.set_explorer_clipboard(vec![root.join("b.sas"), root.join("c.sas")], true, w, cx);
+            app.paste_explorer_into(dest.clone(), w, cx);
+            app.finish_run(successful_run(), cx);
+            assert!(commands.try_recv().is_err());
+        }));
+        cx.run_until_parked();
+        assert!(dest.join("b.sas").is_file() && !root.join("b.sas").exists());
+        assert_eq!(fs::read_to_string(dest.join("c.sas")).unwrap(), "existing;");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put b.sas;"));
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.submitted_batch.as_ref().unwrap().path, dest.join("b.sas"));
+            assert_eq!(app.pending_runs[0].item.path, root.join("c.sas"));
+            assert_eq!(app.explorer_clipboard.as_ref().unwrap().paths, vec![root.join("c.sas")]);
+            assert!(app.log_lines.iter().any(|l| l.text.contains("同名")));
+        });
+        append_run(&view, cx, "ERROR: moved");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put c.sas;"));
+        append_run(&view, cx, "NOTE: not moved");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history[0].item.path, root.join("c.sas"));
+            assert!(app.batch_log_available(app.batch_history[1].item.key, &dest.join("b.sas")));
+            assert!(!app.has_run_work());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_delete_blocks_submitted_skips_removed_and_resumes_after_partial_failure(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a.sas", "b.sas", "c.sas", "other.txt"] {
+            fs::write(root.join(name), format!("%put {name};")).unwrap();
+        }
+        let a = root.join("a.sas");
+        let b = root.join("b.sas");
+        let other = root.join("other.txt");
+        let (view, cx) = open_workspace(cx, root);
+        let (commands, _events) = mock_iom(&view, cx);
+        queue_programs(&view, cx, &["a.sas", "b.sas"]);
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put a.sas;"));
+        append_run(&view, cx, "ERROR: A");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put b.sas;"));
+        queue_programs(&view, cx, &["a.sas", "c.sas"]);
+        let old = cx.update(|w, cx| view.update(cx, |app, cx| {
+            let old = app.batch_history[0].item.key;
+            assert!(app.batch_log_available(old, &a));
+            app.request_explorer_delete(vec![b.clone()], w, cx);
+            app.confirm_explorer_delete(w, cx);
+            assert!(!app.deleting_files());
+            assert!(app.explorer_delete_modal.as_ref().unwrap().error_hint.as_deref().unwrap().contains("已提交"));
+            app.close_explorer_delete_modal(w, cx);
+            app.request_explorer_delete(vec![a.clone(), other.clone()], w, cx);
+            fs::rename(&other, root.join("elsewhere.txt")).unwrap();
+            app.confirm_explorer_delete(w, cx);
+            assert!(app.deleting_files());
+            app.run_selection(w, cx);
+            assert!(app.status_detail.contains("正在删除"));
+            app.finish_run(successful_run(), cx);
+            assert!(commands.try_recv().is_err());
+            old
+        }));
+        cx.run_until_parked();
+        assert!(!a.exists() && b.is_file());
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "%put c.sas;"));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let modal = app.explorer_delete_modal.as_ref().unwrap();
+            assert!(!modal.busy && modal.error_hint.is_some());
+            assert_eq!(modal.items, vec![(other, false)]);
+            assert!(!app.batch_log_available(old, &a) && !app.run_issues.contains_key(&a));
+            assert!(app.batch_history.iter().all(|r| r.item.key != old));
+            assert_eq!(app.batch_history[0].item.path, a);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Skipped("文件已删除")));
+            app.close_explorer_delete_modal(w, cx);
+        }));
+        append_run(&view, cx, "NOTE: C");
+        cx.update(|_, cx| assert!(!view.read(cx).has_run_work()));
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_history_evicts_oldest_summaries(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            for ordinal in 0..=super::BATCH_HISTORY_LIMIT {
+                app.record_batch_result(super::BatchItem {
+                    key: super::BatchKey { batch: 1, ordinal }, path: dir.path().join("test.sas"), source: "磁盘",
+                }, successful_run());
+            }
+            assert_eq!(app.batch_history.len(), super::BATCH_HISTORY_LIMIT);
+            assert_eq!(app.batch_history.front().unwrap().item.key.ordinal, super::BATCH_HISTORY_LIMIT);
+            assert_eq!(app.batch_history.back().unwrap().item.key.ordinal, 1);
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_confirms_editor_and_freezes_disk_before_first_submit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sas");
+        let b = dir.path().join("b.sas");
+        fs::write(&a, "old;").unwrap();
+        fs::write(&b, "original;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        edit_active(&view, cx, "new;");
+        let batch = |cx: &mut VisualTestContext, answer: &str| {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.explorer.selected.extend([a.clone(), b.clone()]);
+                app.run_explorer_selected(w, cx);
+            }));
+            assert!(commands.try_recv().is_err());
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+        };
+        batch(cx, "取消");
+        batch(cx, "使用编辑器内容运行");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "new;"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "old;");
+        fs::write(&b, "changed;").unwrap();
+        append_run(&view, cx, "");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "original;"));
+        append_run(&view, cx, "");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.batch_history[1].item.source, "未保存编辑器");
+            assert_eq!(app.batch_history[0].item.source, "磁盘");
+        });
+        batch(cx, "保存并运行");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new;");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "new;"));
+        cx.update(|_, cx| assert!(!view.read(cx).active_tab().unwrap().dirty));
+    }
+
+    #[gpui_kit::test]
+    fn batch_run_rejects_stale_confirmation_cancelled_load_and_missing_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sas");
+        let b = dir.path().join("b.sas");
+        fs::write(&a, "old;").unwrap();
+        fs::write(&b, "original;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        edit_active(&view, cx, "new;");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer.selected.extend([a.clone(), b.clone()]);
+            app.run_explorer_selected(w, cx);
+        }));
+        edit_active(&view, cx, "different;");
+        cx.simulate_prompt_answer("使用编辑器内容运行");
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer.selected.remove(&a);
+            app.run_explorer_selected(w, cx);
+            app.cancel_run(w, cx);
+        }));
+        cx.run_until_parked();
+        fs::remove_file(&b).unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer.selected.insert(a.clone());
+            app.run_explorer_selected(w, cx);
+        }));
+        cx.simulate_prompt_answer("使用编辑器内容运行");
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| assert!(view.read(cx).pending_run_load.is_none()));
+    }
+
     #[gpui_kit::test]
     fn explorer_run_badge_batch_failure_and_interleaved_f3(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -21034,27 +24554,27 @@ mod search_tests {
                 app.auto_preload_catalog = false;
                 app.engine = engine;
                 app.run_explorer_selected(w, cx);
-                assert_eq!(app.pending_runs.len(), 3);
+                assert!(app.pending_run_load.is_some());
             });
         });
         cx.run_until_parked();
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "run;"));
         assert!(commands.try_recv().is_err());
         cx.update(|w, cx| view.update(cx, |app, cx| {
             app.on_engine_event(EngineEvent::RunFailed("工作区尚未就绪".into()), w, cx);
         }));
         cx.run_until_parked();
         assert_run_badge(cx, 0, Some(super::RunIssue::Error));
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "quit;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "quit;"));
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "run;"));
         append_run(&view, cx, "WARNING: check");
         assert_run_badge(cx, 3, Some(super::RunIssue::Warning));
         assert_run_badge(cx, 0, None);
         assert!(commands.try_recv().is_err());
         append_run(&view, cx, "NOTE: completed");
         cx.run_until_parked();
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data e; run;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "data e; run;"));
         append_run(&view, cx, "");
         assert_run_badge(cx, 0, None);
         assert_run_badge(cx, 3, Some(super::RunIssue::Warning));
@@ -21062,6 +24582,10 @@ mod search_tests {
             let app = view.read(cx);
             assert!(app.pending_runs.is_empty() && app.submitted_files.is_empty());
             assert_eq!(app.run_issues.len(), 1);
+            assert_eq!(app.batch_history.len(), 3);
+            assert!(matches!(&app.batch_history[2].outcome, super::BatchOutcome::Failed(e) if e == "工作区尚未就绪"));
+            assert!(app.batch_history[1].outcome.issue() == Some(super::RunIssue::Warning));
+            assert!(app.batch_history[0].outcome.issue().is_none());
         });
     }
 
@@ -21591,7 +25115,7 @@ mod search_tests {
             w.render_frame(cx);
             assert!(w.try_find("explorer-delete-modal").is_some());
             assert!(w.try_find("explorer-delete-dirty-warning").is_some());
-            assert_eq!(view.read(cx).explorer_delete_modal.as_ref().unwrap().dirty_count, 1);
+            assert_eq!(view.read(cx).explorer_delete_modal.as_ref().unwrap().dirty_versions.len(), 1);
         });
         press(cx, "escape");
         cx.run_until_parked();
@@ -21609,6 +25133,10 @@ mod search_tests {
         cx.update(|w, cx| {
             w.render_frame(cx);
             w.click("explorer-delete-confirm", cx);
+            view.update(cx, |app, cx| {
+                app.close_explorer_delete_modal(w, cx);
+                assert!(app.deleting_files());
+            });
         });
         cx.run_until_parked();
         assert!(!file.exists());
@@ -21673,11 +25201,30 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|w, cx| {
             view.update(cx, |app, cx| {
+                assert!(!app.engine.session_open());
+                app.run_explorer_selected(w, cx);
+                assert!(app.status_detail.contains("尚未就绪"));
+                assert!(!app.has_run_work());
+            });
+        });
+        let (commands, events) = mock_iom(&view, cx);
+        events.try_send(EngineEvent::WorkspaceReady {
+            info: "mock IOM".into(), libraries: Ok(libs(&["WORK"])),
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                assert!(app.status == super::EngineStatus::Ready && !app.has_run_work());
                 app.status = super::EngineStatus::Running;
                 app.run_explorer_selected(w, cx);
-                assert_eq!(app.pending_runs.len(), 1);
-                assert_eq!(app.pending_runs.front(), Some(&program));
             });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.pending_runs.len(), 1);
+            assert_eq!(app.pending_runs.front().map(|r| &r.item.path), Some(&program));
         });
     }
 
@@ -21799,6 +25346,50 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn workspace_replace_gb18030_jump_and_keep_encoding_after_ascii(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sas");
+        let encoding = super::SourceEncoding::Gb18030;
+        fs::write(&path, encoding.encode("x='中文𠀀';\r\n").unwrap()).unwrap();
+        fs::write(dir.path().join("bad.sas"), b"binary\0").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            w.press("ctrl-shift-h", cx);
+            w.input("中文𠀀", cx);
+            w.press("enter", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let results = view.read(cx).search.results.as_ref().unwrap();
+            assert_eq!(results.files[0].encoding, Some(encoding));
+            assert!(results.skip_reasons[0].contains("bad.sas"));
+            w.render_frame(cx);
+            assert!(w.try_find("search-skipped").is_some());
+            w.click(("search-hit", 1usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.editor().unwrap().read(cx).selected_text().to_string(), "中文𠀀");
+            w.click(("input", view.read(cx).search.replacement.entity_id()), cx);
+            w.input("ascii", cx);
+            w.click("search-prepare-replace", cx);
+            w.click("search-confirm", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            let stamp = tab.disk_stamp.as_ref().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes, b"x='ascii';\r\n");
+            assert_eq!(stamp.encoding, encoding);
+            assert_eq!(stamp.content_crc32, crc32fast::hash(&bytes));
+            assert_eq!(stamp.len, bytes.len() as u64);
+            assert!(!tab.dirty && tab.editor().unwrap().read(cx).text() == "x='ascii';\r\n");
+        });
+    }
+
+    #[gpui_kit::test]
     fn workspace_replace_checks_scope_and_keeps_unsaved_edits(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let [a, b, c] = ["a.sas", "b.sas", "c.sas"].map(|name| dir.path().join(name));
@@ -21860,7 +25451,7 @@ mod search_tests {
             let tab = app.active_tab().unwrap();
             assert!(!tab.dirty);
             let expected = "\u{feff}中文\r\nnew;\r\n";
-            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), expected);
+            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), &expected[3..]);
             assert_eq!(fs::read_to_string(&b).unwrap(), expected);
             assert_eq!(fs::read_to_string(&c).unwrap(), "old");
             assert_eq!(fs::read_to_string(&a).unwrap(), "saved");
@@ -21877,21 +25468,299 @@ mod search_tests {
         });
     }
 
+    #[test]
+    fn save_checks_content_deletion_and_bom_before_replacing() {
+        use super::{SaveError, write_editor_checked};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check.sas");
+        let stamp = write_editor_checked(&path, "abc", None, None).unwrap();
+        let stamp = write_editor_checked(&path, "def", Some(stamp.encoding), Some(&stamp)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFdef");
+        fs::write(&path, b"\xEF\xBB\xBFxyz").unwrap();
+        let Err(SaveError::Conflict(Some(current))) = write_editor_checked(&path, "local", Some(stamp.encoding), Some(&stamp))
+            else { panic!("must detect same-size changes") };
+        assert_eq!(fs::read(&path).unwrap(), b"\xEF\xBB\xBFxyz");
+        assert!(matches!(write_editor_checked(&path, "new", None, None), Err(SaveError::Conflict(Some(_)))));
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(write_editor_checked(&path, "abc", Some(stamp.encoding), Some(&current)), Err(SaveError::Conflict(None))));
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn edit_active(view: &Entity<IdeApp>, cx: &mut VisualTestContext, text: &str) {
+        cx.update(|w, cx| view.update(cx, |app, cx| app.focus_active_editor(w, cx)));
+        press(cx, "ctrl-a");
+        cx.simulate_input(text);
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).active_tab().unwrap().dirty));
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_close_targets_original_tab_and_saves_before_removal(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sas");
+        fs::write(&file, "old").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        edit_active(&view, cx, "new");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.close_active_tab(w, cx);
+            app.request_close_window(w, cx);
+        }));
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.active_tab().unwrap().dirty);
+            app.close_active_tab(w, cx);
+            app.new_untitled(None, w, cx);
+            app.groups[0].tabs.swap(0, 1);
+        }));
+        cx.simulate_prompt_answer("保存");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(file).unwrap(), "new");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.groups[0].tabs.len(), 1);
+            assert!(app.active_tab().unwrap().path.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_untitled_cancel_restart_window_and_discard(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        edit_active(&view, cx, "first");
+        cx.update(|w, cx| view.update(cx, |app, cx| app.request_close_window(w, cx)));
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.restart_and_apply_update(dir.path().join("unused.exe"), w, cx);
+        }));
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| app.close_active_tab(w, cx)));
+        cx.simulate_prompt_answer("保存"); // 测试环境模拟另存为取消。
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.active_tab().unwrap().dirty);
+            app.close_active_tab(w, cx);
+        }));
+        edit_active(&view, cx, "edited again");
+        cx.simulate_prompt_answer("不保存");
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.active_tab().unwrap().editor().unwrap().read(cx).value().as_str(), "edited again");
+            app.close_active_tab(w, cx);
+        }));
+        cx.simulate_prompt_answer("不保存");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).active_tab().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_switch_checks_all_tabs_and_rechecks_disk_conflicts(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let next = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sas");
+        let b = dir.path().join("b.sas");
+        fs::write(&a, "old a").unwrap();
+        fs::write(&b, "old b").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        edit_active(&view, cx, "new a");
+        cx.update(|w, cx| view.update(cx, |app, cx| app.open_path(b.clone(), w, cx)));
+        cx.run_until_parked();
+        edit_active(&view, cx, "new b");
+        let switch = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.open_project_path(&next.path().to_string_lossy(), w, cx);
+            }));
+            cx.run_until_parked();
+        };
+        switch(cx);
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).workspace_dir, dir.path()));
+        fs::write(&b, "other").unwrap();
+        switch(cx);
+        cx.simulate_prompt_answer("全部保存");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&a).unwrap(), "new a");
+        fs::write(&b, "again").unwrap();
+        cx.simulate_prompt_answer("覆盖磁盘文件");
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "again");
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).workspace_dir, dir.path());
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+        });
+        switch(cx);
+        cx.simulate_prompt_answer("保存");
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("覆盖磁盘文件");
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "new b");
+        cx.update(|_, cx| assert_eq!(view.read(cx).workspace_dir, next.path()));
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_save_failure_or_in_progress_keeps_editor(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sas");
+        fs::write(&file, "old").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        edit_active(&view, cx, "new");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.save_active(w, cx);
+            app.close_active_tab(w, cx);
+        }));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.close_active_tab(w, cx)));
+        cx.simulate_prompt_answer("保存");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.confirming_unsaved && app.saving_tabs.is_empty());
+            assert!(app.active_tab().unwrap().dirty);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editor_encoding_follows_sync_not_conflict_target(cx: &mut TestAppContext) {
+        use super::SourceEncoding;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sas");
+        fs::write(&path, b"%put \xd6\xd0\xce\xc4;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.editor().unwrap().read(cx).value().as_str(), "%put 中文;");
+            assert_eq!(tab.disk_stamp.as_ref().unwrap().encoding, SourceEncoding::Gb18030);
+        });
+        edit_active(&view, cx, "%put 中文1;");
+        fs::write(&path, "\u{feff}conflict;").unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| app.save_active(w, cx)));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("覆盖磁盘文件");
+        cx.run_until_parked();
+        assert_eq!(fs::read(&path).unwrap(), b"%put \xd6\xd0\xce\xc41;");
+        fs::write(&path, "\u{feff}同步;").unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx)));
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.sync_tab_from_disk(app.active_tab().unwrap().nav_id, w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.editor().unwrap().read(cx).value().as_str(), "同步;");
+            assert_eq!(tab.disk_stamp.as_ref().unwrap().encoding, SourceEncoding::Utf8Bom);
+        });
+        edit_active(&view, cx, "保存;");
+        cx.update(|w, cx| view.update(cx, |app, cx| app.save_active(w, cx)));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}保存;");
+        let (_, stamp) = super::read_editor_text_with_stamp(&path).unwrap();
+        assert!(matches!(super::write_editor_checked(&path, "中文", Some(SourceEncoding::Ansi(1252)), Some(&stamp)),
+            Err(super::SaveError::Io(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}保存;");
+    }
+
+    #[gpui_kit::test]
+    fn save_repeats_in_order_and_sync_keeps_new_edits(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sas");
+        fs::write(&path, "one").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            for text in ["two", "three", "four"] {
+                editor.update(cx, |e, cx| e.set_value(text, w, cx));
+                view.update(cx, |app, cx| app.save_active(w, cx));
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "four");
+        fs::write(&path, "external").unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx)));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            let id = tab.nav_id;
+            let editor = tab.editor().unwrap().clone();
+            assert!(tab.external_change.is_some());
+            view.update(cx, |app, cx| app.sync_tab_from_disk(id, w, cx));
+            editor.update(cx, |e, cx| e.set_value("during sync", w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.editor().unwrap().read(cx).value().as_str(), "during sync");
+            assert!(!tab.external_change.as_ref().unwrap().syncing);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn save_and_sync_do_not_race_explorer_path_changes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sas");
+        let dest = dir.path().join("sub");
+        fs::create_dir(&dest).unwrap();
+        fs::write(&path, "original").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        fs::write(&path, "external").unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx)));
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let id = app.active_tab().unwrap().nav_id;
+            app.set_explorer_clipboard(vec![path.clone()], true, w, cx);
+            app.sync_tab_from_disk(id, w, cx);
+            assert!(app.file_operation_busy());
+            app.start_explorer_rename(path.clone(), w, cx);
+            app.paste_explorer_into(dest.clone(), w, cx);
+            assert!(app.explorer.renaming.is_none() && !app.explorer_paths_busy);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!view.read(cx).file_operation_busy()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        edit_active(&view, cx, "local");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.paste_explorer_into(dest.clone(), w, cx);
+            assert!(app.explorer_paths_busy);
+            app.save_active(w, cx);
+            assert!(app.saving_tabs.is_empty());
+        }));
+        cx.run_until_parked();
+        let moved = dest.join("a.sas");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(!app.file_operation_busy());
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&moved));
+            assert!(app.active_tab().unwrap().dirty);
+            app.save_active(w, cx);
+            app.start_explorer_rename(moved.clone(), w, cx);
+            assert!(app.explorer.renaming.is_none());
+        }));
+        cx.run_until_parked();
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(moved).unwrap(), "local");
+    }
+
     #[gpui_kit::test]
     fn new_sas_file_saves_with_utf8_bom(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (view, cx) = open_workspace(cx, root);
         let code = "data test;\n  x = 1;\nrun;\n";
-        let (gid, idx) = cx.update(|_, cx| {
-            let app = view.read(cx);
-            let group = app.active_group().unwrap();
-            (group.id, group.active_tab)
-        });
         let new_path = root.join("new.sas");
-        view.update(cx, |app, cx| {
-            app.finish_save(new_path.clone(), code.into(), gid, idx, cx);
-        });
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let id = app.active_tab().unwrap().nav_id;
+            app.save_snapshot(id, Some(new_path.clone()), code.into(), w, cx).detach();
+        }));
         cx.run_until_parked();
         let bytes = fs::read(&new_path).unwrap();
         assert_eq!(bytes, [b"\xEF\xBB\xBF".as_slice(), code.as_bytes()].concat());
@@ -21899,26 +25768,23 @@ mod search_tests {
         // 已存在的非空文件保持原编码，不额外添加 BOM。
         let legacy = root.join("legacy.sas");
         fs::write(&legacy, "run;").unwrap();
-        view.update(cx, |app, cx| {
-            app.finish_save(legacy.clone(), "quit;".into(), gid, idx, cx);
-        });
-        cx.run_until_parked();
+        let (_, stamp) = super::read_editor_text_with_stamp(&legacy).unwrap();
+        super::write_editor_checked(&legacy, "quit;", Some(stamp.encoding), Some(&stamp)).unwrap();
         assert_eq!(fs::read(&legacy).unwrap(), b"quit;");
 
         // 资源管理器新建的空 .sas 文件首次保存时补上 BOM。
         let empty = root.join("EMPTY.SAS");
         fs::write(&empty, "").unwrap();
-        view.update(cx, |app, cx| {
-            app.finish_save(empty.clone(), "run;".into(), gid, idx, cx);
-        });
-        cx.run_until_parked();
+        let (_, stamp) = super::read_editor_text_with_stamp(&empty).unwrap();
+        super::write_editor_checked(&empty, "run;", super::source_encoding(Some(&stamp)), Some(&stamp)).unwrap();
         assert_eq!(fs::read(&empty).unwrap(), b"\xEF\xBB\xBFrun;");
 
-        assert_eq!(super::editor_save_bytes(&root.join("note.txt"), "text", true), b"text");
-        assert_eq!(
-            super::editor_save_bytes(&root.join("bom.sas"), "\u{feff}run;", true),
-            "\u{feff}run;".as_bytes()
-        );
+        let note = root.join("note.txt");
+        super::write_editor_checked(&note, "text", None, None).unwrap();
+        assert_eq!(fs::read(&note).unwrap(), b"text");
+        let bom = root.join("bom.sas");
+        super::write_editor_checked(&bom, "\u{feff}run;", None, None).unwrap();
+        assert_eq!(fs::read(&bom).unwrap(), "\u{feff}run;".as_bytes());
     }
 
     fn mock_iom(
@@ -21941,6 +25807,73 @@ mod search_tests {
 
     fn libs(names: &[&str]) -> Vec<LibraryInfo> {
         names.iter().map(|&name| LibraryInfo { name: name.into() }).collect()
+    }
+
+    #[gpui_kit::test]
+    fn completion_request_debounce_and_session_isolation(cx: &mut TestAppContext) {
+        use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, root.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.new_untitled(None, w, cx);
+            app.dataset_catalog.write().unwrap().set_libraries(vec!["OLD".into(), "NEW".into()]);
+        }));
+        let prefix = format!("/* {} */\n", "中".repeat(45000));
+        let request = |cx: &mut VisualTestContext, code: &str, manual: bool| {
+            let response = Arc::new(Mutex::new(None));
+            let slot = response.clone();
+            cx.update(|w, cx| {
+                let state = view.read(cx).active_tab().unwrap().editor().unwrap().read(cx);
+                let provider = state.lsp().completion_provider.clone().unwrap();
+                let text = gpui_kit::base::input::Rope::from(format!("{prefix}{code}").as_str());
+                let trigger = CompletionContext {
+                    trigger_kind: if manual { CompletionTriggerKind::INVOKED } else { CompletionTriggerKind::TRIGGER_CHARACTER },
+                    trigger_character: None,
+                };
+                let task = provider.completions(&text, text.len(), trigger, w, cx);
+                cx.spawn(async move |_| {
+                    let CompletionResponse::Array(items) = task.await.unwrap() else { panic!() };
+                    *slot.lock().unwrap() = Some(items.len());
+                }).detach();
+            });
+            cx.run_until_parked();
+            response
+        };
+        let advance = |cx: &mut VisualTestContext, millis| {
+            cx.background_executor.advance_clock(Duration::from_millis(millis));
+            cx.run_until_parked();
+        };
+        let first = request(cx, "set old.", false);
+        let next = request(cx, "set new.", false);
+        advance(cx, 149);
+        assert!(commands.try_recv().is_err());
+        assert!(next.lock().unwrap().is_none());
+        advance(cx, 1);
+        assert_eq!(*first.lock().unwrap(), Some(0));
+        assert!(next.lock().unwrap().is_some());
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "NEW"));
+        assert!(commands.try_recv().is_err());
+        let manual = request(cx, "proc c", true);
+        assert!(manual.lock().unwrap().unwrap() > 0);
+        for new_workspace in [true, false] {
+            let stale = request(cx, "set old.", false);
+            cx.update(|_, cx| view.update(cx, |app, _| {
+                app.engine.pause_session();
+                app.resume_workspace(new_workspace);
+            }));
+            advance(cx, 150);
+            assert_eq!(*stale.lock().unwrap(), Some(0));
+            assert!(commands.try_recv().is_err());
+        }
+        request(cx, "set old.", true);
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "OLD"));
+        request(cx, "data out; set work.test(keep=", true);
+        request(cx, "data out; set work.test(keep=", true);
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadDatasetColumns { lib, name }) if lib == "WORK" && name == "TEST"));
+        assert!(commands.try_recv().is_err());
     }
 
     #[gpui_kit::test]
@@ -22185,6 +26118,472 @@ mod search_tests {
             assert_eq!(view.read(cx).library_error.as_deref(), Some("SAS 引擎已停止"));
             assert!(!view.read(cx).refreshing_libraries);
         });
+    }
+
+    #[gpui_kit::test]
+    fn stop_waits_for_each_receipt_and_keeps_cancelled_output(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sas");
+        fs::write(&path, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_issues.insert(path.clone(), super::RunIssue::Error);
+            app.run_all(w, cx);
+            app.run_all(w, cx);
+            app.cancel_run(w, cx);
+            app.cancel_run(w, cx);
+            app.run_all(w, cx);
+            app.explorer.selected.insert(path.clone());
+            app.run_explorer_selected(w, cx);
+            assert!(!app.can_reset_libraries());
+        }));
+        cx.run_until_parked();
+        for _ in 0..2 { assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. }))); }
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        assert!(commands.try_recv().is_err());
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::LogChunk("NOTE: late log".into())).unwrap();
+        events.try_send(EngineEvent::RunCancelled {
+            listing: "partial".into(), elapsed: Duration::from_millis(23), reset: false, libraries: libs(&["WORK"]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.status == super::EngineStatus::Running && app.stop_request.is_some());
+            assert_eq!(app.submitted_files.len(), 1);
+            assert_eq!(app.last_elapsed_ms, Some(23));
+            assert_eq!(app.listing_lines, ["partial"]);
+            assert!(app.log_lines.iter().any(|l| l.text.contains("late log")));
+            assert!(app.log_lines.iter().any(|l| l.text.contains("输出可能不完整")));
+            assert_eq!(app.libraries[0].name, "WORK");
+        });
+        events.try_send(EngineEvent::RunSkipped).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.status == super::EngineStatus::Ready && app.stop_request.is_none());
+            assert!(app.status_detail.contains("已响应停止"));
+            assert!(matches!(app.run_issues.get(&path), Some(super::RunIssue::Error)));
+            app.run_all(w, cx);
+        }));
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(!app.status_detail.contains("超时"));
+            app.cancel_run(w, cx);
+        }));
+        append_run(&view, cx, "NOTE: finished");
+        cx.update(|_, cx| assert!(view.read(cx).status_detail.contains("未中断本次执行")));
+    }
+
+    #[gpui_kit::test]
+    fn stop_timeout_preserves_running_state_until_reset_receipts(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_all(w, cx);
+            app.cancel_run(w, cx);
+            app.reset_libraries(false, cx);
+            assert!(!app.resetting_libraries);
+        }));
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert!(app.status_detail.contains("超时") && app.can_reset_libraries());
+            assert!(app.project_switch_blocked_by_run(cx));
+            app.reset_libraries(false, cx);
+            app.reset_libraries(false, cx);
+            assert!(app.status == super::EngineStatus::Running && app.resetting_libraries);
+            assert!(!app.can_reset_libraries());
+            assert_eq!(app.submitted_scopes.len(), 1);
+        }));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        assert!(commands.try_recv().is_err());
+        events.try_send(EngineEvent::RunCancelled {
+            listing: String::new(), elapsed: Default::default(), reset: true, libraries: libs(&["OLD"]),
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.status == super::EngineStatus::Connecting && app.libraries.is_empty());
+            assert!(app.status_detail.contains("已重置 SAS 语言服务"));
+        });
+        events.try_send(EngineEvent::LibrariesReset {
+            libraries: Ok(libs(&["NEW"])), notice: Ok("reset".into()), reconnected: true,
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            assert!(app.status == super::EngineStatus::Ready && app.stop_request.is_none());
+            assert!(!app.project_switch_blocked_by_run(cx));
+            assert_eq!(app.libraries[0].name, "NEW");
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn stop_connection_loss_and_closed_channel_do_not_report_ready(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_all(w, cx);
+            app.run_all(w, cx);
+            app.cancel_run(w, cx);
+        }));
+        events.try_send(EngineEvent::RunConnectionLost("reset failed".into())).unwrap();
+        events.try_send(EngineEvent::RunSkipped).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.status == super::EngineStatus::Connecting);
+            assert!(app.stop_request.is_none() && !app.can_reset_libraries());
+            assert!(app.status_detail.contains("连接异常"));
+            assert!(app.log_lines.iter().any(|l| l.text.contains("reset failed")));
+            app.run_all(w, cx);
+            assert!(app.submitted_files.is_empty());
+        }));
+        assert_eq!(commands.try_iter().filter(|c| matches!(c, Command::ResetLibraries)).count(), 1);
+        drop(events);
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            assert!(app.submitted_files.is_empty() && app.stop_request.is_none());
+            assert!(matches!(app.status, super::EngineStatus::Failed(_)));
+            assert!(app.status_detail.contains("已停止"));
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_reuses_timeout_reset_and_keeps_remote_edits_isolated(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let path = "/auto/m.sas";
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_all(w, cx);
+            app.cancel_run(w, cx);
+            app.open_remote_macro_tab(path.into(), "%macro m; %mend;".into(), Default::default(), w, cx);
+        }));
+        edit_active(&view, cx, "local draft;");
+        cx.background_executor.advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, cx| {
+            app.reset_libraries(false, cx);
+            assert!(app.resetting_libraries);
+        }));
+        events.try_send(EngineEvent::RunConnectionLost("lost".into())).unwrap();
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.recovering_session && app.find_tab_by_remote_source(path).is_none());
+            let tab = app.active_tab().unwrap();
+            assert!(tab.dirty && tab.detached_remote && tab.title.contains("旧会话"));
+            assert_eq!(tab.editor().unwrap().read(cx).value().as_str(), "local draft;");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_only_on_loss_and_restore_original_sender_on_switch_error(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| app.run_all(w, cx)));
+        events.try_send(EngineEvent::RunFailed("ordinary error".into())).unwrap();
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(commands.try_recv().is_err());
+        let old = cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.status == super::EngineStatus::Ready);
+            let old = app.engine.command_sender();
+            app.iom_open = true;
+            app.iom_host_input.update(cx, |input, cx| input.set_value("mock", w, cx));
+            app.iom_port_input.update(cx, |input, cx| input.set_value("8591", w, cx));
+            app.apply_iom_connect(w, cx);
+            old
+        }));
+        assert!(matches!(commands.try_recv(), Ok(Command::Connect { .. })));
+        assert!(!old.load_dataset_page("WORK", "X", None, 10, 10, 1));
+        let catalog = cx.update(|_, cx| view.read(cx).dataset_catalog.clone());
+        assert!(catalog.write().unwrap().claim_columns_load("WORK", "X"));
+        events.try_send(EngineEvent::ConnectFailed { error: "failed".into(), still_connected: Some("original".into()) }).unwrap();
+        cx.run_until_parked();
+        assert!(catalog.write().unwrap().claim_columns_load("WORK", "X"));
+        assert!(old.load_dataset_page("WORK", "X", None, 10, 10, 1));
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadDatasetPage { .. })));
+        cx.update(|w, cx| view.update(cx, |app, cx| app.apply_iom_connect(w, cx)));
+        assert!(matches!(commands.try_recv(), Ok(Command::Connect { .. })));
+        events.try_send(EngineEvent::WorkspaceReady { info: "new".into(), libraries: Ok(vec![]) }).unwrap();
+        cx.run_until_parked();
+        assert!(!old.load_dataset_page("WORK", "X", None, 10, 10, 1));
+        assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_all(w, cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+            drop(commands);
+            app.cancel_run(w, cx);
+            assert!(matches!(app.status, super::EngineStatus::Failed(_)) && app.submitted_files.is_empty());
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_discards_old_requests_and_does_not_replay(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.run_all(w, cx);
+            app.run_all(w, cx);
+            app.pending_runs.push_back(super::PendingRun {
+                item: super::BatchItem {
+                    key: super::BatchKey { batch: 1, ordinal: 0 },
+                    path: dir.path().join("old.sas"), source: "磁盘",
+                },
+                code: "old;".into(),
+            });
+        }));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        events.try_send(EngineEvent::RunConnectionLost("lost".into())).unwrap();
+        events.try_send(EngineEvent::WorkspaceReady { info: "late".into(), libraries: Ok(libs(&["OLD"])) }).unwrap();
+        events.try_send(EngineEvent::LibrariesRefreshed(Ok(libs(&["OLD"])))).unwrap();
+        events.try_send(EngineEvent::RunConnectionLost("duplicate".into())).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.recovering_session && app.libraries.is_empty() && app.pending_runs.is_empty());
+            assert_eq!(app.submitted_files.len(), 1);
+            app.reset_libraries(false, cx);
+            app.run_all(w, cx);
+            assert!(app.project_switch_blocked_by_run(cx));
+            app.iom_open = true;
+            app.apply_iom_connect(w, cx);
+            assert!(!app.iom_connecting);
+            app.iom_open = false;
+        }));
+        assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        events.try_send(EngineEvent::RunSkipped).unwrap();
+        for name in ["NEW", "STALE"] {
+            events.try_send(EngineEvent::LibrariesReset {
+                libraries: Ok(libs(&[name])), notice: Ok("reset".into()), reconnected: true,
+            }).unwrap();
+        }
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.status == super::EngineStatus::Ready && app.submitted_scopes.is_empty());
+            assert_eq!(app.libraries[0].name, "NEW");
+            assert!(app.status_detail.contains("未重跑"));
+            app.run_all(w, cx);
+        }));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_failed_probe_requires_manual_retry_and_ignores_old_channel(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("run.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_, stale) = mock_iom(&view, cx);
+        let (commands, events) = mock_iom(&view, cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| app.run_all(w, cx)));
+        events.try_send(EngineEvent::RunConnectionLost("lost".into())).unwrap();
+        events.try_send(EngineEvent::LibrariesReset {
+            libraries: Err("probe failed".into()), notice: Ok("reset".into()), reconnected: true,
+        }).unwrap();
+        cx.run_until_parked();
+        stale.try_send(EngineEvent::WorkspaceReady { info: "old".into(), libraries: Ok(libs(&["OLD"])) }).unwrap();
+        drop(stale);
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(matches!(app.status, super::EngineStatus::Failed(_)) && app.can_reset_libraries());
+            assert!(app.libraries.is_empty() && app.status_detail.contains("自动重连失败"));
+            app.run_all(w, cx);
+            assert!(commands.try_recv().is_err());
+            app.reset_libraries(false, cx);
+            assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn project_switch_waits_for_running_and_submitted_programs(cx: &mut TestAppContext) {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a1 = a.path().join("a1.sas");
+        let a2 = a.path().join("a2.sas");
+        fs::write(&a1, "data a1; run;").unwrap();
+        fs::write(&a2, "data a2; run;").unwrap();
+        fs::write(b.path().join("b.sas"), "data b; run;").unwrap();
+        let (view, cx) = open_workspace(cx, a.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let switch = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.open_project_path(&b.path().to_string_lossy(), w, cx);
+            }));
+            cx.run_until_parked();
+        };
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer.selected.extend([a1.clone(), a2.clone()]);
+            app.run_explorer_selected(w, cx);
+        }));
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "data a1; run;"));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        cx.run_until_parked();
+        switch(cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.workspace_dir, a.path());
+            assert!(app.status_detail.contains("停止"));
+            assert_eq!(app.pending_runs.front().map(|r| &r.item.path), Some(&a2));
+            app.run_all(w, cx);
+            app.cancel_run(w, cx);
+            assert!(app.pending_runs.is_empty());
+            assert_eq!(app.submitted_scopes.len(), 2);
+        }));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        // 同步回退路径中，停止请求后仍可能收到旧程序的完整输出。
+        events.try_send(EngineEvent::LogChunk("ERROR: old project\n".into())).unwrap();
+        events.try_send(EngineEvent::RunFinished {
+            log: String::new(), listing: "old listing".into(), elapsed: Default::default(),
+            datasets: Ok(vec![]), libraries: Ok(vec![]),
+        }).unwrap();
+        cx.run_until_parked();
+        // 即使状态因其他事件变回 Ready，也不能把未回执的提交留给项目 B。
+        cx.update(|_, cx| view.update(cx, |app, _| app.status = super::EngineStatus::Ready));
+        switch(cx);
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.workspace_dir, a.path());
+            assert_eq!(app.submitted_files.len(), 1);
+            assert!(app.log_lines.iter().any(|l| l.text.contains("old project")));
+            assert_eq!(app.batch_history.len(), 2);
+            assert!(matches!(app.batch_history[0].outcome, super::BatchOutcome::Finished { summary, .. } if summary.errors == 1));
+            assert!(!app.batch_log_available(app.batch_history[0].item.key, &a1));
+        });
+        events.try_send(EngineEvent::RunSkipped).unwrap();
+        cx.run_until_parked();
+        switch(cx);
+        assert!(matches!(commands.try_recv(), Ok(Command::ResetLibraries)));
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.workspace_dir, b.path());
+            assert!(app.submitted_files.is_empty() && app.submitted_scopes.is_empty());
+            assert!(app.active_running_scope.is_none() && app.run_issues.is_empty());
+            assert!(app.batch_history.is_empty() && app.submitted_batch.is_none());
+            assert!(app.listing_lines.is_empty() && app.saved_outputs.is_empty());
+            app.run_all(w, cx);
+            assert!(app.submitted_files.is_empty() && app.status_detail.contains("尚未就绪"));
+        }));
+        events.try_send(EngineEvent::LibrariesReset {
+            libraries: Ok(libs(&["WORK"])), notice: Ok("reset".into()), reconnected: true,
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.run_all(w, cx)));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "data b; run;"));
+        events.try_send(EngineEvent::RunStarted { debug: false }).unwrap();
+        events.try_send(EngineEvent::LogChunk("NOTE: new project\n".into())).unwrap();
+        cx.run_until_parked();
+        append_run(&view, cx, "");
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.log_lines.iter().any(|l| l.text.contains("new project")));
+            assert!(!app.log_lines.iter().any(|l| l.text.contains("old project")));
+            assert!(app.submitted_scopes.is_empty() && app.submitted_files.is_empty());
+        });
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn project_switch_invalidates_pending_read_only_after_approval(cx: &mut TestAppContext) {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let file = a.path().join("a.sas");
+        fs::write(&file, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, a.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        let switch = |cx: &mut VisualTestContext, path: &Path| {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.open_project_path(&path.to_string_lossy(), w, cx);
+            }));
+            cx.run_until_parked();
+        };
+        edit_active(&view, cx, "quit;");
+        // 固定在后台读取尚未回调的状态，不依赖文件系统与 UI 调度的先后顺序。
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            app.pending_runs.push_back(super::PendingRun {
+                item: super::BatchItem {
+                    key: super::BatchKey { batch: 7, ordinal: 0 },
+                    path: file.clone(), source: "磁盘",
+                },
+                code: "run;".into(),
+            });
+            app.pending_run_load = Some(file.clone());
+            app.run_load_seq = 7;
+        }));
+        switch(cx, &b.path().join("missing"));
+        assert!(!cx.has_pending_prompt());
+        switch(cx, b.path());
+        cx.simulate_prompt_answer("取消");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.workspace_dir, a.path());
+            assert_eq!(app.run_load_seq, 7);
+            assert_eq!(app.pending_run_load.as_ref(), Some(&file));
+            assert_eq!(app.pending_runs.front().map(|r| &r.item.path), Some(&file));
+        });
+        switch(cx, b.path());
+        cx.simulate_prompt_answer("不保存");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.workspace_dir, b.path());
+            assert_ne!(app.run_load_seq, 7);
+            assert!(app.pending_run_load.is_none() && app.pending_runs.is_empty());
+        });
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn project_switch_rechecks_submits_during_unsaved_prompt(cx: &mut TestAppContext) {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::write(a.path().join("a.sas"), "run;").unwrap();
+        let (view, cx) = open_workspace(cx, a.path());
+        let (commands, events) = mock_iom(&view, cx);
+        edit_active(&view, cx, "quit;");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.open_project_path(&b.path().to_string_lossy(), w, cx);
+        }));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.run_all(w, cx)));
+        cx.simulate_prompt_answer("不保存");
+        cx.run_until_parked();
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, .. }) if code == "quit;"));
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert_eq!(app.workspace_dir, a.path());
+            assert!(app.active_tab().unwrap().dirty);
+        });
+        events.try_send(EngineEvent::RunFailed("failed".into())).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).submitted_scopes.is_empty()));
     }
 
     #[gpui_kit::test]
@@ -22717,45 +27116,48 @@ mod search_tests {
             editor.update(cx, |state, cx| state.set_selected_range(0..7, cx));
         });
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data a;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "data a;"));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
-            assert_eq!(texts, vec!["──── 提交 1 行 SAS 代码 ────"]);
+            assert_eq!(texts.len(), 1);
+            assert!(texts[0].starts_with("──── 提交 1 行 SAS 代码 · 编辑器快照"));
         });
 
         // 1b. 调试运行选中片段时，同样先清空旧日志。
         cx.update(|_, cx| {
             view.update(cx, |app, cx| {
-                app.finish_run(None, cx);
+                app.finish_run(successful_run(), cx);
                 app.push_log_lines(super::LogKind::Note, "NOTE: stale before debug");
                 app.submit_selection(true, cx);
             });
         });
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: true }) if code == "data a;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: true, .. }) if code == "data a;"));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
-            assert_eq!(texts, vec!["──── 提交 1 行 SAS 代码 ────"]);
+            assert_eq!(texts.len(), 1);
+            assert!(texts[0].starts_with("──── 提交 1 行 SAS 代码 · 编辑器快照"));
         });
 
         // 2. 未选中文本按 F3 运行整份文件时，先清空旧日志。
         cx.update(|_, cx| {
             view.update(cx, |app, cx| {
-                app.finish_run(None, cx);
+                app.finish_run(successful_run(), cx);
                 app.push_log_lines(super::LogKind::Note, "NOTE: stale before full f3");
             });
             editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
         });
         press(cx, "f3");
-        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false }) if code == "data a;\nrun;\nquit;"));
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "data a;\nrun;\nquit;"));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
-            assert_eq!(texts, vec!["──── 提交 3 行 SAS 代码 ────"]);
+            assert_eq!(texts.len(), 1);
+            assert!(texts[0].starts_with("──── 提交 3 行 SAS 代码 · 编辑器快照"));
         });
 
         // 3. 调用 run_all 运行整份文件时，先清空旧日志。
         cx.update(|w, cx| {
             view.update(cx, |app, cx| {
-                app.finish_run(None, cx);
+                app.finish_run(successful_run(), cx);
                 app.push_log_lines(super::LogKind::Note, "NOTE: stale before run_all");
                 app.run_all(w, cx);
             });
@@ -22763,13 +27165,14 @@ mod search_tests {
         assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
-            assert_eq!(texts, vec!["──── 提交 3 行 SAS 代码 ────"]);
+            assert_eq!(texts.len(), 1);
+            assert!(texts[0].starts_with("──── 提交 3 行 SAS 代码 · 编辑器快照"));
         });
 
         // 4. 资源管理器运行整份文件时，先清空旧日志并保留“运行/提交”分隔行。
         cx.update(|w, cx| {
             view.update(cx, |app, cx| {
-                app.finish_run(None, cx);
+                app.finish_run(successful_run(), cx);
                 app.push_log_lines(super::LogKind::Note, "NOTE: stale before explorer run");
             });
             w.click(("file-row", 0usize), cx);
@@ -22779,17 +27182,16 @@ mod search_tests {
         assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
         cx.update(|_, cx| {
             let texts: Vec<_> = view.read(cx).log_lines.iter().map(|l| l.text.as_str()).collect();
-            assert_eq!(
-                texts,
-                vec!["──── 运行 demo.sas ────", "──── 提交 3 行 SAS 代码 ────"]
-            );
+            assert_eq!(texts.len(), 2);
+            assert_eq!(texts[0], "──── 运行 demo.sas ────");
+            assert!(texts[1].starts_with("──── 提交 3 行 SAS 代码 · 编辑器快照"));
         });
 
         // 5. 空文件运行不应清空已有日志。
         press(cx, "ctrl-n");
         cx.update(|w, cx| {
             view.update(cx, |app, cx| {
-                app.finish_run(None, cx);
+                app.finish_run(successful_run(), cx);
                 app.push_log_lines(super::LogKind::Note, "NOTE: keep on empty");
                 app.run_all(w, cx);
             });
@@ -22876,6 +27278,195 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn diff_reuse_and_workspace_reset_discard_stale_loads(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let req = crate::diff::CompareRequest {
+            base_lib: "WORK".into(), base_name: "A".into(),
+            comp_lib: "WORK".into(), comp_name: "B".into(),
+            keys: vec![], tolerance: 0.0,
+        };
+        let load = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| view.update(cx, |app, cx| app.open_diff_tab(Some(req.clone()), w, cx)));
+            cx.run_until_parked();
+            let Ok(Command::LoadDiff { seq, .. }) = commands.try_recv() else { panic!("expected LoadDiff") };
+            seq
+        };
+        let reply = |seq| events.try_send(EngineEvent::DiffLoaded {
+            seq, req: req.clone(), result: Ok(Default::default()),
+        }).unwrap();
+        let first = load(cx);
+        let dv = cx.update(|_, cx| {
+            let super::TabContent::Diff(dv) = &view.read(cx).active_tab().unwrap().content else { panic!() };
+            dv.clone()
+        });
+        let second = load(cx);
+        assert_ne!(first, second);
+        reply(first);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(dv.read(cx).pending_seq, Some(second));
+            assert!(dv.read(cx).diff.is_none());
+        });
+        reply(second);
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(dv.read(cx).diff.is_some()));
+        let third = load(cx);
+        cx.update(|_, cx| view.update(cx, |app, cx| app.reset_diff_tabs_for_workspace(cx)));
+        reply(third);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(dv.read(cx).pending_seq, None);
+            assert!(dv.read(cx).diff.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn full_diff_routes_only_current_request_and_cancels_without_stopping_sas(cx: &mut TestAppContext) {
+        use crate::diff::{Cell, CompareRequest, Dataset};
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let req = CompareRequest {
+            base_lib: "WORK".into(), base_name: "A".into(),
+            comp_lib: "WORK".into(), comp_name: "B".into(),
+            keys: vec!["ID".into()], tolerance: 0.001,
+        };
+        cx.update(|w, cx| view.update(cx, |app, cx| app.open_diff_tab(Some(req.clone()), w, cx)));
+        let Ok(Command::LoadDiff { seq, max_rows: 50_000, .. }) = commands.try_recv() else { panic!() };
+        let data = Dataset {
+            names: vec!["ID".into(), "X".into()], rows: 1,
+            columns: vec![vec![Cell::number(1.)], vec![Cell::number(2.)]],
+            ..Default::default()
+        };
+        events.try_send(EngineEvent::DiffLoaded {
+            seq, req: req.clone(), result: Ok((data.clone(), data.clone())),
+        }).unwrap();
+        cx.run_until_parked();
+        let dv = cx.update(|w, cx| {
+            let super::TabContent::Diff(dv) = &view.read(cx).active_tab().unwrap().content else { panic!() };
+            let dv = dv.clone();
+            assert!(dv.read(cx).diff.is_some());
+            w.render_frame(cx);
+            w.click("diff-full-mode", cx);
+            w.render_frame(cx);
+            assert!(dv.read(cx).diff.is_none());
+            w.click("diff-cols-btn", cx);
+            w.render_frame(cx);
+            w.click(("diff-cols-btn", 1usize), cx);
+            dv
+        });
+        press(cx, "escape");
+        let start = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.click("diff-run", cx);
+            });
+            cx.run_until_parked();
+            let Ok(Command::FullDiff { seq, req: submitted, options }) = commands.try_recv() else { panic!("expected FullDiff") };
+            assert_eq!(submitted, req);
+            assert!(options.hidden.contains("X"));
+            assert_eq!(options.active.strong_count(), 1);
+            (seq, options)
+        };
+        let (first, first_job) = start(cx);
+        events.try_send(EngineEvent::FullDiffProgress { seq: first, left: 50_001, right: 50_000 }).unwrap();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert_eq!(dv.read(cx).full_progress(), Some((50_001, 50_000)));
+            w.render_frame(cx);
+            w.click("diff-full-cancel", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(first_job.active.strong_count(), 0);
+        assert!(commands.try_recv().is_err(), "QC 取消不能向运行队列发送 Cancel");
+        let (second, job) = start(cx);
+        assert_ne!(first, second);
+        events.try_send(EngineEvent::FullDiffProgress { seq: first, left: 55_000, right: 55_000 }).unwrap();
+        events.try_send(EngineEvent::FullDiffLoaded { seq: first, result: Err("过期".into()) }).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(dv.read(cx).pending_seq, Some(second));
+            assert_eq!(dv.read(cx).full_progress(), None);
+        });
+        let rows = || std::iter::once(Ok(vec![Cell::number(1.), Cell::number(2.)]));
+        let result = crate::diff::engine::compare_full(&data.names, &data.names, rows(), rows(),
+            &req.keys, &job.hidden, req.tolerance, |_, _| true).map(|report| report.for_request(&req));
+        events.try_send(EngineEvent::FullDiffLoaded { seq: second, result }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(job.active.strong_count(), 0);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("diff-full-export").is_some());
+            assert!(w.try_find("diff-full-next").is_none());
+            assert_eq!(dv.read(cx).pending_seq, None);
+        });
+        let (_, job) = start(cx);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("diff-quick-mode", cx);
+            w.render_frame(cx);
+            assert_eq!(job.active.strong_count(), 0);
+            w.click("diff-full-mode", cx);
+        });
+        let (_, job) = start(cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.close_confirmed_tab(app.active_tab().unwrap().nav_id, w, cx);
+        }));
+        assert_eq!(job.active.strong_count(), 0);
+        cx.update(|_, cx| assert!(dv.read(cx).pending_seq.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn full_diff_workspace_reset_and_channel_failure_end_loading(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+        let dv = cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_diff_tab(None, w, cx));
+            let super::TabContent::Diff(dv) = &view.read(cx).active_tab().unwrap().content else { panic!() };
+            let dv = dv.clone();
+            dv.update(cx, |v, _| {
+                v.left_lib = "WORK".into();
+                v.right_lib = "WORK".into();
+                v.left_ds = "A".into();
+                v.right_ds = "B".into();
+            });
+            w.render_frame(cx);
+            w.click("diff-full-mode", cx);
+            dv
+        });
+        let start = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.click("diff-run", cx);
+            });
+            cx.run_until_parked();
+        };
+        start(cx);
+        let Ok(Command::FullDiff { options, .. }) = commands.try_recv() else { panic!() };
+        cx.update(|_, cx| view.update(cx, |app, cx| app.reset_diff_tabs_for_workspace(cx)));
+        assert_eq!(options.active.strong_count(), 0);
+        start(cx);
+        let Ok(Command::FullDiff { options, .. }) = commands.try_recv() else { panic!() };
+        drop(events);
+        cx.run_until_parked();
+        assert_eq!(options.active.strong_count(), 0);
+        cx.update(|_, cx| {
+            assert!(matches!(view.read(cx).status, super::EngineStatus::Failed(_)));
+            assert!(dv.read(cx).pending_seq.is_none());
+        });
+        drop(commands);
+        start(cx);
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(dv.read(cx).pending_seq.is_none());
+            assert!(w.try_find("diff-full-cancel").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
     fn proc_compare_event_opens_diff_tab_and_renders_loaded_diff(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (view, cx) = open_workspace(cx, dir.path());
@@ -22904,6 +27495,7 @@ mod search_tests {
         };
 
         let mk = |name: &str, val: f64| crate::diff::Dataset {
+            truncated: false,
             lib: "WORK".into(),
             name: name.into(),
             metadata: Some(crate::diff::DatasetMetadata {
@@ -22949,6 +27541,271 @@ mod search_tests {
                 panic!("expected Diff tab");
             }
         });
+    }
+
+    #[test]
+    fn startup_directory_priority_and_config_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("saved");
+        let explicit = dir.path().join("explicit");
+        let path = dir.path().join("explorer.json");
+        fs::create_dir(&saved).unwrap();
+        fs::create_dir(&explicit).unwrap();
+        crate::explorer_state::save_workspace(&path, &saved, true, vec![]).unwrap();
+        let load = |root| super::StartupData::load(Some(root), Some(path.clone()));
+        assert_eq!(load(explicit.clone()).workspace_dir, explicit);
+        let fallback = load(path.clone());
+        assert_eq!(fallback.workspace_dir, saved);
+        assert!(fallback.explorer_state.workspace_for(&saved).unwrap().collapsed);
+        fs::write(&path, "{broken").unwrap();
+        fs::write(explicit.join("settings.json"), "{broken").unwrap();
+        let data = load(explicit.clone());
+        assert_eq!(data.workspace_dir, explicit);
+        assert!(data.errors.iter().any(|e| e.contains("explorer.json")));
+        assert!(data.errors.iter().any(|e| e.contains("settings.json")));
+    }
+
+    #[gpui_kit::test]
+    fn startup_view_loads_once_and_ignores_closed_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::bind_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.sas");
+        fs::write(&path, "data first; run;").unwrap();
+        fs::write(dir.path().join("settings.json"), r#"{"groupList":false}"#).unwrap();
+        let mut startup = None;
+        let (_, vcx) = cx.add_window_view(|w, cx| {
+            let view = cx.new(|cx| super::StartupView::new(w, cx, Some(dir.path().to_owned())));
+            assert!(view.read(cx).app.is_none());
+            startup = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let startup = startup.unwrap();
+        let late = vcx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = startup.read(cx).app.as_ref().unwrap().read(cx);
+            assert_eq!(app.workspace_dir, dir.path());
+            assert!(!app.project_settings.group_list);
+            assert!(!app.engine.session_open());
+            assert_eq!(app.groups[0].tabs.len(), 1);
+            assert_eq!(app.active_tab().unwrap().path.as_ref(), Some(&path));
+            let late = cx.new(|cx| super::StartupView::new(w, cx, Some(dir.path().to_owned())));
+            w.remove_window();
+            late
+        });
+        vcx.run_until_parked();
+        assert!(vcx.windows().is_empty());
+        vcx.cx.read(|cx| assert!(late.read(cx).app.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn startup_scan_and_read_yield_to_user_actions_and_workspace_epoch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let file = dir.path().join("auto.sas");
+        fs::write(&file, "data auto; run;").unwrap();
+        for refresh in [false, true] {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.reset_editors(cx);
+                app.load_initial_explorer(Default::default(), w, cx);
+                if refresh {
+                    app.refresh_files(cx);
+                } else {
+                    app.new_untitled(None, w, cx);
+                    app.close_active_tab(w, cx);
+                }
+            }));
+            cx.run_until_parked();
+            cx.update(|_, cx| assert!(view.read(cx).active_tab().is_none()));
+        }
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.open_paths(std::slice::from_ref(&file), None, Some("fallback"), w, cx);
+            app.new_untitled(Some("manual"), w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.groups[0].tabs.len(), 1);
+            assert_eq!(app.active_tab().unwrap().editor().unwrap().read(cx).value().as_str(), "manual");
+            app.open_paths(std::slice::from_ref(&file), None, None, w, cx);
+            app.workspace_epoch += 2; // A -> B -> A：同一路径，旧代际。
+        }));
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert_eq!(app.groups[0].tabs.len(), 1);
+            app.open_paths(std::slice::from_ref(&file), None, None, w, cx);
+            app.new_untitled(None, w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).active_tab().unwrap().path.as_ref(), Some(&file)));
+    }
+
+    #[gpui_kit::test]
+    fn workspace_write_coalesces_merges_and_flushes_before_close(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("first");
+        let other = dir.path().join("second");
+        let path = dir.path().join("explorer.json");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir(&other).unwrap();
+        let (view, cx) = open_workspace(cx, &root);
+        crate::explorer_state::save_workspace(&path, dir.path(), true, vec![]).unwrap();
+        let wait = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.explorer_state_path = Some(path.clone());
+            app.persist_explorer_state(cx);
+            app.queue_workspace_write(super::WorkspaceWrite::Tree {
+                path: path.clone(), root: other.clone(), collapsed: false, dirs: vec!["nested".into()],
+            }, cx);
+            app.explorer.rows[0].kind = super::FileKind::Folder { expanded: true };
+            app.explorer.collapsed = true;
+            app.persist_explorer_state(cx);
+            assert_eq!(app.workspace_writes.len(), 2);
+            assert!(app.explorer_state.workspace_for(&root).unwrap().collapsed);
+            assert!(crate::explorer_state::load_from(&path).unwrap().workspace_for(&root).is_none());
+            app.request_close_window(w, cx);
+            app.request_close_window(w, cx);
+            assert!(app.confirming_unsaved);
+            app.workspace_saving.clone().unwrap()
+        }));
+        assert_eq!(cx.windows().len(), 1);
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        assert!(wait.is_closed());
+        let saved = crate::explorer_state::load_from(&path).unwrap();
+        assert_eq!(saved.valid_last_workspace().as_ref(), Some(&root));
+        assert_eq!(saved.workspace_for(&root).unwrap().expanded_dirs, ["sub"]);
+        assert!(saved.workspace_for(&root).unwrap().collapsed);
+        assert_eq!(saved.workspace_for(&other).unwrap().expanded_dirs, ["nested"]);
+        assert!(saved.workspace_for(dir.path()).unwrap().collapsed);
+        cx.cx.read(|cx| {
+            let app = view.read(cx);
+            assert!(app.workspace_saving.is_none() && app.workspace_writes.is_empty());
+            assert_eq!(app.explorer_state, saved);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn workspace_write_surfaces_recovery_and_refuses_corrupt_copies(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("explorer.json");
+        let backup = crate::projects::backup_path(&path);
+        let (view, cx) = open_workspace(cx, dir.path());
+        fs::write(&backup, "{}").unwrap();
+        for broken in [false, true] {
+            fs::write(&path, "{corrupt").unwrap();
+            if broken { fs::write(&backup, "{old").unwrap(); }
+            cx.update(|_, cx| view.update(cx, |app, cx| {
+                app.explorer_state_path = Some(path.clone());
+                app.persist_explorer_state(cx);
+            }));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let app = view.read(cx);
+                assert!(app.workspace_saving.is_none());
+                let message = if broken { "保存资源管理器状态失败" } else { "explorer.json 文件损坏" };
+                assert!(app.log_lines.iter().any(|l| l.text.contains(message)));
+            });
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{corrupt");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{old");
+    }
+
+    #[gpui_kit::test]
+    fn workspace_write_switch_waits_and_only_latest_project_can_open(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let c = dir.path().join("c");
+        for root in [&a, &b, &c] { fs::create_dir(root).unwrap(); }
+        let (view, cx) = open_workspace(cx, &a);
+        let (done, wait) = async_channel::bounded(1);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.workspace_saving = Some(wait);
+            app.open_project_path(&b.to_string_lossy(), w, cx);
+            app.open_project_path(&c.to_string_lossy(), w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            assert_eq!(app.workspace_dir, a);
+            assert_eq!(app.workspace_epoch, 0);
+            app.workspace_saving = None;
+        }));
+        drop(done);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).workspace_dir, c);
+            assert_eq!(view.read(cx).workspace_epoch, 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn finish_exit_waits_for_next_batch_and_rechecks_update_path(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let first = dir.path().join("old.exe");
+        let second = dir.path().join("changed.exe");
+        let (done, wait) = async_channel::bounded(1);
+        let (done_again, wait_again) = async_channel::bounded(1);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.workspace_saving = Some(wait);
+            app.update_status = super::UpdateStatus::ReadyToRestart {
+                release: mock_update_release(), staged_exe: first.clone(),
+            };
+            app.restart_and_apply_update(first, w, cx);
+            assert!(app.confirming_unsaved);
+            app.workspace_saving = Some(wait_again);
+            app.update_status = super::UpdateStatus::ReadyToRestart {
+                release: mock_update_release(), staged_exe: second.clone(),
+            };
+        }));
+        drop(done);
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |app, _| {
+            assert!(app.confirming_unsaved);
+            app.workspace_saving = None;
+        }));
+        drop(done_again);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(!app.confirming_unsaved);
+            assert!(matches!(&app.update_status, super::UpdateStatus::ReadyToRestart { staged_exe, .. }
+                if staged_exe == &second));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn finish_exit_rechecks_edits_and_file_operations_after_wait(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        edit_active(&view, cx, "first");
+        for busy in [false, true] {
+            let (done, wait) = async_channel::bounded(1);
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                app.workspace_saving = Some(wait);
+                app.request_close_window(w, cx);
+            }));
+            cx.simulate_prompt_answer("不保存");
+            cx.run_until_parked();
+            if !busy { edit_active(&view, cx, "latest"); }
+            cx.update(|_, cx| view.update(cx, |app, _| {
+                assert!(app.confirming_unsaved);
+                app.workspace_saving = None;
+                app.explorer_paths_busy = busy;
+            }));
+            drop(done);
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let app = view.read(cx);
+                assert!(!app.confirming_unsaved);
+                assert!(app.status_detail.contains("已取消退出"));
+                let tab = app.active_tab().unwrap();
+                assert!(tab.dirty);
+                assert_eq!(tab.editor().unwrap().read(cx).value().as_str(), "latest");
+            });
+        }
     }
 
     fn open_with_explorer_state<'a>(
@@ -23149,6 +28006,7 @@ mod search_tests {
                 })
                 .collect();
             crate::diff::Dataset {
+                truncated: false,
                 lib: "WORK".into(),
                 name: name.into(),
                 metadata: Some(crate::diff::DatasetMetadata {
@@ -23173,7 +28031,7 @@ mod search_tests {
         let seq = cx.update(|_, cx| {
             let tab = view.read(cx).active_tab().unwrap();
             match &tab.content {
-                super::TabContent::Diff(dv) => dv.read(cx).seq,
+                super::TabContent::Diff(dv) => dv.read(cx).pending_seq.unwrap(),
                 _ => panic!("expected Diff tab"),
             }
         });
@@ -23341,6 +28199,7 @@ mod search_tests {
                 .collect();
             let names: Vec<String> = variables.iter().map(|v| v.name.clone()).collect();
             crate::diff::Dataset {
+                truncated: false,
                 lib: "WORK".into(),
                 name: name.into(),
                 metadata: Some(crate::diff::DatasetMetadata {
@@ -23377,7 +28236,7 @@ mod search_tests {
         let seq = cx.update(|_, cx| {
             let tab = view.read(cx).active_tab().unwrap();
             match &tab.content {
-                super::TabContent::Diff(dv) => dv.read(cx).seq,
+                super::TabContent::Diff(dv) => dv.read(cx).pending_seq.unwrap(),
                 _ => panic!("expected Diff tab"),
             }
         });
@@ -23495,6 +28354,7 @@ mod search_tests {
         assert_eq!(req.comp_lib, "SASHELP");
         assert_eq!(req.comp_name, "CLASS");
         let mk = |name: &str, bump: f64| crate::diff::Dataset {
+            truncated: false,
             lib: if name == "A" { "WORK".into() } else { "SASHELP".into() },
             name: name.into(),
             metadata: Some(crate::diff::DatasetMetadata {
@@ -23571,12 +28431,8 @@ mod search_tests {
         });
     }
 
-    #[gpui_kit::test]
-    fn update_modal_and_status_bar_reflect_states_and_toggle_auto_check(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (view, cx) = open_workspace(cx, dir.path());
-
-        let mock_release = crate::updater::ReleaseInfo {
+    fn mock_update_release() -> crate::updater::ReleaseInfo {
+        crate::updater::ReleaseInfo {
             tag_name: "v9.9.9".into(),
             version: "9.9.9".into(),
             name: "SAS IDE v9.9.9".into(),
@@ -23586,7 +28442,14 @@ mod search_tests {
             asset_name: "saside-v9.9.9-windows-x64.zip".into(),
             download_url: "https://example.com/saside-v9.9.9-windows-x64.zip".into(),
             asset_size: Some(12 * 1024 * 1024),
-        };
+        }
+    }
+
+    #[gpui_kit::test]
+    fn update_modal_and_status_bar_reflect_states_and_toggle_auto_check(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let mock_release = mock_update_release();
 
         cx.update(|w, cx| {
             w.render_frame(cx);
@@ -23708,7 +28571,7 @@ mod search_tests {
         });
 
         match commands.try_recv() {
-            Ok(Command::Submit { code, debug: false }) => {
+            Ok(Command::Submit { code, debug: false, .. }) => {
                 assert!(!code.contains('\u{feff}'), "BOM leaked into submitted code: {code}");
                 assert!(code.contains("%macro _saside_chk_maxlen("));
                 assert!(code.contains("%_saside_chk_maxlen(ds=work.bom_out, vars=_ALL_, max=200, line=2);"));
@@ -23785,6 +28648,117 @@ mod search_tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(editor.read(cx).value().as_str(), "  x = 1;\n  y = 2;\nrun;\n");
+        });
+
+        // 4. Windows 实际发送的 ctrl-?（Shift+/）也应能取消注释
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value("/* a = 1; */\n", w, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        });
+        cx.simulate_keystrokes("ctrl-?");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), "a = 1;\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editor_case_transform_shortcuts_convert_selection_and_support_undo(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = "Data Work.MyTable;\n  Set SasHelp.Class;\nRun;\n";
+        fs::write(dir.path().join("case.sas"), initial).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                state.focus(w, cx);
+                state.set_selected_range(0..0, cx);
+            });
+            editor
+        });
+
+        // 无选区时 Ctrl+Shift+U / Ctrl+Shift+L 不应改动内容
+        cx.simulate_keystrokes("ctrl-shift-u");
+        cx.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), initial);
+            assert!(!view.read(cx).active_tab().unwrap().dirty);
+        });
+
+        // 选中 "Work.MyTable" -> 大写 -> 小写（保留选区），并支持逐步撤销
+        let start = initial.find("Work.MyTable").unwrap();
+        let end = start + "Work.MyTable".len();
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(start..end, cx));
+        });
+        cx.simulate_keystrokes("ctrl-shift-u");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).value().as_str(),
+                "Data WORK.MYTABLE;\n  Set SasHelp.Class;\nRun;\n"
+            );
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+            assert_eq!(editor.read(cx).selected_text().to_string(), "WORK.MYTABLE");
+        });
+
+        cx.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).value().as_str(),
+                "Data work.mytable;\n  Set SasHelp.Class;\nRun;\n"
+            );
+            assert_eq!(editor.read(cx).selected_text().to_string(), "work.mytable");
+        });
+
+        // 已经为小写时再次按下应为 no-op
+        cx.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).value().as_str(),
+                "Data work.mytable;\n  Set SasHelp.Class;\nRun;\n"
+            );
+        });
+
+        // 逐步撤销
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor.read(cx).value().as_str(),
+                "Data WORK.MYTABLE;\n  Set SasHelp.Class;\nRun;\n"
+            );
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), initial);
+        });
+
+        // 混合中文与 ASCII 文本转换
+        let mixed = "/* 测试 AbC */\n";
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value(mixed, w, cx);
+                state.set_selected_range(0..mixed.len() - 1, cx);
+            });
+        });
+        cx.simulate_keystrokes("ctrl-shift-u");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), "/* 测试 ABC */\n");
+        });
+        cx.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).value().as_str(), "/* 测试 abc */\n");
         });
     }
 
@@ -24273,7 +29247,7 @@ mod search_tests {
         // 1. 运行 T1.sas
         press(cx, "f3");
         assert!(matches!(commands.try_recv(), Ok(Command::Submit { .. })));
-        send_run(&rtf1, "NOTE: T1", "T1 LIST", "T1_DS");
+        send_run(&rtf1, "NOTE: T1\n177 data t1_ds; run;\nWARNING: T1", "T1 LIST", "T1_DS");
         cx.run_until_parked();
         cx.update(|_, cx| {
             let app = view.read(cx);
@@ -24306,6 +29280,7 @@ mod search_tests {
             assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T2.rtf"]);
             assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T2"));
             assert!(!app.log_lines.iter().any(|l| l.text == "NOTE: T1"));
+            assert!(app.log_index.diagnostics.rows.is_empty() && app.log_index.source.is_none());
             assert_eq!(app.listing_lines, vec!["T2 LIST"]);
             assert_eq!(app.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["T2_DS"]);
         });
@@ -24322,6 +29297,9 @@ mod search_tests {
             assert_eq!(app.output_files.iter().map(|f| f.file_name()).collect::<Vec<_>>(), vec!["T1.rtf"]);
             assert!(app.log_lines.iter().any(|l| l.text == "NOTE: T1"));
             assert!(!app.log_lines.iter().any(|l| l.text == "NOTE: T2"));
+            let row = app.log_index.diagnostics.rows[0];
+            assert_eq!(app.log_lines[row].text, "WARNING: T1");
+            assert!(app.log_index.diagnostic_echo(&app.log_lines, row).is_some());
             assert_eq!(app.listing_lines, vec!["T1 LIST"]);
             assert_eq!(app.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["T1_DS"]);
         });
@@ -24484,10 +29462,10 @@ mod search_tests {
         cx.run_until_parked();
 
         // 保存为 saved_u1.sas，然后切到新标签再切回
-        cx.update(|_, cx| {
+        cx.update(|w, cx| {
             view.update(cx, |app, cx| {
-                let gid = app.active_group_id;
-                app.finish_save(saved.clone(), "data u1; run;".into(), gid, 0, cx);
+                let id = app.active_group().unwrap().tabs[0].nav_id;
+                app.save_snapshot(id, Some(saved.clone()), "data u1; run;".into(), w, cx).detach();
             });
         });
         cx.run_until_parked();
@@ -24510,7 +29488,7 @@ mod search_tests {
         // 重命名 saved_u1.sas -> renamed_u1.sas，切走再切回仍保留 U1.rtf
         cx.update(|w, cx| {
             view.update(cx, |app, cx| {
-                app.rewrite_moved_paths(&[(saved.clone(), renamed.clone())]);
+                app.rewrite_moved_paths(&[(saved.clone(), renamed.clone())], cx);
                 let gid = app.active_group_id;
                 app.activate_tab(gid, 1, w, cx);
                 assert!(app.output_files.is_empty());
@@ -24931,6 +29909,64 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn large_editor_tail_input_macro_jump_and_save_exact_bytes(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.sas");
+        let source = "data work.x; x='中文'; run;\r\n".repeat(40000);
+        let tail = "%macro unique_tail; %put 末尾; %mend; %unique_tail;";
+        let bom = "\u{feff}";
+        fs::write(&path, format!("{bom}{source}")).unwrap();
+        let (view, cx) = open_workspace(cx, root.path());
+        cx.update(|w, cx| view.update(cx, |app, cx| app.open_path(path.clone(), w, cx)));
+        cx.run_until_parked();
+        let editor = cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| {
+                assert!(state.text() == source.as_str());
+                state.set_selected_range(source.len()..source.len(), cx);
+                state.focus(w, cx);
+            });
+            editor
+        });
+        cx.simulate_input(tail);
+        cx.run_until_parked();
+        let offset = source.len() + tail.len() - 1;
+        cx.update(|w, cx| {
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+            assert!(editor.read(cx).text() == format!("{source}{tail}").as_str());
+            editor.update(cx, |s, cx| s.set_selected_range(offset..offset, cx));
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+            editor.update(cx, |s, cx| s.set_selected_range(0..0, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            assert_eq!(editor.read(cx).selected_range(), 0..0);
+            editor.update(cx, |s, cx| s.set_selected_range(offset..offset, cx));
+            view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let start = source.len() + tail.find("unique_tail").unwrap();
+            assert_eq!(editor.read(cx).selected_range(), start..start + "unique_tail".len());
+        });
+        press(cx, "ctrl-s");
+        cx.run_until_parked();
+        assert!(fs::read(&path).unwrap() == format!("{bom}{source}{tail}").as_bytes());
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let tab = app.active_tab().unwrap();
+            assert!(!tab.dirty);
+            app.close_confirmed_tab(tab.nav_id, w, cx);
+            app.open_path(path.clone(), w, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let reopened = view.read(cx).active_tab().unwrap().editor().unwrap();
+            assert_ne!(editor.entity_id(), reopened.entity_id());
+            assert!(reopened.read(cx).text() == format!("{source}{tail}").as_str());
+        });
+    }
+
+    #[gpui_kit::test]
     fn macro_nav_same_file_and_back(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let main_path = dir.path().join("main.sas");
@@ -25106,6 +30142,104 @@ mod search_tests {
                 tab.editor().unwrap().read(cx).selected_range(),
                 def_start..def_start + "m_global".len()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn macro_nav_local_load_rechecks_cursor_and_history_before_open(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("helper.sas");
+        let (view, cx) = open_workspace(cx, ws.path());
+        // 启动会自动打开首个 SAS 文件；在这之后才创建尚未打开的跳转目标。
+        fs::write(&path, "%macro helper; %mend;").unwrap();
+        cx.update(|w, cx| view.update(cx, |app, cx| app.new_untitled(Some("%helper;"), w, cx)));
+        for action in ["move", "back", "missing", "switch"] {
+            cx.update(|w, cx| view.update(cx, |app, cx| {
+                let editor = app.active_tab().unwrap().editor().unwrap().clone();
+                editor.update(cx, |s, cx| s.set_selected_range(2..2, cx));
+                let jump = app.begin_macro_jump(cx).unwrap();
+                let file = if action == "missing" { ws.path().join("gone.sas") } else { path.clone() };
+                app.navigate_macro_target(jump, crate::macro_nav::NavUriTarget::LocalFile(file),
+                    Default::default(), "stale".into(), w, cx);
+                match action {
+                    "move" => editor.update(cx, |s, cx| s.set_selected_range(1..1, cx)),
+                    "back" => app.navigate_back(w, cx),
+                    "switch" => app.new_untitled(None, w, cx),
+                    _ => {}
+                }
+            }));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let app = view.read(cx);
+                assert!(app.nav_back_stack.is_empty());
+                assert!(app.groups.iter().flat_map(|g| &g.tabs).all(|tab| tab.path.is_none()));
+                assert_ne!(app.status_detail, "stale");
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn macro_nav_remote_rechecks_source_before_and_after_parsing(cx: &mut TestAppContext) {
+        let ws = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, ws.path());
+        let (commands, _events) = mock_iom(&view, cx);
+        let path = "/sas/auto/helper.sas";
+        let editor = cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.new_untitled(Some("%helper;"), w, cx);
+            app.macro_nav.write().unwrap().set_iom_sasautos(Vec::new(),
+                [("helper".into(), vec![path.into()])].into());
+            app.active_tab().unwrap().editor().unwrap().clone()
+        }));
+        let fetch = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| {
+                editor.update(cx, |s, cx| s.set_selected_range(3..3, cx));
+                view.update(cx, |app, cx| app.go_to_macro_definition(w, cx));
+            });
+            cx.run_until_parked();
+            let Command::FetchRemoteMacroSource { seq, .. } = commands.try_recv().unwrap() else { panic!() };
+            seq
+        };
+        let event = |seq| EngineEvent::RemoteMacroFetched {
+            seq, macro_name: "helper".into(), remote_path: path.into(),
+            result: Ok("%macro helper; %mend;".into()),
+        };
+        let old = fetch(cx);
+        edit_active(&view, cx, "%helper; /* changed */");
+        cx.update(|w, cx| {
+            editor.update(cx, |s, cx| s.set_selected_range(3..3, cx));
+            view.update(cx, |app, cx| app.on_engine_event(event(old), w, cx));
+        });
+        cx.run_until_parked();
+        let first = fetch(cx);
+        let second = fetch(cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.on_engine_event(event(first), w, cx);
+            assert_eq!(app.macro_fetch.as_ref().unwrap().seq, second);
+            app.on_engine_event(event(second), w, cx);
+            editor.update(cx, |s, cx| s.set_selected_range(0..0, cx));
+        }));
+        cx.run_until_parked();
+        let third = fetch(cx);
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            assert!(app.nav_back_stack.is_empty());
+            assert!(app.find_tab_by_remote_source(path).is_none());
+            app.on_engine_event(event(third), w, cx);
+        }));
+        cx.run_until_parked();
+        edit_active(&view, cx, "/* removed */");
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            app.navigate_back(w, cx);
+            app.go_to_macro_definition(w, cx);
+        }));
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err());
+        cx.update(|_, cx| {
+            let app = view.read(cx);
+            assert!(app.nav_back_stack.is_empty());
+            assert!(app.status_detail.contains("未找到宏"));
+            let (gid, ti) = app.find_tab_by_remote_source(path).unwrap();
+            let tab = &app.groups[app.group_index(gid).unwrap()].tabs[ti];
+            assert!(tab.dirty && tab.editor().unwrap().read(cx).text() == "/* removed */");
         });
     }
 
@@ -25701,6 +30835,34 @@ mod search_tests {
     }
 
     #[gpui_kit::test]
+    fn dataset_copy_missing_or_oversize_keeps_clipboard_and_selection(cx: &mut TestAppContext) {
+        use super::{DatasetCopyTarget as Mode, copy_dataset_table_selection};
+        let ws = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, ws.path());
+        cx.update(|w, cx| {
+            let mut d = super::DatasetTable::from_rows(vec!["ID".into()], vec![vec!["原值".into()]]);
+            d.pages = crate::dataset_grid::VirtualPageCache::new_virtual(1500, false);
+            d.right_clicked_cell = Some(crate::dataset_grid::CellCoord { row: 0, col: 0 });
+            d.selection.select_all(1500, 1);
+            let table = cx.new(|cx| super::TableState::new(d, w, cx));
+            for mode in [Mode::Row, Mode::Column, Mode::WithHeaders] {
+                copy_dataset_table_selection(&table, &view.downgrade(), mode, cx);
+                assert_eq!(cx.read_from_clipboard().and_then(|i| i.text()).as_deref(), Some("原值"));
+            }
+            assert!(view.read(cx).status_detail.contains("尚未加载"));
+            assert!(table.read(cx).delegate().selection.is_selected(1499, 0));
+            table.update(cx, |state, _| {
+                state.delegate_mut().pages = crate::dataset_grid::VirtualPageCache::new_virtual(1_000_000, false);
+                state.delegate_mut().copy_flash = None;
+            });
+            copy_dataset_table_selection(&table, &view.downgrade(), Mode::Column, cx);
+            assert!(view.read(cx).status_detail.contains("超过"));
+            assert!(table.read(cx).delegate().copy_flash.is_none());
+            assert_eq!(cx.read_from_clipboard().and_then(|i| i.text()).as_deref(), Some("原值"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn dataset_table_virtual_paging_handles_large_dataset(cx: &mut TestAppContext) {
         let ws = tempfile::tempdir().unwrap();
         let (engine, commands, events) = EngineHandle::channels();
@@ -25792,6 +30954,22 @@ mod search_tests {
             "expected page fetch for 500_000, got {seen_offsets:?}"
         );
 
+        // 新筛选失败后仍显示原表：错代回执不能释放在途槽位，原代回执仍有效。
+        cx.update(|w, cx| view.update(cx, |app, cx| {
+            let tab = app.groups.iter_mut().flat_map(|g| &mut g.tabs)
+                .find(|t| matches!(t.content, super::TabContent::Dataset { .. })).unwrap();
+            let super::TabContent::Dataset { filter_request_seq, .. } = &mut tab.content else { panic!() };
+            *filter_request_seq = req_seq + 1;
+            app.on_engine_event(EngineEvent::DatasetLoaded {
+                lib: "BIG".into(), name: "MILLION".into(), filter: Some("bad".into()),
+                request_seq: req_seq + 1, result: Err("bad filter".into()),
+            }, w, cx);
+            app.on_engine_event(EngineEvent::DatasetPageLoaded {
+                lib: "BIG".into(), name: "MILLION".into(), filter: None, offset: 500_000,
+                request_seq: req_seq + 1, result: Err("stale".into()),
+            }, w, cx);
+            assert!(table.read(cx).delegate().pages.awaiting(500_000));
+        }));
         let page500: Vec<Vec<String>> = (500_000..501_000)
             .map(|i| vec![i.to_string(), format!("r{i}")])
             .collect();
@@ -25848,6 +31026,7 @@ mod search_tests {
 
         let mk = |name: &str, flag_val: Option<f64>, flag_fmt: &str, arm_val: &str, arm_fmt: &str| {
             crate::diff::Dataset {
+                truncated: false,
                 lib: "WORK".into(),
                 name: name.into(),
                 metadata: Some(crate::diff::DatasetMetadata {
@@ -25890,7 +31069,7 @@ mod search_tests {
         let seq = cx.update(|_, cx| {
             let tab = view.read(cx).active_tab().unwrap();
             match &tab.content {
-                super::TabContent::Diff(dv) => dv.read(cx).seq,
+                super::TabContent::Diff(dv) => dv.read(cx).pending_seq.unwrap(),
                 _ => panic!("expected Diff tab"),
             }
         });
@@ -26148,5 +31327,461 @@ mod search_tests {
                 "T14_10_2.sas",
             ]
         );
+    }
+
+    #[gpui_kit::test]
+    fn external_file_modification_prompts_and_syncs_clean_and_dirty_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.sas");
+        fs::write(&file, "data old;\nrun;\n").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        let nav_id = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&file));
+            assert!(tab.disk_stamp.is_some());
+            assert!(w.try_find(("external-change-banner", tab.nav_id as usize)).is_none());
+            tab.nav_id
+        });
+
+        // 同长度修改验证 CRC 检测
+        fs::write(&file, "data new;\nrun;\n").unwrap();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_some());
+            w.click(("external-change-sync", nav_id as usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            let tab = app.active_tab().unwrap();
+            assert!(!tab.dirty);
+            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), "data new;\nrun;\n");
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_none());
+
+            // 本地编辑变为脏状态
+            view.update(cx, |app, cx| app.focus_active_editor(w, cx));
+            w.input("/* draft */", cx);
+        });
+        cx.update(|_, cx| {
+            assert!(view.read(cx).active_tab().unwrap().dirty);
+        });
+
+        // 外部再次修改 -> 提示 -> 选择保留当前内容
+        fs::write(&file, "data v2;\nrun;\n").unwrap();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_some());
+            w.click(("external-change-dismiss", nav_id as usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_none());
+            let tab = view.read(cx).active_tab().unwrap();
+            assert!(tab.dirty);
+            assert!(tab.editor().unwrap().read(cx).text().to_string().contains("/* draft */"));
+            view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_none());
+        });
+
+        // 外部第三次修改 -> 重新提示 -> 放弃更改并同步
+        fs::write(&file, "data v3;\nrun;\n").unwrap();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_some());
+            w.click(("external-change-sync", nav_id as usize), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            assert!(!tab.dirty);
+            assert_eq!(tab.editor().unwrap().read(cx).text().to_string(), "data v3;\nrun;\n");
+            assert!(w.try_find(("external-change-banner", nav_id as usize)).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn external_change_ignores_self_save_clears_on_revert_and_checks_on_tab_switch(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.sas");
+        let b = dir.path().join("b.sas");
+        fs::write(&a, "data a;\nrun;\n").unwrap();
+        fs::write(&b, "data b;\nrun;\n").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        let a_nav_id = cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(b.clone(), w, cx));
+            let tab = view.read(cx).active_tab().unwrap();
+            assert_eq!(tab.path.as_ref(), Some(&a));
+            tab.nav_id
+        });
+        cx.run_until_parked();
+
+        // 切到 a.sas 并执行本地保存，不应误报外部修改
+        cx.update(|w, cx| {
+            let gid = view.read(cx).active_group_id;
+            view.update(cx, |app, cx| {
+                app.activate_tab(gid, 0, w, cx);
+                app.focus_active_editor(w, cx);
+            });
+            w.press("ctrl-a", cx);
+            w.input("data a_saved;\nrun;\n", cx);
+            w.press("ctrl-s", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", a_nav_id as usize)).is_none());
+            assert_eq!(fs::read_to_string(&a).unwrap(), "data a_saved;\nrun;\n");
+        });
+
+        // 切到 b.sas 后在外部修改 a.sas，再切回 a.sas 时应立即提示
+        cx.update(|w, cx| {
+            let gid = view.read(cx).active_group_id;
+            view.update(cx, |app, cx| app.activate_tab(gid, 1, w, cx));
+        });
+        cx.run_until_parked();
+        fs::write(&a, "data a_ext;\nrun;\n").unwrap();
+        cx.update(|w, cx| {
+            let gid = view.read(cx).active_group_id;
+            view.update(cx, |app, cx| app.activate_tab(gid, 0, w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", a_nav_id as usize)).is_some());
+        });
+
+        // 磁盘内容还原为已加载内容后，提示条应自动消失
+        fs::write(&a, "data a_saved;\nrun;\n").unwrap();
+        cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.check_visible_tabs_external_changes(w, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("external-change-banner", a_nav_id as usize)).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sas_editor_highlights_matching_bracket_on_selection_and_caret(cx: &mut TestAppContext) {
+        let code = "data t; /* ( */ x = coalesce(strip(put(a, best.)), '中文('); run;";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brackets.sas");
+        fs::write(&file, code).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        let outer_open = code.find("coalesce(").unwrap() + "coalesce".len();
+        let outer_close = code.rfind(')').unwrap();
+        let strip_open = code.find("strip(").unwrap() + "strip".len();
+        let strip_close = code.find("))").unwrap() + 1;
+        let inner_open = code.find("put(").unwrap() + "put".len();
+        let inner_close = code.find(".)").unwrap() + 1;
+        let chinese_end = code.find("中文").unwrap() + "中文".len();
+        let string_paren = code.find("中文(").unwrap() + "中文".len();
+        let multi_start = code.find("coalesce(").unwrap();
+
+        let editor = cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(file.clone(), w, cx));
+            view.read(cx).active_tab().unwrap().editor().unwrap().clone()
+        });
+        cx.run_until_parked();
+
+        let get_ranges = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let marks = view
+                    .read(cx)
+                    .active_tab()
+                    .unwrap()
+                    .bracket_marks
+                    .as_ref()
+                    .unwrap();
+                (marks.fill.get_ranges(cx), marks.frame.get_ranges(cx))
+            })
+        };
+
+        // 选中左括号
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(outer_open..outer_open + 1, cx));
+        });
+        cx.run_until_parked();
+        let expected_outer = vec![outer_open..outer_open + 1, outer_close..outer_close + 1];
+        assert_eq!(get_ranges(cx), (expected_outer.clone(), expected_outer.clone()));
+
+        // 选中右括号
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(outer_close..outer_close + 1, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(get_ranges(cx), (expected_outer.clone(), expected_outer));
+
+        // 光标紧跟内层右括号（`put(...)` 与 `strip(...)` 之间优先右侧 `strip` 的 `)`）
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(inner_close + 1..inner_close + 1, cx));
+        });
+        cx.run_until_parked();
+        let expected_strip = vec![strip_open..strip_open + 1, strip_close..strip_close + 1];
+        assert_eq!(get_ranges(cx), (expected_strip.clone(), expected_strip));
+
+        // 光标紧靠内层右括号左侧
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(inner_close..inner_close, cx));
+        });
+        cx.run_until_parked();
+        let expected_inner = vec![inner_open..inner_open + 1, inner_close..inner_close + 1];
+        assert_eq!(get_ranges(cx), (expected_inner.clone(), expected_inner));
+
+        // 光标紧跟最外层右括号（右侧是 `;`）
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(outer_close + 1..outer_close + 1, cx));
+        });
+        cx.run_until_parked();
+        let expected_outer = vec![outer_open..outer_open + 1, outer_close..outer_close + 1];
+        assert_eq!(get_ranges(cx), (expected_outer.clone(), expected_outer));
+
+        // 光标在多字节中文字符后（不 panic 且不误高亮）
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(chinese_end..chinese_end, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(get_ranges(cx), (vec![], vec![]));
+
+        // 字符串内的括号不高亮
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(string_paren..string_paren + 1, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(get_ranges(cx), (vec![], vec![]));
+
+        // 多字符选区清空高亮
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(outer_open..outer_open + 1, cx));
+        });
+        cx.run_until_parked();
+        assert!(!get_ranges(cx).0.is_empty());
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(multi_start..outer_open + 1, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(get_ranges(cx), (vec![], vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn non_sas_editor_does_not_highlight_brackets(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, "(abc)").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+
+        let editor = cx.update(|w, cx| {
+            view.update(cx, |app, cx| app.open_path(file.clone(), w, cx));
+            view.read(cx).active_tab().unwrap().editor().unwrap().clone()
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(0..1, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let marks = view
+                .read(cx)
+                .active_tab()
+                .unwrap()
+                .bracket_marks
+                .as_ref()
+                .unwrap();
+            assert!(marks.fill.get_ranges(cx).is_empty());
+            assert!(marks.frame.get_ranges(cx).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tab_header_and_explorer_show_circular_run_issue_icons_before_name(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let demo = dir.path().join("demo.sas");
+        fs::write(&demo, "run;").unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (engine, commands, _events) = EngineHandle::channels();
+        let gid = cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.engine = engine;
+                app.active_group_id
+            })
+        });
+
+        let assert_tab_badge = |cx: &mut VisualTestContext, idx: usize, expected: Option<super::RunIssue>| {
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                let title = w.find(format!("tab-title-{gid}-{idx}")).bounds();
+                for (prefix, issue, bg) in [
+                    ("tab-error", super::RunIssue::Error, super::ERROR_FG),
+                    ("tab-warning", super::RunIssue::Warning, super::WARNING_FG),
+                ] {
+                    let badge = w.try_find(format!("{prefix}-{gid}-{idx}"));
+                    assert_eq!(badge.is_some(), expected == Some(issue), "{prefix} at tab {idx}");
+                    if let Some(badge) = badge {
+                        let bounds = badge.bounds();
+                        assert!((bounds.size.width - bounds.size.height).abs() <= px(0.5));
+                        assert!(bounds.size.width >= px(12.) && bounds.size.width <= px(18.));
+                        assert!(bounds.right() <= title.left());
+                        let sample = bounds.center().scale(w.scale_factor());
+                        assert!(w.painted_quads().iter().any(|q| {
+                            q.background.as_solid() == Some(super::hsla(bg))
+                                && q.bounds.intersect(&q.content_mask.bounds).contains(&sample)
+                        }), "missing {prefix} circle background at {sample:?}");
+                    }
+                }
+            });
+        };
+
+        // 1. 运行 demo.sas 产生 ERROR
+        press(cx, "f3");
+        assert!(matches!(commands.try_recv(), Ok(Command::Submit { code, debug: false, .. }) if code == "run;"));
+        append_run(&view, cx, "ERROR: invalid statement");
+        assert_run_badge(cx, 0, Some(super::RunIssue::Error));
+        assert_tab_badge(cx, 0, Some(super::RunIssue::Error));
+
+        // 2. 重跑期间隐藏，结束为 WARNING
+        press(cx, "f3");
+        assert_run_badge(cx, 0, None);
+        assert_tab_badge(cx, 0, None);
+        append_run(&view, cx, "WARNING: check output");
+        assert_run_badge(cx, 0, Some(super::RunIssue::Warning));
+        assert_tab_badge(cx, 0, Some(super::RunIssue::Warning));
+
+        // 3. 干净重跑后清除
+        press(cx, "f3");
+        append_run(&view, cx, "NOTE: ok");
+        assert_run_badge(cx, 0, None);
+        assert_tab_badge(cx, 0, None);
+
+        // 4. 未保存新建标签页运行出错与清除
+        while commands.try_recv().is_ok() {}
+        press(cx, "ctrl-n");
+        cx.simulate_input("run;");
+        press(cx, "f3");
+        let mut saw_submit = false;
+        while let Ok(cmd) = commands.try_recv() {
+            if matches!(cmd, Command::Submit { code, debug: false, .. } if code == "run;") {
+                saw_submit = true;
+            }
+        }
+        assert!(saw_submit, "expected Submit(run;) for untitled tab");
+        append_run(&view, cx, "ERROR: untitled failed");
+        assert_tab_badge(cx, 1, Some(super::RunIssue::Error));
+        press(cx, "f3");
+        assert_tab_badge(cx, 1, None);
+        append_run(&view, cx, "NOTE: fixed");
+        assert_tab_badge(cx, 1, None);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_h_preserves_editor_selection_highlight_and_range(cx: &mut TestAppContext) {
+        let code = "data demo;\n  x = foo;\n  y = foo;\nrun;\n";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("replace_sel.sas");
+        fs::write(&file, code).unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let editor = cx.update(|w, cx| {
+            let editor = view.read(cx).active_tab().unwrap().editor().unwrap().clone();
+            editor.update(cx, |state, cx| state.focus(w, cx));
+            editor
+        });
+
+        // 1. 单行选中后按 Ctrl+H，焦点切到查找/替换输入框期间仍保持高亮与选区
+        let single_start = code.find("foo").unwrap();
+        let single_range = single_start..single_start + 3;
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(w, cx);
+                state.set_selected_range(single_range.clone(), cx);
+            });
+        });
+        press(cx, "ctrl-h");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(editor.read(cx).selected_range(), single_range);
+            assert!(editor.read(cx).has_selection_focus(w, cx));
+        });
+        press(cx, "tab");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(editor.read(cx).selected_range(), single_range);
+            assert!(editor.read(cx).has_selection_focus(w, cx));
+        });
+        press(cx, "escape");
+        cx.update(|w, cx| {
+            assert_eq!(editor.read(cx).selected_range(), single_range);
+            assert!(editor.read(cx).focus_handle(cx).is_focused(w));
+        });
+
+        // 2. 已有旧查询词时，多行选中再按 Ctrl+H 不得覆盖用户选区；输入新查询词预览命中时保留选区装饰
+        let multi_start = code.find("  x =").unwrap();
+        let multi_end = code.find("run;").unwrap();
+        let multi_range = multi_start..multi_end;
+        cx.update(|w, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(w, cx);
+                state.set_selected_range(multi_range.clone(), cx);
+            });
+        });
+        press(cx, "ctrl-h");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!(editor.read(cx).selected_range(), multi_range);
+            assert_eq!(app.find.selection, Some(multi_range.clone()));
+            assert!(editor.read(cx).has_selection_focus(w, cx));
+            // 此时原生选区仍覆盖 multi_range，不重复绘制 selection_mark
+            assert!(app.find.selection_mark.as_ref().unwrap().get_ranges(cx).is_empty());
+        });
+        // 输入新查询词触发预览跳转后，原多行选区仍通过 selection_mark 保持可见
+        cx.simulate_input("run");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let app = view.read(cx);
+            assert_eq!(app.find.selection, Some(multi_range.clone()));
+            assert_eq!(
+                app.find.selection_mark.as_ref().unwrap().get_ranges(cx),
+                vec![multi_range]
+            );
+        });
+        // 关闭查找替换面板后清除 selection_focus 与 selection_mark
+        press(cx, "escape");
+        cx.update(|_, cx| {
+            assert!(view.read(cx).find.selection_mark.is_none());
+        });
     }
 }

@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation, Position, TextEdit,
@@ -750,38 +751,13 @@ fn tokenize_sas(code: &str) -> Vec<Tok> {
                 kind: TokKind::Word,
                 span: start..i,
             });
-            // 跳过 cards;/datalines; 内联数据块，避免内容里的分号干扰步骤切分。
-            let lower = word.to_ascii_lowercase();
+            // 与高亮和补全使用相同的内联数据边界，不在数据中识别注解或数据集名。
             if prev_sig == b';'
-                && matches!(lower.as_str(), "cards" | "datalines" | "cards4" | "datalines4")
+                && let Some((data, _)) = crate::syntax::inline_data(code, i, &word.to_ascii_lowercase())
             {
-                let mut j = i;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b';' {
-                    let is_four = lower.ends_with('4');
-                    out.push(Tok {
-                        kind: TokKind::Punct,
-                        span: j..j + 1,
-                    });
-                    j += 1;
-                    let term = if is_four { ";;;;" } else { ";" };
-                    let mut pos = j;
-                    let mut found_end = len;
-                    while pos < len {
-                        let line_end = code[pos..].find('\n').map_or(len, |rel| pos + rel);
-                        let line_trim = code[pos..line_end].trim();
-                        if line_trim == term || (!is_four && line_trim.starts_with(';')) {
-                            found_end = line_end;
-                            break;
-                        }
-                        pos = (line_end + 1).min(len);
-                    }
-                    i = found_end;
-                    prev_sig = b';';
-                    continue;
-                }
+                out.push(Tok { kind: TokKind::Punct, span: data.start - 1..data.start });
+                i = data.end;
+                continue;
             }
             prev_sig = b'a';
             continue;
@@ -2401,8 +2377,9 @@ pub struct ColumnMeta {
 #[derive(Default, Clone, Debug)]
 pub struct DatasetCatalog {
     pub libraries: Vec<String>,
-    pub members: HashMap<String, Vec<String>>,
-    pub columns: HashMap<(String, String), Vec<ColumnMeta>>,
+    pub members: Arc<HashMap<String, Arc<[String]>>>,
+    columns: Arc<HashMap<(String, String), Arc<[ColumnMeta]>>>,
+    session: Arc<()>,
     pending_libraries: HashSet<String>,
     pending_columns: HashSet<(String, String)>,
 }
@@ -2410,17 +2387,52 @@ pub struct DatasetCatalog {
 impl DatasetCatalog {
     pub fn clear(&mut self) {
         self.libraries.clear();
-        self.members.clear();
-        self.columns.clear();
+        self.members = Default::default();
+        self.columns = Default::default();
+        self.clear_pending();
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        self.session = Arc::new(());
         self.pending_libraries.clear();
         self.pending_columns.clear();
+    }
+
+    // 后台只读共享的成员和列。快照中的 pending 仅记下本次需要的加载请求。
+    pub(crate) fn completion_snapshot(&self) -> Self {
+        Self {
+            libraries: self.libraries.clone(),
+            members: self.members.clone(),
+            columns: self.columns.clone(),
+            session: self.session.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn apply_completion_requests(
+        &mut self,
+        snapshot: Self,
+        mut send: impl FnMut(&str, Option<&str>) -> bool,
+    ) -> bool {
+        if !Arc::ptr_eq(&self.session, &snapshot.session) { return false; }
+        for lib in snapshot.pending_libraries {
+            if self.claim_library_load(&lib) && !send(&lib, None) {
+                self.pending_libraries.remove(&lib);
+            }
+        }
+        for (lib, ds) in snapshot.pending_columns {
+            if self.claim_columns_load(&lib, &ds) && !send(&lib, Some(&ds)) {
+                self.pending_columns.remove(&(lib, ds));
+            }
+        }
+        true
     }
 
     pub fn set_libraries(&mut self, libs: Vec<String>) {
         let valid: HashSet<String> = libs.iter().map(|l| l.to_ascii_uppercase()).collect();
         self.libraries = libs;
-        self.members.retain(|k, _| valid.contains(&k.to_ascii_uppercase()));
-        self.columns.retain(|(lib, _), _| valid.contains(&lib.to_ascii_uppercase()));
+        Arc::make_mut(&mut self.members).retain(|k, _| valid.contains(k));
+        Arc::make_mut(&mut self.columns).retain(|(lib, _), _| valid.contains(lib));
         self.pending_libraries.retain(|k| valid.contains(k));
         self.pending_columns.retain(|(lib, _)| valid.contains(lib));
     }
@@ -2430,7 +2442,7 @@ impl DatasetCatalog {
         if !self.libraries.iter().any(|l| l.eq_ignore_ascii_case(&key)) {
             self.libraries.push(key.clone());
         }
-        self.members.insert(key.clone(), members);
+        Arc::make_mut(&mut self.members).insert(key.clone(), members.into());
         self.pending_libraries.remove(&key);
     }
 
@@ -2442,19 +2454,19 @@ impl DatasetCatalog {
 
     pub fn set_columns(&mut self, lib: &str, name: &str, cols: Vec<ColumnMeta>) {
         let key = (lib.to_ascii_uppercase(), name.to_ascii_uppercase());
-        self.columns.insert(key.clone(), cols);
+        Arc::make_mut(&mut self.columns).insert(key.clone(), cols.into());
         self.pending_columns.remove(&key);
     }
 
     pub fn invalidate_dataset_columns(&mut self, lib: &str, name: &str) {
         let key = (lib.to_ascii_uppercase(), name.to_ascii_uppercase());
-        self.columns.remove(&key);
+        Arc::make_mut(&mut self.columns).remove(&key);
         self.pending_columns.remove(&key);
     }
 
     pub fn columns_for(&self, lib: &str, name: &str) -> Option<&[ColumnMeta]> {
         let key = (lib.to_ascii_uppercase(), name.to_ascii_uppercase());
-        self.columns.get(&key).map(Vec::as_slice)
+        self.columns.get(&key).map(AsRef::as_ref)
     }
 
     pub fn claim_library_load(&mut self, lib: &str) -> bool {
@@ -2773,7 +2785,7 @@ pub fn build_completion_items(
             lib_names.sort();
             for lib in lib_names {
                 if let Some(list) = catalog.members.get(lib) {
-                    for ds in list {
+                    for ds in list.iter() {
                         let full = format!("{lib}.{ds}");
                         if seen.insert(full.to_ascii_lowercase()) {
                             candidates.push((full, "工作区数据集"));
@@ -2839,6 +2851,44 @@ pub fn build_completion_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_snapshot_shares_metadata_and_rechecks_pending_per_session() {
+        let mut cat = DatasetCatalog::default();
+        cat.set_libraries(vec!["WORK".into(), "RAW".into()]);
+        cat.set_members("WORK", vec!["A".into()]);
+        cat.set_columns("WORK", "A", vec![]);
+        let mut snap = cat.completion_snapshot();
+        assert!(Arc::ptr_eq(&cat.members, &snap.members));
+        assert!(Arc::ptr_eq(&cat.columns, &snap.columns));
+        cat.set_members("WORK", vec!["B".into()]);
+        cat.invalidate_dataset_columns("WORK", "A");
+        assert_eq!(snap.members["WORK"][0], "A");
+        assert!(snap.columns_for("work", "a").is_some());
+        assert!(snap.claim_library_load("raw"));
+        assert!(snap.claim_columns_load("work", "b"));
+        let mut attempts = Vec::new();
+        for success in [false, true] {
+            assert!(cat.apply_completion_requests(snap.clone(), |lib, name| {
+                attempts.push((lib.to_string(), name.map(str::to_owned)));
+                success
+            }));
+        }
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts[0], ("RAW".into(), None));
+        assert_eq!(attempts[1], ("WORK".into(), Some("B".into())));
+        assert!(cat.completion_snapshot().claim_library_load("RAW"));
+        assert!(cat.apply_completion_requests(snap.clone(), |_, _| panic!("duplicate")));
+        cat.set_members("raw", vec![]);
+        cat.set_columns("work", "b", vec![]);
+        assert!(cat.apply_completion_requests(snap.clone(), |_, _| panic!("already loaded")));
+        cat.clear_pending();
+        assert!(!cat.apply_completion_requests(snap, |_, _| panic!("stale")));
+        assert!(cat.columns_for("work", "b").is_some());
+        let snap = cat.completion_snapshot();
+        cat.clear();
+        assert!(!cat.apply_completion_requests(snap, |_, _| panic!("previous session")));
+    }
 
     #[test]
     fn parses_double_star_and_block_annotations_only() {

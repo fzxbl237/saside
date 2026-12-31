@@ -2,6 +2,7 @@ use std::cell::{Cell as BoundsCell, Cell as SharedCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,7 +24,7 @@ use crate::components::{
 
 use super::engine::{
     build_detail_sides, parse_numeric_tolerance, Cell, CellDiff, ColumnDiff, CompareRequest,
-    Dataset, DetailFormat, DetailSegment, DetailSide, DiffData, DiffViewMode, GridPane, RowDiff,
+    Dataset, DetailFormat, DetailSegment, DetailSide, DiffData, DiffViewMode, FullOptions, FullReport, GridPane, RowDiff,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,8 +90,31 @@ impl ScrollbarHandle for SplitHScrollHandle {
     }
 }
 
+// 同一个标签可连续请求相同的数据集；不能用标签标识或表名区分回执。
+fn next_diff_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct ReportPage {
+    seq: u64,
+    report: FullReport,
+    index: usize,
+    lines: Vec<String>,
+    busy: bool,
+    notice: Option<Result<String, String>>,
+}
+
+type RequestDiff = Rc<dyn Fn(u64, CompareRequest, Option<FullOptions>, &mut App)>;
+
 pub struct DiffView {
-    pub seq: u64,
+    pub pending_seq: Option<u64>,
+    full_mode: bool,
+    full_job: Option<Arc<()>>,
+    full_progress: Option<(usize, usize)>,
+    full_page: Option<ReportPage>,
+    picker_columns: Arc<[(String, bool)]>,
     pub left_lib: String,
     pub left_ds: String,
     pub right_lib: String,
@@ -102,6 +126,9 @@ pub struct DiffView {
 
     status: DiffLoadStatus,
     pub diff: Option<DiffData>,
+    build_job: Option<Arc<()>>,
+    search_job: Option<Arc<()>>,
+    jump_after_search: Option<bool>,
     view_mode: DiffViewMode,
     sub_tab: DiffSubTab,
     only_diffs: bool,
@@ -139,18 +166,17 @@ pub struct DiffView {
     _subs: Vec<Subscription>,
 
     on_request_library: Rc<dyn Fn(String, &mut Window, &mut App)>,
-    on_request_diff: Rc<dyn Fn(CompareRequest, &mut Window, &mut App)>,
+    on_request_diff: RequestDiff,
     on_title_changed: Rc<dyn Fn(String, &mut App)>,
 }
 
 impl DiffView {
     pub fn new(
-        seq: u64,
         initial: Option<CompareRequest>,
         libraries: Vec<String>,
         library_members: HashMap<String, Vec<String>>,
         on_request_library: Rc<dyn Fn(String, &mut Window, &mut App)>,
-        on_request_diff: Rc<dyn Fn(CompareRequest, &mut Window, &mut App)>,
+        on_request_diff: RequestDiff,
         on_title_changed: Rc<dyn Fn(String, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -169,14 +195,18 @@ impl DiffView {
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&tolerance_input, |this, state, ev, cx| {
+            if this.full_mode && matches!(ev, InputEvent::Change) {
+                this.clear_comparison();
+                this.tolerance_err = None;
+                cx.notify();
+            }
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 let raw = state.read(cx).value().to_string();
                 match parse_numeric_tolerance(&raw) {
                     Ok(tol) => {
-                        this.tolerance = tol;
                         this.tolerance_err = None;
-                        if let Some(diff) = &mut this.diff {
-                            diff.set_tolerance(tol);
+                        if this.tolerance != tol {
+                            this.tolerance = tol;
                             this.rebuild_indices(cx);
                         }
                     }
@@ -210,6 +240,7 @@ impl DiffView {
             },
         ));
 
+        let pending_seq = initial.as_ref().map(|_| next_diff_request());
         let (left_lib, left_ds, right_lib, right_ds, keys, tolerance, status) = match initial {
             Some(req) => (
                 req.base_lib,
@@ -232,7 +263,12 @@ impl DiffView {
         };
 
         Self {
-            seq,
+            pending_seq,
+            full_mode: false,
+            full_job: None,
+            full_progress: None,
+            full_page: None,
+            picker_columns: Arc::default(),
             left_lib,
             left_ds,
             right_lib,
@@ -242,6 +278,9 @@ impl DiffView {
             loading_libs: HashSet::new(),
             status,
             diff: None,
+            build_job: None,
+            search_job: None,
+            jump_after_search: None,
             view_mode: DiffViewMode::Unified,
             sub_tab: DiffSubTab::Data,
             only_diffs: false,
@@ -316,6 +355,11 @@ impl DiffView {
     }
 
     #[cfg(test)]
+    pub(crate) fn full_progress(&self) -> Option<(usize, usize)> {
+        self.full_progress
+    }
+
+    #[cfg(test)]
     pub(crate) fn picker_is_open(&self) -> bool {
         self.picker.is_some()
     }
@@ -353,6 +397,18 @@ impl DiffView {
         self.libraries.clear();
         self.library_members.clear();
         self.loading_libs.clear();
+        self.picker = None;
+        self.forget_pair();
+        cx.notify();
+    }
+
+    fn clear_comparison(&mut self) {
+        self.pending_seq = None;
+        self.full_job = None;
+        self.full_progress = None;
+        self.full_page = None;
+        self.build_job = None;
+        self.search_job = None;
         self.diff = None;
         self.visible_rows.clear();
         self.visible_cols.clear();
@@ -361,25 +417,32 @@ impl DiffView {
         self.selected_cell = None;
         self.h_scroll.set_offset(point(px(0.), px(0.)));
         self.split_h_scroll.set_offset_x(px(0.));
+        self.copy_notice = None;
         self.status = DiffLoadStatus::Idle;
-        cx.notify();
     }
 
-    pub fn mark_loading(&mut self, req: &CompareRequest, cx: &mut Context<Self>) {
+    pub fn mark_loading(&mut self, req: &CompareRequest, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        self.clear_comparison();
+        self.full_mode = false; // 自动打开的 PROC COMPARE 默认走快速模式。
+        self.picker = None;
+        let seq = next_diff_request();
+        self.pending_seq = Some(seq);
         self.left_lib = req.base_lib.clone();
         self.left_ds = req.base_name.clone();
         self.right_lib = req.comp_lib.clone();
         self.right_ds = req.comp_name.clone();
         self.keys = req.keys.clone();
         self.tolerance = req.tolerance;
+        self.tolerance_err = None;
+        if parse_numeric_tolerance(self.tolerance_input.read(cx).value().as_str()) != Ok(req.tolerance) {
+            let text = if req.tolerance > 0.0 { req.tolerance.to_string() } else { String::new() };
+            self.tolerance_input.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
         self.status = DiffLoadStatus::Loading;
-        self.selected_cell = None;
-        self.h_scroll.set_offset(point(px(0.), px(0.)));
-        self.split_h_scroll.set_offset_x(px(0.));
-        self.copy_notice = None;
         let title = format!("QC: {} vs {}", req.base_label(), req.comp_label());
         (self.on_title_changed)(title, cx);
         cx.notify();
+        seq
     }
 
     pub fn set_loaded(
@@ -388,69 +451,120 @@ impl DiffView {
         result: Result<(Dataset, Dataset), String>,
         cx: &mut Context<Self>,
     ) {
-        self.left_lib = req.base_lib.clone();
-        self.left_ds = req.base_name.clone();
-        self.right_lib = req.comp_lib.clone();
-        self.right_ds = req.comp_name.clone();
-        self.keys = req.keys.clone();
-        self.tolerance = req.tolerance;
-        let title = format!("QC: {} vs {}", req.base_label(), req.comp_label());
-        (self.on_title_changed)(title, cx);
+        if self.full_mode { return; }
+        self.pending_seq = None;
+        // 引擎只负责读表。等待回执期间修改的主键和容差以界面为准。
+        if !self.current_request().is_some_and(|cur| cur.same_pair(&req)) {
+            self.clear_comparison();
+            cx.notify();
+            return;
+        }
         match result {
             Ok((left, right)) => {
-                let data = DiffData::build_configured(
-                    left,
-                    right,
-                    self.tolerance,
-                    self.hidden_columns.clone(),
-                    self.keys.clone(),
-                );
-                self.diff = Some(data);
-                self.status = DiffLoadStatus::Ready;
-                self.selected_cell = None;
-                self.h_scroll.set_offset(point(px(0.), px(0.)));
-                self.split_h_scroll.set_offset_x(px(0.));
-                self.rebuild_indices(cx);
-                // 若存在差异，默认聚焦第一个差异单元格便于直接看详情。
-                if let Some(&first) = self.diff_hits.first() {
-                    self.selected_cell = Some(first);
-                }
+                let hidden = self.hidden_columns.clone();
+                let keys = self.keys.clone();
+                let tolerance = self.tolerance;
+                self.build_async(move || DiffData::build_configured(left, right, tolerance, hidden, keys), cx);
             }
-            Err(err) => {
-                self.diff = None;
-                self.visible_rows.clear();
-                self.visible_cols.clear();
-                self.diff_hits.clear();
-                self.search_hits.clear();
-                self.selected_cell = None;
-                self.status = DiffLoadStatus::Error(err);
-            }
+            Err(err) => self.status = DiffLoadStatus::Error(err),
         }
         cx.notify();
     }
 
     fn rebuild_indices(&mut self, cx: &mut Context<Self>) {
-        if let Some(diff) = &self.diff {
-            self.visible_cols = diff.visible_col_indices();
-            self.visible_rows = diff.visible_row_indices(self.only_diffs);
-            self.diff_hits = diff.diff_positions(&self.visible_rows, &self.visible_cols);
-            self.diff_idx = 0;
-            self.update_search_hits(cx);
-        } else {
-            self.visible_cols.clear();
-            self.visible_rows.clear();
-            self.diff_hits.clear();
-            self.search_hits.clear();
+        if self.full_mode {
+            // 全量报告只对本次设置有效，不能用旧数据在本地重算。
+            self.clear_comparison();
+            return;
         }
+        let Some(mut data) = self.diff.clone() else { return };
+        let hidden = self.hidden_columns.clone();
+        let keys = self.keys.clone();
+        let tolerance = self.tolerance;
+        self.build_async(move || {
+            data.configure(hidden, keys, tolerance);
+            data
+        }, cx);
+    }
+
+    fn build_async(&mut self, build: impl FnOnce() -> DiffData + Send + 'static, cx: &mut Context<Self>) {
+        // 只有视图持有强引用；新请求、重置或关闭视图时旧任务自动失效。
+        let job = Arc::downgrade(self.build_job.insert(Arc::new(())));
+        self.search_job = None;
+        self.search_hits.clear();
+        let only = self.only_diffs;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let token = job.clone();
+            let result = executor.spawn(async move {
+                if token.strong_count() == 0 { return None; }
+                let data = build();
+                if token.strong_count() == 0 { return None; }
+                let cols = data.visible_col_indices();
+                let rows = data.visible_row_indices(only);
+                let hits = data.diff_positions(&rows, &cols);
+                Some((data, cols, rows, hits))
+            }).await;
+            let Some((data, cols, rows, hits)) = result else { return };
+            let _ = this.update(cx, |this, cx| {
+                if job.strong_count() == 0 { return; }
+                this.build_job = None;
+                let changed = this.tolerance != data.numeric_tolerance;
+                if this.diff.is_none() {
+                    this.picker_columns = data.columns.iter().map(|c| {
+                        (c.name.clone(), c.left.is_some() && c.right.is_some())
+                    }).collect();
+                }
+                this.diff = Some(data);
+                if changed {
+                    this.rebuild_indices(cx);
+                    return;
+                }
+                this.visible_cols = cols;
+                this.visible_rows = rows;
+                this.selected_cell = hits.first().copied();
+                this.diff_hits = hits;
+                this.diff_idx = 0;
+                this.status = DiffLoadStatus::Ready;
+                this.update_search_hits(cx);
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn update_search_hits(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().to_string();
-        self.search_hits = match &self.diff {
-            Some(diff) => diff.search_matches(&query, &self.visible_rows, &self.visible_cols),
-            None => Vec::new(),
-        };
+        self.search_job = None;
+        self.jump_after_search = None;
+        self.search_hits.clear();
         self.search_idx = 0;
+        let query = self.search_input.read(cx).value().to_string();
+        if query.trim().is_empty() || self.build_job.is_some() || self.diff.is_none() { return; }
+        let job = Arc::downgrade(self.search_job.insert(Arc::new(())));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(std::time::Duration::from_millis(180)).await;
+            if job.strong_count() == 0 { return; }
+            // 防抖后再复制索引，避免连续输入时反复复制大表的可见行。
+            let Ok(Some((diff, rows, cols))) = this.update(cx, |this, _| {
+                Some((this.diff.clone()?, this.visible_rows.clone(), this.visible_cols.clone()))
+            }) else { return };
+            let token = job.clone();
+            let hits = executor.spawn(async move {
+                diff.search_until(&query, &rows, &cols, || token.strong_count() == 0)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if job.strong_count() == 0 { return; }
+                this.search_job = None;
+                this.search_hits = hits;
+                if let Some(forward) = this.jump_after_search.take() && !this.search_hits.is_empty() {
+                    this.search_idx = if forward { 0 } else { this.search_hits.len() - 1 };
+                    let target = this.search_hits[this.search_idx];
+                    this.selected_cell = Some(target);
+                    this.scroll_to_cell(target.0, target.1);
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn adjust_table_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -541,17 +655,122 @@ impl DiffView {
 
     fn jump_search(&mut self, forward: bool, cx: &mut Context<Self>) {
         if self.search_hits.is_empty() {
+            self.jump_after_search = self.search_job.as_ref().map(|_| forward);
             return;
         }
-        if forward {
+        if forward && self.selected_cell == Some(self.search_hits[self.search_idx]) {
             self.search_idx = (self.search_idx + 1) % self.search_hits.len();
-        } else {
+        } else if !forward {
             self.search_idx = (self.search_idx + self.search_hits.len() - 1) % self.search_hits.len();
         }
         let target = self.search_hits[self.search_idx];
         self.selected_cell = Some(target);
         self.scroll_to_cell(target.0, target.1);
         cx.notify();
+    }
+
+    fn forget_pair(&mut self) {
+        self.clear_comparison();
+        self.picker_columns = Arc::default();
+        self.hidden_columns.clear();
+        self.keys.clear();
+    }
+
+    fn set_full_mode(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.full_mode == full { return; }
+        // 只保留配置和列清单，不保留快速模式的 5 万行预览。
+        self.clear_comparison();
+        self.full_mode = full;
+        self.close_picker(cx);
+    }
+
+    pub(crate) fn load_failed(&mut self, cx: &mut Context<Self>) {
+        self.clear_comparison();
+        self.status = DiffLoadStatus::Error("SAS 引擎已停止，无法读取数据集".into());
+        cx.notify();
+    }
+
+    pub(crate) fn set_full_progress(&mut self, left: usize, right: usize, cx: &mut Context<Self>) {
+        if self.full_job.is_some() {
+            self.full_progress = Some((left, right));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_full_loaded(&mut self, result: Result<FullReport, String>, cx: &mut Context<Self>) {
+        if self.full_job.take().is_none() { return; }
+        let Some(seq) = self.pending_seq.take() else { return };
+        self.full_progress = None;
+        match result {
+            Ok(report) => {
+                self.picker_columns = report.columns.clone();
+                self.status = DiffLoadStatus::Ready;
+                self.full_page = Some(ReportPage {
+                    seq, report, index: 0, lines: Vec::new(), busy: false, notice: None,
+                });
+                self.load_full_page(0, cx);
+            }
+            Err(e) => self.status = DiffLoadStatus::Error(e),
+        }
+        cx.notify();
+    }
+
+    fn load_full_page(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(page) = self.full_page.as_mut() else { return };
+        if page.busy || index >= page.report.page_count() { return; }
+        let seq = page.seq;
+        let report = page.report.clone();
+        page.busy = true;
+        page.notice = Some(Ok("正在读取差异…".into()));
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = executor.spawn(async move { report.page(index) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(page) = this.full_page.as_mut().filter(|p| p.seq == seq) else { return };
+                page.busy = false;
+                match result {
+                    Ok(lines) => {
+                        page.index = index;
+                        page.lines = lines;
+                        page.notice = None;
+                    }
+                    Err(e) => page.notice = Some(Err(e)),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn export_full(
+        &mut self,
+        destination: impl std::future::Future<Output = Option<std::path::PathBuf>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.full_page.as_mut() else { return };
+        if page.busy { return; }
+        let seq = page.seq;
+        page.busy = true;
+        page.notice = Some(Ok("正在导出完整报告…".into()));
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let path = destination.await;
+            let Ok(Some(report)) = this.update(cx, |this, _| {
+                this.full_page.as_ref().filter(|p| p.seq == seq).map(|p| p.report.clone())
+            }) else { return };
+            let result = if let Some(path) = path {
+                Some(executor.spawn(async move {
+                    report.export(&path).map(|_| format!("报告已导出：{}", path.display()))
+                }).await)
+            } else { None };
+            let _ = this.update(cx, |this, cx| {
+                let Some(page) = this.full_page.as_mut().filter(|p| p.seq == seq) else { return };
+                page.busy = false;
+                page.notice = result;
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn trigger_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -562,6 +781,7 @@ impl DiffView {
                 self.tolerance_err = None;
             }
             Err(msg) => {
+                self.clear_comparison();
                 self.tolerance_err = Some(msg.to_string());
                 cx.notify();
                 return;
@@ -574,8 +794,14 @@ impl DiffView {
         };
         self.picker = None;
         self.picker_highlight = None;
-        self.mark_loading(&req, cx);
-        (self.on_request_diff)(req, window, cx);
+        let full = self.full_mode;
+        let seq = self.mark_loading(&req, window, cx);
+        self.full_mode = full;
+        let options = full.then(|| FullOptions {
+            hidden: self.hidden_columns.clone(),
+            active: Arc::downgrade(self.full_job.insert(Arc::new(()))),
+        });
+        (self.on_request_diff)(seq, req, options, cx);
     }
 
     fn swap_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -617,15 +843,12 @@ impl DiffView {
     }
 
     fn toggle_key(&mut self, col_upper: String, cx: &mut Context<Self>) {
-        if let Some(pos) = self.keys.iter().position(|k| k == &col_upper) {
+        if let Some(pos) = self.keys.iter().position(|k| k.eq_ignore_ascii_case(&col_upper)) {
             self.keys.remove(pos);
         } else {
             self.keys.push(col_upper);
         }
-        if let Some(diff) = &mut self.diff {
-            diff.configure(self.hidden_columns.clone(), self.keys.clone());
-            self.rebuild_indices(cx);
-        }
+        self.rebuild_indices(cx);
         cx.notify();
     }
 
@@ -633,10 +856,7 @@ impl DiffView {
         if !self.hidden_columns.insert(col_upper.clone()) {
             self.hidden_columns.remove(&col_upper);
         }
-        if let Some(diff) = &mut self.diff {
-            diff.configure(self.hidden_columns.clone(), self.keys.clone());
-            self.rebuild_indices(cx);
-        }
+        self.rebuild_indices(cx);
         cx.notify();
     }
 
@@ -690,36 +910,17 @@ impl DiffView {
                     })
                     .collect()
             }
-            PickerKind::Keys => self
-                .diff
-                .as_ref()
-                .map(|d| {
-                    d.columns
-                        .iter()
-                        .filter(|c| c.left.is_some() && c.right.is_some() && matches(&c.name))
-                        .map(|c| {
-                            let upper = c.name.to_ascii_uppercase();
-                            let checked = self.keys.contains(&upper);
-                            (c.name.clone(), upper, checked)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            PickerKind::Columns => self
-                .diff
-                .as_ref()
-                .map(|d| {
-                    d.columns
-                        .iter()
-                        .filter(|c| matches(&c.name))
-                        .map(|c| {
-                            let upper = c.name.to_ascii_uppercase();
-                            let visible = !self.hidden_columns.contains(&upper);
-                            (c.name.clone(), upper, visible)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            PickerKind::Keys | PickerKind::Columns => self.picker_columns.iter()
+                .filter(|(name, common)| (*common || kind == PickerKind::Columns) && matches(name))
+                .map(|(name, _)| {
+                    let upper = name.to_ascii_uppercase();
+                    let checked = if kind == PickerKind::Keys {
+                        self.keys.iter().any(|k| k.eq_ignore_ascii_case(&upper))
+                    } else {
+                        !self.hidden_columns.contains(&upper)
+                    };
+                    (name.clone(), upper, checked)
+                }).collect(),
         }
     }
 
@@ -743,6 +944,7 @@ impl DiffView {
             PickerKind::RightDs => self.right_ds.clear(),
             _ => {}
         }
+        self.forget_pair();
         self.picker_search.update(cx, |s, cx| s.set_value("", window, cx));
         self.close_picker(cx);
     }
@@ -794,6 +996,7 @@ impl DiffView {
         match kind {
             PickerKind::LeftLib => {
                 if !self.left_lib.eq_ignore_ascii_case(&val) {
+                    self.forget_pair();
                     self.left_lib = val.clone();
                     self.left_ds.clear();
                 }
@@ -807,6 +1010,7 @@ impl DiffView {
             }
             PickerKind::RightLib => {
                 if !self.right_lib.eq_ignore_ascii_case(&val) {
+                    self.forget_pair();
                     self.right_lib = val.clone();
                     self.right_ds.clear();
                 }
@@ -819,6 +1023,7 @@ impl DiffView {
                 });
             }
             PickerKind::LeftDs => {
+                if !self.left_ds.eq_ignore_ascii_case(&val) { self.forget_pair(); }
                 self.left_ds = val;
                 self.picker = None;
                 self.picker_highlight = None;
@@ -828,6 +1033,7 @@ impl DiffView {
                 }
             }
             PickerKind::RightDs => {
+                if !self.right_ds.eq_ignore_ascii_case(&val) { self.forget_pair(); }
                 self.right_ds = val;
                 self.picker = None;
                 self.picker_highlight = None;
@@ -1014,6 +1220,12 @@ impl DiffView {
                     .ml_auto()
                     .items_center()
                     .gap(px(8.))
+                    .when(!self.full_mode && self.status != DiffLoadStatus::Ready, |el| {
+                        el.when_some(self.tolerance_err.clone(), |el, err| {
+                            el.child(div().w(px(110.)).child(Input::new(&self.tolerance_input).xsmall()))
+                                .child(div().text_size(px(11.)).text_color(colors.danger).child(err))
+                        })
+                    })
                     .when_some(self.copy_notice.clone(), |el, note| {
                         el.child(
                             div()
@@ -1022,17 +1234,94 @@ impl DiffView {
                                 .child(note),
                         )
                     })
+                    .child(segmented_control("diff-scope", vec![
+                        SegmentedItem {
+                            id: "diff-quick-mode", label: "快速".into(), icon: None, width: 54.,
+                            on_click: Box::new(cx.listener(|this, _, _, cx| this.set_full_mode(false, cx))),
+                        },
+                        SegmentedItem {
+                            id: "diff-full-mode", label: "全量".into(), icon: None, width: 54.,
+                            on_click: Box::new(cx.listener(|this, _, _, cx| this.set_full_mode(true, cx))),
+                        },
+                    ], usize::from(self.full_mode), theme))
                     .child(
                         Button::new("diff-run")
                             .small()
                             .primary()
-                            .label("开始比对")
+                            .label(if self.full_mode { "全量比对" } else { "开始比对" })
+                            .tooltip(if self.full_mode { "读取全部行的原始值，不比较属性" } else { "每侧最多读取 50,000 行，含属性比较" })
                             .disabled(!can_compare || self.status == DiffLoadStatus::Loading)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_compare(window, cx)
                             })),
                     ),
             )
+    }
+
+    fn render_full_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let disabled = self.picker_columns.is_empty();
+        let pairing = if self.keys.is_empty() {
+            "按物理行号，不自动对齐".to_string()
+        } else {
+            format!("主键须升序、非缺失：{}", self.keys.join(", "))
+        };
+        h_flex().flex_none().w_full().flex_wrap().px(px(12.)).py(px(6.)).gap(px(8.))
+            .border_b_1().border_color(theme.border).text_size(px(12.)).text_color(theme.muted_foreground)
+            .child(self.render_picker_trigger(PickerKind::Keys, "diff-keys-btn",
+                Some(format!("主键 ({})", self.keys.len()).into()), "主键", ICON_KEY, 100., disabled, false, &theme, cx))
+            .child(self.render_picker_trigger(PickerKind::Columns, "diff-cols-btn",
+                Some(format!("隐藏 {} 列", self.hidden_columns.len()).into()), "列管理", ICON_COLUMNS, 110., disabled, false, &theme, cx))
+            .when(!self.keys.is_empty() || !self.hidden_columns.is_empty(), |el| {
+                el.child(Button::new("diff-full-clear").xsmall().ghost().label("重置选列和主键")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.keys.clear();
+                        this.hidden_columns.clear();
+                        this.clear_comparison();
+                        cx.notify();
+                    })))
+            })
+            .child(div().w(px(110.)).child(Input::new(&self.tolerance_input).xsmall()))
+            .when_some(self.tolerance_err.clone(), |el, err| el.child(div().text_color(theme.danger).child(err)))
+            .child(format!("仅比较原始值 · {pairing}"))
+            .into_any_element()
+    }
+
+    fn render_full_report(&self, page: &ReportPage, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let total = page.report.page_count();
+        let index = page.index;
+        let nav = h_flex().flex_none().w_full().flex_wrap().gap(px(8.)).px(px(12.)).py(px(6.))
+            .bg(theme.sidebar).border_b_1().border_color(theme.border).text_size(px(12.))
+            .when(total > 0, |el| el
+                .child(Button::new("diff-full-prev").xsmall().label("上一页").disabled(page.busy || index == 0)
+                    .on_click(cx.listener(move |this, _, _, cx| this.load_full_page(index.saturating_sub(1), cx))))
+                .child(format!("差异明细 · 第 {} / {total} 页", index + 1))
+                .child(Button::new("diff-full-next").xsmall().label("下一页").disabled(page.busy || index + 1 >= total)
+                    .on_click(cx.listener(move |this, _, _, cx| this.load_full_page(index + 1, cx)))))
+            .child(Button::new("diff-full-export").xsmall().primary().disabled(page.busy).label("导出完整报告")
+                .tooltip("保存 UTF-8 文本，请选择新文件名，不覆盖已有文件")
+                .on_click(cx.listener(|this, _, _, cx| this.export_full(async {
+                    if cfg!(test) { return None; }
+                    let file = rfd::AsyncFileDialog::new().add_filter("文本报告", &["txt"])
+                        .set_file_name("QC-report.txt").save_file().await?;
+                    let mut path = file.path().to_owned();
+                    if path.extension().is_none() { path.set_extension("txt"); }
+                    Some(path)
+                }, cx))))
+            .when_some(page.notice.clone(), |el, notice| {
+                let (message, color) = match notice {
+                    Ok(msg) => (msg, theme.muted_foreground),
+                    Err(msg) => (msg, theme.danger),
+                };
+                el.child(div().text_color(color).child(message))
+            });
+        let body = v_flex().id(("diff-full-report", index)).flex_1().min_h_0().w_full().overflow_y_scroll()
+            .p(px(12.)).gap(px(6.)).text_size(px(12.5))
+            .child(div().flex_none().w_full().p(px(10.)).rounded(px(6.)).bg(theme.sidebar).child(page.report.summary()))
+            .children(page.lines.iter().map(|line| div().flex_none().w_full().py(px(4.))
+                .border_b_1().border_color(theme.border).child(line.clone())));
+        v_flex().flex_1().min_h_0().w_full().child(nav).child(body).into_any_element()
     }
 
     fn render_summary_and_toolbar(
@@ -1056,7 +1345,12 @@ impl DiffView {
         };
 
         let mut summary = h_flex().gap(px(6.)).items_center().flex_wrap();
-        if let Some(agree) = diff.agreement_label() {
+        if let Some(warning) = diff.partial_warning() {
+            summary = summary.child(pill(warning, colors.warning.opacity(0.2), colors.warning));
+        }
+        if self.build_job.is_some() {
+            summary = summary.child(pill("正在重新对比…".into(), colors.muted, colors.muted_foreground));
+        } else if let Some(agree) = diff.agreement_label() {
             summary = summary.child(pill(
                 format!("✓ {agree}"),
                 colors.success.opacity(0.16),
@@ -1136,7 +1430,9 @@ impl DiffView {
         } else {
             format!("{}/{}", self.diff_idx + 1, self.diff_hits.len())
         };
-        let search_counter = if self.search_hits.is_empty() {
+        let search_counter = if self.search_job.is_some() {
+            "搜索中…".into()
+        } else if self.search_hits.is_empty() {
             String::new()
         } else {
             format!("{}/{}", self.search_idx + 1, self.search_hits.len())
@@ -1370,7 +1666,9 @@ impl DiffView {
                 .into_any_element();
         }
         if row_count == 0 {
-            let msg = if self.only_diffs {
+            let msg = if self.only_diffs && (diff.left.truncated || diff.right.truncated) {
+                "已读取范围内没有差异行"
+            } else if self.only_diffs {
                 "没有差异行（已开启“只看差异”）"
             } else {
                 "数据集为空（0 行）"
@@ -2351,6 +2649,11 @@ impl Render for DiffView {
         let selector = self.render_selector_bar(cx);
 
         let body: AnyElement = match &self.status {
+            DiffLoadStatus::Idle if self.full_mode => v_flex()
+                .flex_1().items_center().justify_center().gap(px(8.)).text_size(px(12.5))
+                .child("全量 QC · 逐批读取，差异分页面查看，可导出完整报告")
+                .child(div().text_color(muted_fg).child("选择两张表后开始比对。首次读取后可调整主键和隐藏列，再重新比对。"))
+                .into_any_element(),
             DiffLoadStatus::Idle => v_flex()
                 .flex_1()
                 .items_center()
@@ -2363,6 +2666,20 @@ impl Render for DiffView {
                         .text_color(muted_fg)
                         .child("在上方分别选择基准与对比逻辑库及数据集，即可开始比对；运行 PROC COMPARE 也会自动弹出结果。"),
                 )
+                .into_any_element(),
+            DiffLoadStatus::Loading if self.full_mode => v_flex()
+                .flex_1().items_center().justify_center().gap(px(10.)).text_size(px(12.5))
+                .child(Spinner::new())
+                .child(match self.full_progress {
+                    Some((left, right)) => format!("全量比对中 · 左表已读 {left} 行 / 右表已读 {right} 行"),
+                    None => "全量比对已排队，等待 SAS 打开数据集…".to_string(),
+                })
+                .child(Button::new("diff-full-cancel").small().label("取消比对")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_comparison();
+                        this.copy_notice = Some("已取消本次全量比对".into());
+                        cx.notify();
+                    })))
                 .into_any_element(),
             DiffLoadStatus::Loading => v_flex()
                 .flex_1()
@@ -2399,7 +2716,9 @@ impl Render for DiffView {
                 )
                 .into_any_element(),
             DiffLoadStatus::Ready => {
-                if let Some(diff) = &self.diff {
+                if let Some(page) = &self.full_page {
+                    self.render_full_report(page, cx)
+                } else if let Some(diff) = &self.diff {
                     let toolbar = self.render_summary_and_toolbar(diff, cx);
                     let main_pane = match self.sub_tab {
                         DiffSubTab::Data => self.render_data_grid(diff, cx),
@@ -2431,7 +2750,199 @@ impl Render for DiffView {
             .bg(bg)
             .text_color(fg)
             .child(selector)
+            .when(self.full_mode && self.status != DiffLoadStatus::Loading, |el| el.child(self.render_full_settings(cx)))
             .child(body)
             .when_some(self.picker, |el, kind| el.child(self.render_combobox_popup(kind, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cell, CompareRequest, Dataset, DiffData, DiffLoadStatus, DiffView, FullReport, PickerKind};
+    use crate::diff::engine::compare_full;
+    use gpui_kit::base::Root;
+    use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use std::{collections::HashMap, rc::Rc, time::Duration};
+
+    fn full_view(cx: &mut TestAppContext) -> (Entity<DiffView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let req = CompareRequest {
+            base_lib: "WORK".into(), base_name: "A".into(),
+            comp_lib: "WORK".into(), comp_name: "B".into(),
+            keys: vec![], tolerance: 0.,
+        };
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let diff = cx.new(|cx| DiffView::new(
+                Some(req), vec![], HashMap::new(), Rc::new(|_, _, _| {}),
+                Rc::new(|_, _, full, _| assert!(full.is_some())), Rc::new(|_, _| {}), window, cx,
+            ));
+            view = Some(diff.clone());
+            Root::new(diff, window, cx)
+        });
+        let view = view.unwrap();
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_full_mode(true, cx)));
+        (view, cx)
+    }
+
+    fn full_report(rows: usize) -> FullReport {
+        let names = ["ID".into(), "X".into()];
+        let data = |value| (0..rows).map(move |i| Ok(vec![Cell::number(i as f64), Cell::number(value)]));
+        compare_full(&names, &names, data(1.), data(2.), &[], &Default::default(), 0., |_, _| true).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn full_diff_pages_export_and_ignore_stale_callbacks(cx: &mut TestAppContext) {
+        let (view, cx) = full_view(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("完整报告.txt");
+        cx.update(|w, cx| view.update(cx, |v, cx| {
+            v.trigger_compare(w, cx);
+            v.set_full_loaded(Ok(full_report(11)), cx);
+            assert!(v.full_page.as_ref().unwrap().busy);
+            v.load_full_page(1, cx);
+            v.export_full(async { panic!("翻页时不能重复导出") }, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |v, cx| {
+            let page = v.full_page.as_ref().unwrap();
+            assert_eq!((page.index, page.lines.len(), page.busy), (0, 10, false));
+            assert!(page.lines[0].contains("左行 1 "));
+            v.load_full_page(2, cx);
+            assert!(!v.full_page.as_ref().unwrap().busy);
+            v.load_full_page(1, cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |v, cx| {
+            let page = v.full_page.as_ref().unwrap();
+            assert_eq!((page.index, page.lines.len()), (1, 1));
+            assert!(page.lines[0].contains("左行 11 "));
+            v.export_full(std::future::ready(Some(path.clone())), cx);
+        }));
+        cx.run_until_parked();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("1. 变更 | 左行 1 ") && text.contains("11. 变更 | 左行 11 "));
+        cx.update(|_, cx| view.update(cx, |v, cx| {
+            assert!(matches!(&v.full_page.as_ref().unwrap().notice, Some(Ok(s)) if s.contains("已导出")));
+            v.export_full(std::future::ready(Some(path.clone())), cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        cx.update(|_, cx| view.update(cx, |v, cx| {
+            assert!(matches!(&v.full_page.as_ref().unwrap().notice, Some(Err(s)) if s.contains("不覆盖")));
+            v.export_full(async { None }, cx);
+        }));
+        cx.run_until_parked();
+        let stale = dir.path().join("stale.txt");
+        cx.update(|w, cx| view.update(cx, |v, cx| {
+            let page = v.full_page.as_ref().unwrap();
+            assert!(!page.busy && page.notice.is_none());
+            // 旧报告选完路径和读出分页时，新请求已发布零差异报告。
+            v.export_full(std::future::ready(Some(stale.clone())), cx);
+            v.trigger_compare(w, cx);
+            v.set_full_loaded(Ok(full_report(3)), cx);
+            v.trigger_compare(w, cx);
+            v.set_full_loaded(Ok(full_report(0)), cx);
+        }));
+        cx.run_until_parked();
+        assert!(!stale.exists());
+        cx.update(|_, cx| {
+            let page = view.read(cx).full_page.as_ref().unwrap();
+            assert_eq!(page.report.page_count(), 0);
+            assert!(page.lines.is_empty() && page.notice.is_none() && !page.busy);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn full_diff_invalidates_report_on_settings_and_pair_changes(cx: &mut TestAppContext) {
+        let (view, cx) = full_view(cx);
+        cx.update(|w, cx| view.update(cx, |v, cx| {
+            v.trigger_compare(w, cx);
+            v.set_full_loaded(Ok(full_report(0)), cx);
+            assert_eq!(v.picker_rows(PickerKind::Keys, cx).len(), 2);
+            v.toggle_key("ID".into(), cx);
+            assert!(v.full_page.is_none());
+            v.trigger_compare(w, cx);
+            v.set_full_loaded(Ok(full_report(0)), cx);
+            v.toggle_hidden_col("X".into(), cx);
+            assert!(v.full_page.is_none());
+            v.trigger_compare(w, cx);
+            v.set_full_loaded(Ok(full_report(0)), cx);
+            v.tolerance_input.update(cx, |s, cx| s.focus(w, cx));
+        }));
+        cx.run_until_parked();
+        cx.simulate_input("0.01");
+        cx.run_until_parked();
+        cx.update(|w, cx| view.update(cx, |v, cx| {
+            assert!(v.full_page.is_none() && v.status == DiffLoadStatus::Idle);
+            v.swap_sides(w, cx);
+            assert_eq!(v.current_request().unwrap().base_name, "B");
+            assert_eq!(v.tolerance, 0.01);
+            assert!(v.hidden_columns.contains("X") && v.keys == ["ID"]);
+            v.set_full_loaded(Err("读取失败".into()), cx);
+            assert!(matches!(&v.status, DiffLoadStatus::Error(s) if s == "读取失败"));
+            v.apply_picker_choice(PickerKind::LeftDs, "C".into(), w, cx);
+            assert!(v.picker_columns.is_empty() && v.keys.is_empty() && v.hidden_columns.is_empty());
+            assert!(v.full_job.is_some());
+            v.load_failed(cx);
+            assert!(v.pending_seq.is_none() && v.full_job.is_none());
+            assert!(matches!(&v.status, DiffLoadStatus::Error(s) if s.contains("引擎已停止")));
+        }));
+    }
+
+    #[gpui_kit::test]
+    fn diff_search_debounces_typing_and_remembers_previous(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let diff = cx.new(|cx| DiffView::new(
+                None, vec![], HashMap::new(), Rc::new(|_, _, _| {}),
+                Rc::new(|_, _, _, _| {}), Rc::new(|_, _| {}), window, cx,
+            ));
+            view = Some(diff.clone());
+            Root::new(diff, window, cx)
+        });
+        let view = view.unwrap();
+        let data = Dataset {
+            names: vec!["X".into()],
+            columns: vec![vec![Cell::Text("a".into()), Cell::Text("ab".into()), Cell::Text("abc".into())]],
+            rows: 3,
+            ..Default::default()
+        };
+        cx.update(|_, cx| view.update(cx, |v, cx| {
+            v.build_async(move || DiffData::build(data.clone(), data), cx);
+        }));
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let input = view.read(cx).search_input.clone();
+            input.update(cx, |s, cx| s.focus(w, cx));
+        });
+        cx.simulate_input("a");
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_millis(100));
+        cx.simulate_input("b");
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |v, cx| v.jump_search(false, cx)));
+        // 第一条查询已到期，第二条还在防抖，不能展示旧命中。
+        cx.background_executor.advance_clock(Duration::from_millis(179));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.search_hits.is_empty() && v.search_job.is_some());
+        });
+        cx.background_executor.advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.search_hits, vec![(1, 0), (2, 0)]);
+            assert_eq!(v.selected_cell, Some((2, 0)));
+            assert!(v.search_job.is_none());
+        });
     }
 }

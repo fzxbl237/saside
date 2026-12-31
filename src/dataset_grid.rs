@@ -6,6 +6,10 @@ use std::ops::Range;
 pub const DATASET_PAGE_SIZE: usize = 1_000;
 pub const DATASET_MAX_CACHED_PAGES: usize = 32;
 pub const DATASET_MAX_COPY_CELLS: usize = 500_000;
+const MAX_COPY_BYTES: usize = 32 * 1024 * 1024;
+// 第 0 页常驻；可见页优先，即使单页超预算也要能显示。
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IN_FLIGHT: usize = 3;
 pub const COPY_FLASH_HOLD_MS: u64 = 70;
 pub const COPY_FLASH_DURATION_MS: u64 = 480;
 
@@ -86,7 +90,7 @@ pub struct CellSelectionEdges {
     pub corner_br: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CopyResult {
     pub text: String,
     pub copied_cells: usize,
@@ -458,6 +462,10 @@ impl CellSelection {
             None
         };
 
+        let too_large = || Some(CopyResult { truncated: true, ..Default::default() });
+        if single_rect.is_some_and(|rect| rect.cell_count() > DATASET_MAX_COPY_CELLS) {
+            return too_large();
+        }
         // 单个单元格（不含表头）：直接返回原始值，不附加多余换行或引号。
         if !include_headers
             && let Some(rect) = single_rect
@@ -465,6 +473,7 @@ impl CellSelection {
             && rect.start_col == rect.end_col
         {
             return match cell_value(rect.start_row, rect.start_col) {
+                Some(val) if val.len() > MAX_COPY_BYTES => too_large(),
                 Some(val) => Some(CopyResult {
                     text: val.to_string(),
                     copied_cells: 1,
@@ -484,29 +493,21 @@ impl CellSelection {
             };
         }
 
-        let mut selected_rows = BTreeSet::new();
-        let mut selected_cols = BTreeSet::new();
-        let mut truncated = false;
-
-        if let Some(rect) = single_rect {
-            let cols_count = rect.end_col - rect.start_col + 1;
-            let max_rows = (DATASET_MAX_COPY_CELLS / cols_count.max(1)).max(1);
-            let total_rect_rows = rect.end_row - rect.start_row + 1;
-            let end_row = if total_rect_rows > max_rows {
-                truncated = true;
-                rect.start_row + max_rows - 1
-            } else {
-                rect.end_row
-            };
-            selected_rows.extend(rect.start_row..=end_row);
-            selected_cols.extend(rect.start_col..=rect.end_col);
+        // 连续矩形按行直接写出，不为每一行分配有序集合节点。
+        let (rows, cols): (Box<dyn Iterator<Item = usize>>, Vec<usize>) = if let Some(rect) = single_rect {
+            (Box::new(rect.start_row..=rect.end_row), (rect.start_col..=rect.end_col).collect())
         } else {
+            let mut selected_rows = BTreeSet::new();
+            let mut selected_cols = BTreeSet::new();
             for raw in &self.ranges {
                 let Some(rect) = raw.clamp_to(total_rows, total_cols) else {
                     continue;
                 };
                 for c in rect.start_col..=rect.end_col {
                     selected_cols.insert(c);
+                    if selected_cols.len().saturating_mul(selected_rows.len().max(1)) > DATASET_MAX_COPY_CELLS {
+                        return too_large();
+                    }
                 }
                 for r in rect.start_row..=rect.end_row {
                     let row_has_cell = (rect.start_col..=rect.end_col)
@@ -516,22 +517,14 @@ impl CellSelection {
                         if selected_rows.len().saturating_mul(selected_cols.len().max(1))
                             > DATASET_MAX_COPY_CELLS
                         {
-                            truncated = true;
-                            break;
+                            return too_large();
                         }
                     }
                 }
-                if truncated {
-                    break;
-                }
             }
-        }
-
-        if selected_rows.is_empty() || selected_cols.is_empty() {
-            return None;
-        }
-
-        let cols: Vec<usize> = selected_cols.into_iter().collect();
+            if selected_rows.is_empty() || selected_cols.is_empty() { return None; }
+            (Box::new(selected_rows.into_iter()), selected_cols.into_iter().collect())
+        };
         let mut text = String::new();
         let mut copied_cells = 0usize;
         let mut copied_rows = 0usize;
@@ -542,28 +535,24 @@ impl CellSelection {
                 if i > 0 {
                     text.push('\t');
                 }
-                push_tsv_field(&mut text, col_name(c));
+                if !push_tsv_field(&mut text, col_name(c)) { return too_large(); }
             }
             text.push('\n');
         }
 
-        let mut emitted_rows = 0usize;
-        for r in selected_rows {
-            if emitted_rows > 0 {
-                text.push('\n');
-            }
-            emitted_rows += 1;
+        for r in rows {
+            if copied_rows > 0 { text.push('\n'); }
             copied_rows += 1;
             for (i, &c) in cols.iter().enumerate() {
                 if i > 0 {
                     text.push('\t');
                 }
-                if !self.is_selected(r, c) {
+                if single_rect.is_none() && !self.is_selected(r, c) {
                     continue;
                 }
                 match cell_value(r, c) {
                     Some(val) => {
-                        push_tsv_field(&mut text, val);
+                        if !push_tsv_field(&mut text, val) { return too_large(); }
                         copied_cells += 1;
                     }
                     None => {
@@ -573,13 +562,14 @@ impl CellSelection {
             }
         }
 
+        if text.len() > MAX_COPY_BYTES { return too_large(); }
         Some(CopyResult {
             text,
             copied_cells,
             copied_rows,
             copied_cols: cols.len(),
             skipped_unloaded,
-            truncated,
+            truncated: false,
         })
     }
 }
@@ -628,8 +618,11 @@ impl CopyFlash {
     }
 }
 
-pub fn push_tsv_field(out: &mut String, field: &str) {
+fn push_tsv_field(out: &mut String, field: &str) -> bool {
+    let remaining = MAX_COPY_BYTES.saturating_sub(out.len());
+    if field.len() > remaining { return false; }
     if field.contains(['\t', '\n', '\r', '"']) {
+        if field.len() + 2 + field.matches('"').count() > remaining { return false; }
         out.push('"');
         for ch in field.chars() {
             if ch == '"' {
@@ -641,17 +634,7 @@ pub fn push_tsv_field(out: &mut String, field: &str) {
     } else {
         out.push_str(field);
     }
-}
-
-pub fn format_tsv_row<'a>(col_count: usize, cell: impl Fn(usize) -> &'a str) -> String {
-    let mut out = String::new();
-    for c in 0..col_count {
-        if c > 0 {
-            out.push('\t');
-        }
-        push_tsv_field(&mut out, cell(c));
-    }
-    out
+    true
 }
 
 /// 服务端虚拟分页 LRU 缓存。第 0 页保存在 `DatasetTable::rows` 中以避免重复拷贝。
@@ -660,7 +643,10 @@ pub struct VirtualPageCache {
     pub page_size: usize,
     total_rows: usize,
     pub has_more_unknown_end: bool,
-    pages: HashMap<usize, Vec<Vec<String>>>,
+    pages: HashMap<usize, (Vec<Vec<String>>, usize)>,
+    cached_bytes: usize,
+    byte_limit: usize,
+    failed_pages: HashSet<usize>,
     page_lru: VecDeque<usize>,
     loading_pages: HashSet<usize>,
     visible_rows: Range<usize>,
@@ -679,6 +665,9 @@ impl VirtualPageCache {
             total_rows: rows_len,
             has_more_unknown_end: false,
             pages: HashMap::new(),
+            cached_bytes: 0,
+            byte_limit: CACHE_BYTES,
+            failed_pages: HashSet::new(),
             page_lru: VecDeque::new(),
             loading_pages: HashSet::new(),
             visible_rows: 0..0,
@@ -687,13 +676,8 @@ impl VirtualPageCache {
 
     pub fn new_virtual(total_rows: usize, has_more_unknown_end: bool) -> Self {
         Self {
-            page_size: DATASET_PAGE_SIZE,
-            total_rows,
             has_more_unknown_end,
-            pages: HashMap::new(),
-            page_lru: VecDeque::new(),
-            loading_pages: HashSet::new(),
-            visible_rows: 0..0,
+            ..Self::new_complete(total_rows)
         }
     }
 
@@ -706,7 +690,7 @@ impl VirtualPageCache {
     }
 
     pub fn cached_row_count(&self, page0_len: usize) -> usize {
-        page0_len + self.pages.values().map(Vec::len).sum::<usize>()
+        page0_len + self.pages.values().map(|(rows, _)| rows.len()).sum::<usize>()
     }
 
     pub fn is_loading(&self) -> bool {
@@ -714,16 +698,17 @@ impl VirtualPageCache {
     }
 
     pub fn set_visible_range(&mut self, range: Range<usize>) {
+        if self.visible_rows == range { return; }
         self.visible_rows = range;
-        if self.pages.is_empty() {
+        self.failed_pages.clear();
+        self.evict_if_needed();
+        if self.pages.is_empty() || self.visible_rows.is_empty() {
             return;
         }
         let start_p = self.visible_rows.start / self.page_size;
         let end_p = self.visible_rows.end.saturating_sub(1) / self.page_size;
-        for p in start_p..=end_p {
-            if p >= 1 && self.pages.contains_key(&p) {
-                self.touch_lru(p);
-            }
+        for p in start_p..=end_p.min(start_p.saturating_add(DATASET_MAX_CACHED_PAGES - 1)) {
+            if self.pages.contains_key(&p) { self.touch_lru(p); }
         }
     }
 
@@ -738,7 +723,7 @@ impl VirtualPageCache {
         }
         self.pages
             .get(&page_idx)
-            .and_then(|rows| rows.get(inner_idx))
+            .and_then(|(rows, _)| rows.get(inner_idx))
             .map(Vec::as_slice)
     }
 
@@ -747,20 +732,18 @@ impl VirtualPageCache {
             return Vec::new();
         }
         let max_page = self.total_rows.saturating_sub(1) / self.page_size;
-        let start_page = (self.visible_rows.start / self.page_size).saturating_sub(1);
-        let end_page = (self.visible_rows.end.saturating_sub(1) / self.page_size)
-            .saturating_add(1)
-            .min(max_page);
-        let mut missing = Vec::new();
-        for p in start_page..=end_page {
-            if p == 0 {
-                continue;
-            }
-            if !self.pages.contains_key(&p) && !self.loading_pages.contains(&p) {
-                missing.push(p);
-            }
-        }
-        missing
+        let start = self.visible_rows.start / self.page_size;
+        let end = ((self.visible_rows.end - 1) / self.page_size).min(max_page)
+            .min(start.saturating_add(DATASET_MAX_CACHED_PAGES - 1));
+        if start > end { return Vec::new(); }
+        let room = MAX_IN_FLIGHT.saturating_sub(self.loading_pages.len());
+        // 先交付视窗，再预取邻页。大页耗尽预算时不反复预取刚淘汰的邻页。
+        let neighbors = [start.saturating_sub(1), end.saturating_add(1)];
+        let prefetch = self.cached_bytes < self.byte_limit / 2 || self.pages.len() >= 3;
+        (start..=end).chain(neighbors.into_iter().filter(|_| prefetch))
+            .filter(|p| *p > 0 && *p <= max_page && !self.pages.contains_key(p)
+                && !self.loading_pages.contains(p) && !self.failed_pages.contains(p))
+            .take(room).collect()
     }
 
     pub fn mark_loading(&mut self, page_idx: usize) {
@@ -769,8 +752,17 @@ impl VirtualPageCache {
         }
     }
 
+    pub fn visible_page(&self, page: usize) -> bool {
+        !self.visible_rows.is_empty() && page >= self.visible_rows.start / self.page_size
+            && page <= (self.visible_rows.end - 1) / self.page_size
+    }
+
+    pub fn awaiting(&self, offset: usize) -> bool {
+        offset % self.page_size == 0 && self.loading_pages.contains(&(offset / self.page_size))
+    }
+
     pub fn clear_loading(&mut self, page_idx: usize) {
-        self.loading_pages.remove(&page_idx);
+        if self.loading_pages.remove(&page_idx) { self.failed_pages.insert(page_idx); }
     }
 
     pub fn insert_page(
@@ -788,10 +780,18 @@ impl VirtualPageCache {
             row.resize(col_count, String::new());
         }
         let fetched_len = rows.len();
-        if page_idx >= 1 {
-            self.pages.insert(page_idx, rows);
+        if page_idx >= 1 && fetched_len > 0 {
+            let bytes = rows.capacity() * size_of::<Vec<String>>() + rows.iter().map(|r| {
+                r.capacity() * size_of::<String>() + r.iter().map(String::capacity).sum::<usize>()
+            }).sum::<usize>();
+            if let Some((_, previous)) = self.pages.insert(page_idx, (rows, bytes)) {
+                self.cached_bytes -= previous;
+            }
+            self.cached_bytes += bytes;
             self.touch_lru(page_idx);
             self.evict_if_needed();
+        } else if fetched_len == 0 {
+            self.failed_pages.insert(page_idx);
         }
 
         if let Some(total) = total_rows {
@@ -819,7 +819,7 @@ impl VirtualPageCache {
         let vis_start = self.visible_rows.start / self.page_size;
         let vis_end = self.visible_rows.end.saturating_sub(1) / self.page_size;
         let mut attempts = self.page_lru.len();
-        while self.pages.len() > DATASET_MAX_CACHED_PAGES && attempts > 0 {
+        while (self.pages.len() > DATASET_MAX_CACHED_PAGES || self.cached_bytes > self.byte_limit) && attempts > 0 {
             attempts -= 1;
             let Some(oldest) = self.page_lru.pop_front() else {
                 break;
@@ -829,7 +829,7 @@ impl VirtualPageCache {
                 self.page_lru.push_back(oldest);
                 continue;
             }
-            self.pages.remove(&oldest);
+            if let Some((_, bytes)) = self.pages.remove(&oldest) { self.cached_bytes -= bytes; }
         }
     }
 }
@@ -951,7 +951,7 @@ mod tests {
         cache.set_visible_range(50_000..50_030);
         assert_eq!(
             cache.missing_pages_for_visible(page0.len()),
-            vec![49, 50, 51]
+            vec![50, 49, 51]
         );
         cache.mark_loading(50);
         assert_eq!(cache.missing_pages_for_visible(page0.len()), vec![49, 51]);
@@ -979,6 +979,56 @@ mod tests {
         filt.insert_page(DATASET_PAGE_SIZE, DATASET_PAGE_SIZE, vec![vec!["x".into()]; 500], 1, false, None);
         assert_eq!(filt.total_rows(), 1_500);
         assert!(!filt.has_more_unknown_end);
+    }
+
+    #[test]
+    fn dataset_cache_bounds_bytes_and_keeps_visible_until_scrolled() {
+        let mut cache = VirtualPageCache::new_virtual(100_000, false);
+        cache.byte_limit = 1024;
+        cache.set_visible_range(1000..1010);
+        cache.insert_page(1000, 1000, vec![vec![String::with_capacity(1200)]], 5, true, None);
+        assert!(cache.cached_bytes > 1200);
+        cache.insert_page(1000, 2000, vec![vec!["x".into()]], 5, true, None);
+        assert!(cache.pages.contains_key(&1) && !cache.pages.contains_key(&2));
+        cache.set_visible_range(2000..2010);
+        assert_eq!(cache.cached_bytes, 0);
+        for n in [3, 5, 7] {
+            cache.insert_page(1000, 2000, vec![vec![String::new(); n]], n, true, None);
+            assert_eq!(cache.cached_bytes, cache.pages[&2].1);
+        }
+    }
+
+    #[test]
+    fn dataset_cache_fast_scroll_refills_latest_view_and_can_retry_errors() {
+        let mut c = VirtualPageCache::new_virtual(1_000_000, false);
+        c.set_visible_range(3999..4001);
+        let first = c.missing_pages_for_visible(1000);
+        assert_eq!(&first[..2], &[3, 4]);
+        for p in first { c.mark_loading(p); }
+        for p in 10..90 {
+            c.set_visible_range(p*1000..p*1000+50);
+            assert!(c.missing_pages_for_visible(1000).is_empty());
+        }
+        assert!(!c.awaiting(3001) && c.awaiting(3000));
+        c.clear_loading(3);
+        assert_eq!(c.missing_pages_for_visible(1000), [89]);
+        c.mark_loading(89);
+        c.clear_loading(89);
+        assert!(!c.missing_pages_for_visible(1000).contains(&89));
+        c.set_visible_range(89001..89050);
+        assert_eq!(c.missing_pages_for_visible(1000), [89]);
+    }
+
+    #[test]
+    fn dataset_copy_rejects_excess_cells_before_formatting_and_limits_escaped_bytes() {
+        let mut s = CellSelection::default();
+        s.select_all(1_000_000, 200);
+        let res = s.format_tsv(1_000_000, 200, true, |_| panic!(), |_, _| panic!()).unwrap();
+        assert!(res.truncated && res.text.is_empty());
+        let field = "\"".repeat(32_768);
+        s.select_all(512, 1);
+        let res = s.format_tsv(512, 1, false, |_| "c", |_, _| Some(&field)).unwrap();
+        assert!(res.truncated && res.text.is_empty());
     }
 
     #[test]

@@ -45,7 +45,9 @@ pub fn classify_line(line: &str) -> LogKind {
     if upper.starts_with("NOTE:") {
         return LogKind::Note;
     }
-    if trimmed.starts_with("错误:") || trimmed.starts_with("错误：") {
+    if trimmed.starts_with("错误:") || trimmed.starts_with("错误：")
+        || trimmed.strip_prefix("错误 ").is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    {
         return LogKind::Error;
     }
     if trimmed.starts_with("警告:") || trimmed.starts_with("警告：") {
@@ -166,6 +168,106 @@ impl LogContext {
         if self.errors.matched { self.errors.rows.push(row); }
         if self.warnings.matched { self.warnings.rows.push(row); }
     }
+}
+
+pub struct Diagnostic {
+    pub category: &'static str,
+    pub hint: &'static str,
+    pub count: usize,
+    pub echo_row: Option<usize>,
+}
+
+// 只保存首条消息和回显的原始行号。分组表仅在当前来源内有效。
+#[derive(Default)]
+pub struct Diagnostics {
+    pub rows: Vec<usize>,
+    items: Vec<Diagnostic>,
+    groups: std::collections::HashMap<String, usize>,
+    echo_row: Option<usize>,
+}
+
+fn diagnostic_kind(kind: LogKind, text: &str) -> Option<(&'static str, &'static str)> {
+    let upper = text.to_ascii_uppercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|s| upper.contains(s));
+    Some(if has(&["UNINITIALIZED", "未初始化"]) {
+        ("变量未初始化", "检查变量拼写、输入表的 KEEP/DROP 和赋值条件。")
+    } else if has(&["REPEATS OF BY VALUES", "BY VARIABLES ARE NOT PROPERLY SORTED", "BY 值重复", "未正确排序"]) {
+        ("BY 键异常", "检查输入表的 BY 键排序、重复键及多对多合并。")
+    } else if has(&["DIVISION BY ZERO", "MATHEMATICAL OPERATIONS COULD NOT", "除以零", "除数为零"]) {
+        ("数值运算", "检查分母是否为零、缺失值及函数的有效取值范围。")
+    } else if has(&["INVALID DATA", "INVALID ARGUMENT", "VALUES HAVE BEEN CONVERTED", "无效数据", "无效的参数", "已转换为数值", "已转换为字符"]) {
+        ("类型转换", "核对原始值和变量类型，检查 INPUT/PUT 使用的格式。")
+    } else if has(&["TRUNCATED", "MULTIPLE LENGTHS", "FORMAT WAS TOO SMALL", "截断", "长度不一致"]) {
+        ("长度或格式", "检查 LENGTH 声明顺序、来源字段长度和输出格式宽度。")
+    } else if has(&["MISSING VALUES WERE GENERATED", "生成了缺失值"]) {
+        ("缺失值", "检查参与运算的变量及缺失值处理条件。")
+    } else if kind == LogKind::Note {
+        return None;
+    } else if has(&["22-322", "76-322", "180-322", "SYNTAX ERROR", "语法错误"]) {
+        ("语法错误", "检查标记位置及上一语句的分号、引号和括号。")
+    } else if has(&["APPARENT SYMBOLIC REFERENCE", "APPARENT INVOCATION OF MACRO", "宏变量", "宏调用"]) {
+        ("宏解析", "检查宏变量作用域、宏定义及 SASAUTOS 搜索路径。")
+    } else if has(&["DOES NOT EXIST", "IS NOT ASSIGNED", "NOT FOUND", "不存在", "未分配", "找不到"]) {
+        ("找不到对象", "核对逻辑库分配、数据集和变量名称，确认前序步骤成功。")
+    } else if kind == LogKind::Error {
+        ("运行错误", "展开错误上下文，优先处理本步骤的首条错误。")
+    } else {
+        ("运行警告", "检查本步骤的输入、输出和相邻日志。")
+    })
+}
+
+impl Diagnostics {
+    pub fn get(&self, row: usize) -> Option<&Diagnostic> {
+        self.rows.binary_search(&row).ok().map(|i| &self.items[i])
+    }
+
+    pub fn end_step(&mut self) {
+        self.echo_row = None;
+        self.groups.clear();
+    }
+
+    pub fn append(&mut self, row: usize, line: &LogLine) {
+        let text = line.text.trim();
+        match line.kind {
+            LogKind::Separator => return self.end_step(),
+            LogKind::IdeError | LogKind::IdeWarning => return,
+            LogKind::Normal | LogKind::Statement => {
+                // 保留语法标记前的回显，但不跨宏展开、折行、步骤边界或其他输出猜测来源。
+                if text.is_empty() || text.bytes().all(|b| b.is_ascii_digit() || b" -_^".contains(&b)) {
+                    return;
+                }
+                self.end_step();
+                if direct_echo(line).is_some() { self.echo_row = Some(row); }
+                return;
+            }
+            _ => {}
+        }
+        if classify_line(text) != line.kind { return; } // 续行仅继承颜色
+        if text.contains("[SASIDE") { return self.end_step(); }
+        let Some((category, hint)) = diagnostic_kind(line.kind, text) else {
+            return self.end_step();
+        };
+        if let Some(&index) = self.groups.get(text) {
+            self.items[index].count += 1;
+        } else {
+            self.groups.insert(text.to_owned(), self.items.len());
+            self.rows.push(row);
+            self.items.push(Diagnostic { category, hint, count: 1, echo_row: self.echo_row });
+        }
+    }
+}
+
+// 日志行号不是编辑器行号；只允许未展开、未折行的直接语句回显。
+pub fn direct_echo(line: &LogLine) -> Option<&str> {
+    if line.kind != LogKind::Statement || line.text.contains('\x0c') { return None; }
+    let text = line.text.trim_start();
+    let code = text.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+    if code.is_empty() || code.starts_with(['+', '!', '*', '/']) || code.contains(['%', '&']) {
+        return None;
+    }
+    let first = code.split([' ', '\t', ';']).next()?;
+    if first.eq_ignore_ascii_case("run") || first.eq_ignore_ascii_case("quit") { return None; }
+    Some(code)
 }
 
 // m_chklog.sas 对 _INFILE_ 逐行判断。FIND 区分大小写；排除项只影响所在分支。
@@ -369,6 +471,47 @@ pub fn export_log_bytes(lines: &[LogLine]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_group_incrementally_without_changing_raw_counts() {
+        for debug in [false, true] {
+            let mut parser = LogStreamParser::for_run(debug);
+            let mut diagnostics = Diagnostics::default();
+            let mut lines = parser.push_chunk("92   set 数据;\n    ___\n     22\nERROR 22-322: Syntax er");
+            lines.extend(parser.push_chunk("ror\n    detail\nERROR 22-322: Syntax error\n警告：数据被截断\n注意：变量未初始化\nNOTE: ok\nNOTE: Division by zero"));
+            lines.extend(parser.finish());
+            for (i, l) in lines.iter().enumerate() { diagnostics.append(i, l); }
+            assert_eq!(diagnostics.rows, [3, 6, 7, 9]);
+            let d = diagnostics.get(3).unwrap();
+            assert_eq!((d.category, d.count, d.echo_row), ("语法错误", 2, Some(0)));
+            assert_eq!(direct_echo(&lines[0]), Some("set 数据;"));
+            assert!(d.hint.contains("分号"));
+            assert_eq!(diagnostics.get(6).unwrap().category, "长度或格式");
+            assert_eq!(diagnostics.get(7).unwrap().category, "变量未初始化");
+            assert_eq!(diagnostics.get(9).unwrap().echo_row, None);
+            assert_eq!(parser.summary().errors, 3);
+            assert_eq!(lines[3].chklog, debug);
+        }
+    }
+
+    #[test]
+    fn diagnostics_never_attribute_generated_or_cross_step_messages() {
+        for boundary in ["12 +set other;", "12 !set other;", "12 %include 'x';", "MPRINT(M): set old;",
+                         "12 run;", "12 QUIT;", "12 run cancel;", "13 x=&macro;", "NOTE: completed"] {
+            let (lines, _) = parse_log(&format!("1 set x;\n错误 22-322: 语法错误\n{boundary}\n错误 22-322: 语法错误"));
+            let mut index = Diagnostics::default();
+            for (i, l) in lines.iter().enumerate() { index.append(i, l); }
+            assert_eq!(index.rows, [1, 3], "{boundary}");
+            assert_eq!(index.get(3).unwrap().echo_row, None, "{boundary}");
+            for kind in [LogKind::IdeError, LogKind::IdeWarning, LogKind::Separator] {
+                index.append(4, &LogLine { kind, chklog: false, text: "ERROR: IDE".into() });
+            }
+            index.append(5, &lines[1]);
+            index.end_step();
+            index.append(6, &lines[1]);
+            assert_eq!(index.rows, [1, 3, 5, 6]);
+        }
+    }
 
     #[test]
     fn chklog_matches_macro_branches_and_exclusions() {

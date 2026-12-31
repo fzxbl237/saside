@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Instant, SystemTime};
 
 use anyhow::Result;
@@ -138,6 +138,298 @@ fn decode_with_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
     }
     wide.truncate(written as usize);
     Some(String::from_utf16_lossy(&wide))
+}
+
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+const CODE_PAGE_UTF8: u32 = 65001;
+const CODE_PAGE_GB18030: u32 = 54936;
+
+/// 编辑器文件源码编码；`decode_editor_bytes` 负责识别，保存时按原编码无损写回。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceEncoding {
+    Utf8,
+    Utf8Bom,
+    Gb18030,
+    Ansi(u32),
+}
+
+impl SourceEncoding {
+    pub(crate) fn label(self) -> String {
+        match self {
+            SourceEncoding::Utf8 => "UTF-8".to_string(),
+            SourceEncoding::Utf8Bom => "UTF-8 BOM".to_string(),
+            SourceEncoding::Gb18030 => "GB18030".to_string(),
+            SourceEncoding::Ansi(code_page) => format!("ANSI (CP{code_page})"),
+        }
+    }
+
+    /// 按当前编码严格编码文本。UTF-8 无损；GB18030 / ANSI 必须能编码并反解回完全相同的文本，
+    /// 否则返回中文错误，绝不使用替换字符或最佳拟合映射。
+    pub(crate) fn encode(self, text: &str) -> std::io::Result<Vec<u8>> {
+        match self {
+            SourceEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
+            SourceEncoding::Utf8Bom => {
+                // 解码时已剥离 BOM，这里只写入一次；文本本身不含 BOM 不会重复。
+                let mut out = Vec::with_capacity(UTF8_BOM.len() + text.len());
+                out.extend_from_slice(&UTF8_BOM);
+                out.extend_from_slice(text.as_bytes());
+                Ok(out)
+            }
+            SourceEncoding::Gb18030 => {
+                encode_legacy_lossless(CODE_PAGE_GB18030, text, self)
+            }
+            SourceEncoding::Ansi(code_page) => {
+                let code_page = resolve_code_page(code_page);
+                if code_page == CODE_PAGE_UTF8 {
+                    Ok(text.as_bytes().to_vec())
+                } else {
+                    encode_legacy_lossless(code_page, text, self)
+                }
+            }
+        }
+    }
+}
+
+/// 严格解码编辑器打开的文件字节流。
+/// UTF-8 优先；带 BOM 时剥离 BOM 并记住 `Utf8Bom`。非 SAS 文件仅允许 UTF-8；
+/// SAS 文件在非 UTF-8 时可回退到 GB18030（含 GBK）与系统 ANSI 代码页，
+/// 且必须通过原字节往返验证，无法无损转换时返回中文错误。
+pub(crate) fn decode_editor_bytes(
+    bytes: &[u8],
+    sas: bool,
+) -> std::io::Result<(String, SourceEncoding)> {
+    if bytes.starts_with(&UTF8_BOM) {
+        let rest = &bytes[UTF8_BOM.len()..];
+        return match std::str::from_utf8(rest) {
+            Ok(text) => Ok((text.to_string(), SourceEncoding::Utf8Bom)),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "文件带有 UTF-8 BOM，但内容不是有效的 UTF-8，无法无损解码",
+            )),
+        };
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok((text.to_string(), SourceEncoding::Utf8));
+    }
+    if !sas {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "非 SAS 文件仅支持 UTF-8 编码；检测到非 UTF-8 字节，无法无损解码",
+        ));
+    }
+    decode_sas_legacy_strict(bytes)
+}
+
+#[cfg(windows)]
+fn resolve_code_page(code_page: u32) -> u32 {
+    if code_page == 0 {
+        unsafe { windows::Win32::Globalization::GetACP() }
+    } else {
+        code_page
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_code_page(code_page: u32) -> u32 {
+    code_page
+}
+
+#[cfg(windows)]
+fn decode_sas_legacy_strict(bytes: &[u8]) -> std::io::Result<(String, SourceEncoding)> {
+    let acp = unsafe { windows::Win32::Globalization::GetACP() };
+    match decode_legacy_lossless(bytes, CODE_PAGE_GB18030) {
+        Ok(text) => Ok((text, SourceEncoding::Gb18030)),
+        Err(gb_err) => {
+            if acp != CODE_PAGE_GB18030 && acp != CODE_PAGE_UTF8 {
+                match decode_legacy_lossless(bytes, acp) {
+                    Ok(text) => return Ok((text, SourceEncoding::Ansi(acp))),
+                    Err(acp_err) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "无法无损解码文件：内容既不是有效的 UTF-8，也无法按 GB18030（含 GBK）或系统 ANSI 代码页 {acp} 严格往返（GB18030：{gb_err}；ANSI：{acp_err}）"
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "无法无损解码文件：内容既不是有效的 UTF-8，也无法按 GB18030（含 GBK）严格往返（{gb_err}）；请将文件转换为 UTF-8 后重试"
+                ),
+            ))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_sas_legacy_strict(_bytes: &[u8]) -> std::io::Result<(String, SourceEncoding)> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持按 GB18030 / ANSI 解码非 UTF-8 的 SAS 文件",
+    ))
+}
+
+#[cfg(windows)]
+fn decode_legacy_lossless(bytes: &[u8], code_page: u32) -> std::io::Result<String> {
+    let text = code_page_decode(code_page, bytes)?;
+    let reencoded = code_page_encode(code_page, &text)?;
+    if reencoded != bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("字节流在代码页 {code_page} 下无法无损往返，可能包含非法或不可逆字节序列"),
+        ));
+    }
+    Ok(text)
+}
+
+#[cfg(windows)]
+fn encode_legacy_lossless(
+    code_page: u32,
+    text: &str,
+    encoding: SourceEncoding,
+) -> std::io::Result<Vec<u8>> {
+    let encoded = code_page_encode(code_page, text).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("无法使用 {} 保存文本：{err}", encoding.label()),
+        )
+    })?;
+    let decoded = code_page_decode(code_page, &encoded).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("无法使用 {} 验证文本往返：{err}", encoding.label()),
+        )
+    })?;
+    if decoded != text {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "文本包含 {} 无法无损表示的字符，已拒绝保存以免产生乱码；请改用 UTF-8 保存或删除不支持的字符",
+                encoding.label()
+            ),
+        ));
+    }
+    Ok(encoded)
+}
+
+#[cfg(not(windows))]
+fn encode_legacy_lossless(
+    _code_page: u32,
+    _text: &str,
+    encoding: SourceEncoding,
+) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("当前平台不支持使用 {} 保存文本", encoding.label()),
+    ))
+}
+
+#[cfg(windows)]
+fn code_page_decode(code_page: u32, bytes: &[u8]) -> std::io::Result<String> {
+    use windows::Win32::Globalization::{
+        MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let flags = if matches!(code_page, CODE_PAGE_UTF8 | CODE_PAGE_GB18030) {
+        MB_ERR_INVALID_CHARS
+    } else {
+        MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0)
+    };
+    let len = unsafe { MultiByteToWideChar(code_page, flags, bytes, None) };
+    if len <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("无法按代码页 {code_page} 解码字节序列"),
+        ));
+    }
+    let mut wide = vec![0u16; len as usize];
+    let written = unsafe { MultiByteToWideChar(code_page, flags, bytes, Some(&mut wide)) };
+    if written <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("无法按代码页 {code_page} 解码字节序列"),
+        ));
+    }
+    let written = written as usize;
+    if written > wide.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("代码页 {code_page} 解码返回了异常的字符长度"),
+        ));
+    }
+    wide.truncate(written);
+    String::from_utf16(&wide).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("代码页 {code_page} 解码产生无效的 UTF-16 字符"),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn code_page_encode(code_page: u32, text: &str) -> std::io::Result<Vec<u8>> {
+    use windows::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    use windows::core::{BOOL, PCSTR};
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // CP54936 只接受 0 或 WC_ERR_INVALID_CHARS，不能使用旧 ANSI 页的最佳拟合选项。
+    let gb18030 = code_page == CODE_PAGE_GB18030;
+    let flags = if gb18030 { 0 } else { WC_NO_BEST_FIT_CHARS };
+    let len = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            flags,
+            &wide,
+            None,
+            PCSTR::null(),
+            None,
+        )
+    };
+    if len <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("文本无法编码为代码页 {code_page}"),
+        ));
+    }
+    let mut buf = vec![0u8; len as usize];
+    let mut used_default = BOOL(0);
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            flags,
+            &wide,
+            Some(&mut buf),
+            PCSTR::null(),
+            (!gb18030).then_some(&mut used_default as *mut BOOL),
+        )
+    };
+    if written <= 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("文本无法编码为代码页 {code_page}"),
+        ));
+    }
+    if used_default.as_bool() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("文本包含代码页 {code_page} 无法表示的字符"),
+        ));
+    }
+    let written = written as usize;
+    if written > buf.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("代码页 {code_page} 编码返回了异常的字节长度"),
+        ));
+    }
+    buf.truncate(written);
+    Ok(buf)
 }
 
 /// 将 UTF-8 字节偏移转换为 gpui-base `RopeExt::position_to_offset` 所需的行列号（0 起始，字符列）。
@@ -328,7 +620,7 @@ fn skip_datalines(text: &str, after_semi: usize, terminator: &str) -> usize {
     text.len()
 }
 
-fn datalines_terminator(lower_word: &str) -> Option<&'static str> {
+pub(crate) fn datalines_terminator(lower_word: &str) -> Option<&'static str> {
     match lower_word {
         "datalines" | "cards" | "lines" | "parmcards" => Some(";"),
         "datalines4" | "cards4" | "lines4" | "parmcards4" => Some(";;;;"),
@@ -354,7 +646,7 @@ pub fn extract_macro_ref_at(text: &str, offset: usize, inclusive_end: bool) -> O
     let mut pending_data_end: Option<&'static str> = None;
     let mut in_dquote = false;
 
-    while i < len {
+    while i < len && i <= offset {
         if in_dquote {
             match bytes[i] {
                 b'"' => {
@@ -525,6 +817,7 @@ pub fn find_macro_definitions(text: &str) -> Vec<MacroDef> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut defs = Vec::new();
+    let (mut counted, mut line, mut line_start) = (0, 0u32, 0);
     let mut i = 0;
     let mut stmt_start = true;
     let mut pending_data_end: Option<&'static str> = None;
@@ -617,18 +910,25 @@ pub fn find_macro_definitions(text: &str) -> Vec<MacroDef> {
                     let name_lower = name.to_ascii_lowercase();
                     let header_end = find_macro_header_end(bytes, name_end);
                     let signature = normalize_signature(&text[pct..header_end]);
-                    let start_pos = byte_offset_to_lsp_position(text, name_start);
-                    let end_pos = byte_offset_to_lsp_position(text, name_end);
+                    // 定义按字节位置递增，不为每个宏从头统计两次行号。
+                    for (offset, b) in bytes[counted..name_start].iter().enumerate() {
+                        if *b == b'\n' {
+                            line += 1;
+                            line_start = counted + offset + 1;
+                        }
+                    }
+                    counted = name_start;
+                    let col = text[line_start..name_start].trim_end_matches('\r').chars().count() as u32;
                     let doc_comment = extract_leading_doc_comment(text, pct);
                     defs.push(MacroDef {
                         name,
                         name_lower,
                         name_range: name_start..name_end,
                         stmt_start: pct,
-                        line_0: start_pos.line,
-                        col_0: start_pos.character,
-                        end_line_0: end_pos.line,
-                        end_col_0: end_pos.character,
+                        line_0: line,
+                        col_0: col,
+                        end_line_0: line,
+                        end_col_0: text[line_start..name_end].chars().count() as u32,
                         signature,
                         doc_comment,
                     });
@@ -1305,14 +1605,24 @@ fn path_cmp_key(path: &Path) -> String {
 
 // ---------- 共享索引与多源解析 ----------
 
-#[derive(Clone, Debug)]
-pub struct OpenTabEntry {
-    pub nav_id: u64,
-    pub path: Option<PathBuf>,
-    pub remote_source: Option<String>,
-    pub title: String,
-    pub defs: Vec<MacroDef>,
-    pub include_info: FileIncludeInfo,
+struct OpenTabEntry {
+    nav_id: u64,
+    path: Option<PathBuf>,
+    remote_source: Option<String>,
+    title: String,
+    text: Rope,
+    index: OnceLock<(Vec<MacroDef>, FileIncludeInfo)>,
+}
+
+impl OpenTabEntry {
+    // 编辑只替换 Rope 快照。后台查询按需解析，旧快照不写回当前标签。
+    fn index(&self, workspace: &Path) -> &(Vec<MacroDef>, FileIncludeInfo) {
+        self.index.get_or_init(|| {
+            let source = self.text.to_string();
+            let dir = self.path.as_deref().and_then(Path::parent);
+            (find_macro_definitions(&source), extract_file_include_info(&source, dir, Some(workspace)))
+        })
+    }
 }
 
 struct CachedFileEntry {
@@ -1325,11 +1635,16 @@ pub struct MacroNavState {
     workspace_dir: PathBuf,
     sasautos_dirs: Vec<String>,
     remote_sasautos_files: HashMap<String, Vec<String>>,
-    open_tabs: HashMap<u64, OpenTabEntry>,
+    open_tabs: HashMap<u64, Arc<OpenTabEntry>>,
+    revision: Arc<()>,
+    disk: Arc<Mutex<DiskIndex>>,
+}
+
+#[derive(Default)]
+struct DiskIndex {
     file_cache: HashMap<PathBuf, CachedFileEntry>,
     workspace_files: Vec<PathBuf>,
     workspace_scanned_at: Option<Instant>,
-    workspace_scanned_dir: Option<PathBuf>,
 }
 
 impl MacroNavState {
@@ -1339,19 +1654,19 @@ impl MacroNavState {
             sasautos_dirs: Vec::new(),
             remote_sasautos_files: HashMap::new(),
             open_tabs: HashMap::new(),
-            file_cache: HashMap::new(),
-            workspace_files: Vec::new(),
-            workspace_scanned_at: None,
-            workspace_scanned_dir: None,
+            revision: Arc::new(()),
+            disk: Default::default(),
         }
     }
 
     pub fn set_workspace_dir(&mut self, workspace_dir: PathBuf) {
         self.workspace_dir = workspace_dir;
-        self.workspace_files.clear();
-        self.workspace_scanned_at = None;
-        self.workspace_scanned_dir = None;
-        self.file_cache.clear();
+        self.disk = Default::default();
+        self.clear_open_tabs();
+    }
+
+    pub fn request_revision(&self, nav_id: u64) -> Option<Weak<()>> {
+        self.open_tabs.contains_key(&nav_id).then(|| Arc::downgrade(&self.revision))
     }
 
     pub fn upsert_open_tab(
@@ -1360,36 +1675,34 @@ impl MacroNavState {
         path: Option<PathBuf>,
         remote_source: Option<String>,
         title: String,
-        text: &str,
+        text: &Rope,
     ) {
-        let defs = find_macro_definitions(text);
-        let file_dir = path.as_deref().and_then(Path::parent);
-        let include_info =
-            extract_file_include_info(text, file_dir, Some(self.workspace_dir.as_path()));
-        self.open_tabs.insert(
-            nav_id,
-            OpenTabEntry {
-                nav_id,
-                path,
-                remote_source,
-                title,
-                defs,
-                include_info,
-            },
-        );
+        self.revision = Arc::new(());
+        self.open_tabs.insert(nav_id, Arc::new(OpenTabEntry {
+            nav_id, path, remote_source, title,
+            text: text.clone(),
+            index: OnceLock::new(),
+        }));
     }
 
     pub fn remove_open_tab(&mut self, nav_id: u64) {
-        self.open_tabs.remove(&nav_id);
+        if self.open_tabs.remove(&nav_id).is_some() { self.revision = Arc::new(()); }
     }
 
     pub fn clear_open_tabs(&mut self) {
+        self.revision = Arc::new(());
         self.open_tabs.clear();
     }
 
     pub fn invalidate_file(&mut self, path: &Path) {
-        self.file_cache.remove(path);
-        self.workspace_scanned_at = None;
+        self.revision = Arc::new(());
+        // 文件系统扫描可能卡在网络盘；界面线程不等待后台索引锁。
+        if let Ok(mut disk) = self.disk.try_lock() {
+            disk.file_cache.remove(path);
+            disk.workspace_scanned_at = None;
+            return;
+        }
+        self.disk = Default::default();
     }
 
     pub fn set_iom_sasautos(
@@ -1397,26 +1710,32 @@ impl MacroNavState {
         dirs: Vec<String>,
         remote_files: HashMap<String, Vec<String>>,
     ) {
+        self.revision = Arc::new(());
         self.sasautos_dirs = dirs;
         self.remote_sasautos_files = remote_files;
     }
 
+    pub fn has_remote_file(&self, name: &str, path: &str) -> bool {
+        self.remote_sasautos_files.get(name).is_some_and(|paths| paths.iter().any(|p| p == path))
+    }
+
     pub fn clear_iom_sasautos(&mut self) {
+        self.revision = Arc::new(());
         self.sasautos_dirs.clear();
         self.remote_sasautos_files.clear();
     }
+}
 
-    fn refresh_workspace_files(&mut self) {
-        let stale = self.workspace_scanned_dir.as_ref() != Some(&self.workspace_dir)
-            || self
-                .workspace_scanned_at
+impl DiskIndex {
+    fn refresh_workspace_files(&mut self, workspace: &Path) {
+        let stale = self.workspace_scanned_at
                 .is_none_or(|at| at.elapsed().as_secs() >= WORKSPACE_SCAN_TTL_SECS);
         if !stale {
             return;
         }
         let mut files = Vec::new();
-        if self.workspace_dir.is_dir() {
-            let walker = WalkDir::new(&self.workspace_dir)
+        if workspace.is_dir() {
+            let walker = WalkDir::new(workspace)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|entry| {
@@ -1445,7 +1764,6 @@ impl MacroNavState {
             }
         }
         self.workspace_files = files;
-        self.workspace_scanned_dir = Some(self.workspace_dir.clone());
         self.workspace_scanned_at = Some(Instant::now());
     }
 
@@ -1646,26 +1964,29 @@ pub fn resolve_macro_definition(
         }
     }
 
-    let (workspace_dir, open_tabs_snapshot, iom_dirs, remote_paths) = {
+    let (workspace_dir, open_tabs_snapshot, iom_dirs, remote_paths, disk) = {
         let Ok(guard) = state.read() else {
             return out;
         };
-        let tabs: Vec<OpenTabEntry> = guard
+        let tabs: Vec<Arc<OpenTabEntry>> = guard
             .open_tabs
             .values()
             .filter(|t| t.nav_id != current_nav_id)
             .cloned()
             .collect();
-        let remotes = guard
-            .remote_sasautos_files
-            .get(macro_name_lower)
-            .cloned()
-            .unwrap_or_default();
+        let mut remotes = guard.remote_sasautos_files.get(macro_name_lower).cloned().unwrap_or_default();
+        // 编辑器已移除的定义不能再从同一路径的旧磁盘版本或远程版本找回来。
+        for tab in guard.open_tabs.values() {
+            if let Some(path) = &tab.remote_source {
+                remotes.retain(|p| p != path);
+            }
+        }
         (
             guard.workspace_dir.clone(),
             tabs,
             guard.sasautos_dirs.clone(),
             remotes,
+            guard.disk.clone(),
         )
     };
 
@@ -1675,7 +1996,7 @@ pub fn resolve_macro_definition(
     let current_key = current_path.map(path_cmp_key);
 
     // 2. 其他已打开标签页（优先文件名匹配的标签页）
-    let mut ordered_tabs = open_tabs_snapshot.clone();
+    let mut ordered_tabs: Vec<_> = open_tabs_snapshot.iter().collect();
     ordered_tabs.sort_by_key(|t| {
         let stem_hit = t
             .path
@@ -1683,14 +2004,10 @@ pub fn resolve_macro_definition(
             .is_some_and(|p| file_stem_matches(p, macro_name_lower));
         (!stem_hit, t.nav_id)
     });
+    if let Some(key) = &current_key { seen_keys.insert(key.clone()); }
     for tab in &ordered_tabs {
-        if let Some(def) = tab.defs.iter().find(|d| d.name_lower == macro_name_lower) {
-            if let Some(p) = &tab.path {
-                seen_keys.insert(path_cmp_key(p));
-            }
-            if let Some(r) = &tab.remote_source {
-                seen_keys.insert(r.clone());
-            }
+        if let Some(p) = &tab.path { seen_keys.insert(path_cmp_key(p)); }
+        if let Some(def) = tab.index(&workspace_dir).0.iter().find(|d| d.name_lower == macro_name_lower) {
             let label = tab
                 .path
                 .as_deref()
@@ -1713,7 +2030,7 @@ pub fn resolve_macro_definition(
 
     // 3. 当前文件显式 %include 的文件（后引入者优先）
     {
-        let Ok(mut guard) = state.write() else {
+        let Ok(mut guard) = disk.lock() else {
             return out;
         };
         for inc_path in current_include_info.include_paths.iter().rev() {
@@ -1735,7 +2052,7 @@ pub fn resolve_macro_definition(
         }
 
         // 4. 工作区 .sas 文件（优先 <name>.sas 与 macro 目录）
-        guard.refresh_workspace_files();
+        guard.refresh_workspace_files(&workspace_dir);
         let mut ws_files = guard.workspace_files.clone();
         ws_files.sort_by_key(|p| {
             let stem_hit = file_stem_matches(p, macro_name_lower);
@@ -1768,7 +2085,7 @@ pub fn resolve_macro_definition(
             push_unique_dir(&mut sasautos_dirs, d);
         }
         for tab in &open_tabs_snapshot {
-            for d in &tab.include_info.sasautos_dirs {
+            for d in &tab.index(&workspace_dir).1.sasautos_dirs {
                 push_unique_dir(&mut sasautos_dirs, d.clone());
             }
         }
@@ -1840,9 +2157,10 @@ pub fn resolve_macro_definition(
     // 6. 远程 SAS IOM 服务器 SASAUTOS 文件
     for remote_path in remote_paths {
         let local_candidate = PathBuf::from(&remote_path);
+        if seen_keys.contains(&path_cmp_key(&local_candidate)) { continue; }
         if local_candidate.is_file() {
-            let def = state
-                .write()
+            let def = disk
+                .lock()
                 .ok()
                 .and_then(|mut g| {
                     g.cached_defs_for_file(&local_candidate)
@@ -1892,6 +2210,15 @@ impl SasDefinitionProvider {
     }
 }
 
+fn provider_revision(state: &RwLock<MacroNavState>, id: u64, text: &Rope, offset: usize) -> Option<Weak<()>> {
+    // 只作快速排除。命中候选时仍按完整 SAS 上下文判断注释、字符串和 datalines。
+    if offset >= text.len() { return None; }
+    let start = text.floor_char_boundary(offset.saturating_sub(MAX_MACRO_NAME_LEN));
+    let end = text.ceil_char_boundary(offset + 1);
+    if !text.slice(start..end).bytes().any(|b| b == b'%') { return None; }
+    state.read().ok()?.request_revision(id)
+}
+
 impl DefinitionProvider for SasDefinitionProvider {
     fn definitions(
         &self,
@@ -1900,27 +2227,20 @@ impl DefinitionProvider for SasDefinitionProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
-        let source = text.to_string();
-        let Some(mref) = extract_macro_ref_at(&source, offset, false) else {
+        let Some(revision) = provider_revision(&self.nav_state, self.nav_id, text, offset) else {
             return Task::ready(Ok(Vec::new()));
         };
-        let origin_range = byte_range_to_lsp_range(&source, &mref.range);
-        if let Some(def) = find_macro_definitions(&source)
-            .into_iter()
-            .find(|d| d.name_lower == mref.name_lower)
-        {
-            let resolved = ResolvedMacro {
-                target: ResolvedMacroTarget::Current,
-                def: Some(def),
-                source_label: "当前文件".to_string(),
-            };
-            return Task::ready(Ok(resolved.to_location_link(origin_range).into_iter().collect()));
-        }
-
+        let text = text.clone();
         let nav_state = self.nav_state.clone();
         let nav_id = self.nav_id;
         let current_path = self.doc_path.read().ok().and_then(|g| g.clone());
         cx.background_executor().spawn(async move {
+            if revision.strong_count() == 0 { return Ok(Default::default()); }
+            let source = text.to_string();
+            let Some(mref) = extract_macro_ref_at(&source, offset, false) else {
+                return Ok(Default::default());
+            };
+            let origin_range = byte_range_to_lsp_range(&source, &mref.range);
             let results = resolve_macro_definition(
                 &nav_state,
                 nav_id,
@@ -1928,6 +2248,7 @@ impl DefinitionProvider for SasDefinitionProvider {
                 &source,
                 &mref.name_lower,
             );
+            if revision.strong_count() == 0 { return Ok(Default::default()); }
             Ok(results
                 .into_iter()
                 .filter_map(|r| r.to_location_link(origin_range))
@@ -1964,27 +2285,20 @@ impl HoverProvider for SasHoverProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
-        let source = text.to_string();
-        let Some(mref) = extract_macro_ref_at(&source, offset, false) else {
+        let Some(revision) = provider_revision(&self.nav_state, self.nav_id, text, offset) else {
             return Task::ready(Ok(None));
         };
-        let origin_range = byte_range_to_lsp_range(&source, &mref.range);
-        if let Some(def) = find_macro_definitions(&source)
-            .into_iter()
-            .find(|d| d.name_lower == mref.name_lower)
-        {
-            let resolved = ResolvedMacro {
-                target: ResolvedMacroTarget::Current,
-                def: Some(def),
-                source_label: "当前文件".to_string(),
-            };
-            return Task::ready(Ok(Some(resolved.to_hover(origin_range, &mref.name))));
-        }
-
+        let text = text.clone();
         let nav_state = self.nav_state.clone();
         let nav_id = self.nav_id;
         let current_path = self.doc_path.read().ok().and_then(|g| g.clone());
         cx.background_executor().spawn(async move {
+            if revision.strong_count() == 0 { return Ok(Default::default()); }
+            let source = text.to_string();
+            let Some(mref) = extract_macro_ref_at(&source, offset, false) else {
+                return Ok(Default::default());
+            };
+            let origin_range = byte_range_to_lsp_range(&source, &mref.range);
             let results = resolve_macro_definition(
                 &nav_state,
                 nav_id,
@@ -1992,6 +2306,7 @@ impl HoverProvider for SasHoverProvider {
                 &source,
                 &mref.name_lower,
             );
+            if revision.strong_count() == 0 { return Ok(Default::default()); }
             Ok(results
                 .first()
                 .map(|r| r.to_hover(origin_range, &mref.name)))
@@ -2002,6 +2317,60 @@ impl HoverProvider for SasHoverProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macro_nav_open_edits_shadow_deleted_local_and_remote_definitions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("old.sas");
+        std::fs::write(&path, "%macro old; %mend;").unwrap();
+        let mut nav = MacroNavState::new(root.path().to_owned());
+        let remote = "/sas/auto/old.sas".to_string();
+        nav.set_iom_sasautos(vec![], HashMap::from([("old".into(), vec![remote.clone()])]));
+        nav.upsert_open_tab(2, Some(path), None, "old.sas".into(), &Rope::from("%macro new; %mend;"));
+        nav.upsert_open_tab(3, None, Some(remote), "remote".into(), &Rope::from("/* removed */"));
+        let state = Arc::new(RwLock::new(nav));
+        let doc = "%include 'old.sas'; %old; %new;";
+        assert!(resolve_macro_definition(&state, 1, None, doc, "old").is_empty());
+        let found = resolve_macro_definition(&state, 1, None, doc, "new");
+        assert!(matches!(found[0].target, ResolvedMacroTarget::OpenTab { nav_id: 2, .. }));
+        state.write().unwrap().remove_open_tab(2);
+        let found = resolve_macro_definition(&state, 1, None, doc, "old");
+        assert!(matches!(found[0].target, ResolvedMacroTarget::LocalFile(_)));
+    }
+
+    #[test]
+    fn macro_nav_lazy_snapshot_and_busy_disk_invalidation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut nav = MacroNavState::new(root.path().to_owned());
+        let path = root.path().join("main.sas");
+        let source = format!("\u{feff}{}/* 中文 */ %macro old; %mend; %macro two; %mend;", "* 前缀;\r\n".repeat(3000));
+        nav.upsert_open_tab(7, Some(path.clone()), None, "main".into(), &Rope::from(source.as_str()));
+        let old = nav.open_tabs[&7].clone();
+        let revision = nav.request_revision(7).unwrap();
+        assert!(old.index.get().is_none());
+        nav.upsert_open_tab(7, Some(path.clone()), None, "main".into(), &Rope::from("%macro new; %mend;"));
+        assert_eq!(revision.strong_count(), 0);
+        let defs = &old.index(root.path()).0;
+        assert_eq!(defs.len(), 2);
+        for def in defs {
+            assert_eq!(def.selection_range(), byte_range_to_lsp_range(&source, &def.name_range));
+        }
+        assert!(nav.open_tabs[&7].index.get().is_none());
+        assert_eq!(nav.open_tabs[&7].index(root.path()).0[0].name, "new");
+        let disk = nav.disk.clone();
+        let _busy = disk.lock().unwrap();
+        let revision = nav.request_revision(7).unwrap();
+        nav.invalidate_file(&path);
+        assert!(!Arc::ptr_eq(&disk, &nav.disk));
+        assert_eq!(revision.strong_count(), 0);
+        let revision = nav.request_revision(7).unwrap();
+        nav.set_iom_sasautos(vec!["remote".into()], HashMap::new());
+        assert_eq!(revision.strong_count(), 0);
+        let revision = nav.request_revision(7).unwrap();
+        nav.set_workspace_dir(root.path().join("other"));
+        assert_eq!(revision.strong_count(), 0);
+        assert!(nav.request_revision(7).is_none());
+    }
 
     #[test]
     fn extract_macro_ref_respects_comments_strings_datalines_and_builtins() {
@@ -2139,7 +2508,7 @@ run;
                 Some(ws.path().join("draft.sas")),
                 None,
                 "draft.sas".to_string(),
-                "%macro m_shared(from=tab); %mend;",
+                &Rope::from("%macro m_shared(from=tab); %mend;"),
             );
         }
 
@@ -2256,5 +2625,105 @@ run;
                 other => panic!("mismatch: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn editor_encoding_utf8_bom_and_label_roundtrip() {
+        assert_eq!(SourceEncoding::Utf8.label(), "UTF-8");
+        assert_eq!(SourceEncoding::Utf8Bom.label(), "UTF-8 BOM");
+        assert_eq!(SourceEncoding::Gb18030.label(), "GB18030");
+        assert_eq!(SourceEncoding::Ansi(936).label(), "ANSI (CP936)");
+
+        let text = "%let 中文 = \"值\";\n";
+        let utf8 = SourceEncoding::Utf8.encode(text).unwrap();
+        let (decoded, enc) = decode_editor_bytes(&utf8, false).unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(enc, SourceEncoding::Utf8);
+        assert_eq!(enc.encode(&decoded).unwrap(), utf8);
+
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(text.as_bytes());
+        let (decoded, enc) = decode_editor_bytes(&bom_bytes, true).unwrap();
+        assert_eq!(decoded, text);
+        assert!(!decoded.starts_with('\u{feff}'));
+        assert_eq!(enc, SourceEncoding::Utf8Bom);
+        let saved = enc.encode(&decoded).unwrap();
+        assert_eq!(saved, bom_bytes);
+        assert_eq!(saved[..3].to_vec(), vec![0xEF, 0xBB, 0xBF]);
+        assert_eq!(saved[3..6].to_vec(), b"%le".to_vec());
+
+        let (empty, enc) = decode_editor_bytes(&[0xEF, 0xBB, 0xBF], false).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(enc, SourceEncoding::Utf8Bom);
+        assert_eq!(enc.encode(&empty).unwrap(), vec![0xEF, 0xBB, 0xBF]);
+
+        let err = decode_editor_bytes(&[0xEF, 0xBB, 0xBF, 0xD6, 0xD0], true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("UTF-8 BOM"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn editor_non_sas_only_accepts_utf8() {
+        let gbk = [0xD6, 0xD0, 0xCE, 0xC4];
+        let err = decode_editor_bytes(&gbk, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("UTF-8") && msg.contains("非 SAS"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_sas_gb18030_roundtrip_preserves_bytes() {
+        let gbk = b"/* \xD6\xD0\xCE\xC4 */\n%let x = \xD6\xB5;\n";
+        let (text, enc) = decode_editor_bytes(gbk, true).unwrap();
+        assert_eq!(text, "/* 中文 */\n%let x = 值;\n");
+        assert_eq!(enc, SourceEncoding::Gb18030);
+        assert_eq!(enc.encode(&text).unwrap(), gbk);
+
+        let sample = "中文 㐀";
+        let bytes = SourceEncoding::Gb18030.encode(sample).unwrap();
+        assert!(std::str::from_utf8(&bytes).is_err());
+        let (decoded, enc) = decode_editor_bytes(&bytes, true).unwrap();
+        assert_eq!(decoded, sample);
+        assert_eq!(enc, SourceEncoding::Gb18030);
+        assert_eq!(enc.encode(&decoded).unwrap(), bytes);
+
+        // 截断的多字节序列必须拒绝，不能替换后静默保存
+        let err = decode_legacy_lossless(&[0xD6], CODE_PAGE_GB18030).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("无法"), "unexpected error: {err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_sas_acp_roundtrip_and_rejects_unrepresentable_chars() {
+        let acp = unsafe { windows::Win32::Globalization::GetACP() };
+        if acp == CODE_PAGE_UTF8 || acp == CODE_PAGE_GB18030 {
+            return;
+        }
+        let enc = SourceEncoding::Ansi(acp);
+        let sample = if acp == 936 { "中文" } else { "café" };
+        if let Ok(bytes) = enc.encode(sample) {
+            let (text, detected) = decode_editor_bytes(&bytes, true).unwrap();
+            assert_eq!(text, sample);
+            assert!(
+                detected == SourceEncoding::Gb18030 || detected == SourceEncoding::Ansi(acp),
+                "unexpected detected encoding: {detected:?}"
+            );
+            assert_eq!(detected.encode(&text).unwrap(), bytes);
+        }
+
+        let err = SourceEncoding::Ansi(acp).encode("中文\u{20000}").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("无法"),
+            "unexpected error: {err}"
+        );
     }
 }

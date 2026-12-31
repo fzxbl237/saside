@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +15,7 @@ use regex::Regex;
 use windows::Win32::System::Com::IDispatch;
 
 use super::com::{self, Var};
+use crate::diff::engine::{FullOptions, FullReport, compare_full};
 
 // ILanguageService::FlushLog / FlushList 的参数为 NumCharsRequested（单次最多拉取字符数）。
 const FLUSH_CHARS: i32 = 32_768;
@@ -145,6 +148,9 @@ pub enum EngineEvent {
         libraries: Result<Vec<LibraryInfo>, String>,
     },
     RunFailed(String),
+    RunCancelled { listing: String, elapsed: Duration, reset: bool, libraries: Vec<LibraryInfo> },
+    RunConnectionLost(String),
+    RunSkipped,
     OutputFileFetched { path: String, result: Result<PathBuf, String> },
     RtfPdfConverted { path: String, result: Result<PathBuf, String> },
     DatasetLoaded {
@@ -167,6 +173,8 @@ pub enum EngineEvent {
         req: crate::diff::CompareRequest,
         result: Result<(crate::diff::Dataset, crate::diff::Dataset), String>,
     },
+    FullDiffProgress { seq: u64, left: usize, right: usize },
+    FullDiffLoaded { seq: u64, result: Result<FullReport, String> },
     LibraryMembers { lib: String, result: Result<Vec<DatasetInfo>, String> },
     CompletionCatalogLoaded(Result<Vec<(String, Vec<String>)>, String>),
     DatasetColumnsLoaded {
@@ -203,7 +211,7 @@ pub struct CachedLibState {
 pub(crate) enum Command {
     Start { fallback: Option<ConnectionConfig> },
     Connect { config: ConnectionConfig },
-    Submit { code: String, debug: bool },
+    Submit { code: String, debug: bool, epoch: u64 },
     LoadDataset {
         lib: String,
         name: String,
@@ -220,6 +228,7 @@ pub(crate) enum Command {
         request_seq: u64,
     },
     LoadDiff { seq: u64, req: crate::diff::CompareRequest, max_rows: u64 },
+    FullDiff { seq: u64, req: crate::diff::CompareRequest, options: FullOptions },
     FetchOutputFile { path: String },
     ConvertRtfToPdf { path: String },
     RefreshLibraries,
@@ -242,21 +251,39 @@ pub(crate) enum Command {
     Shutdown,
 }
 
+impl Command {
+    fn session_control(&self) -> bool {
+        matches!(self, Self::Connect { .. } | Self::ResetLibraries | Self::Shutdown | Self::Cancel)
+    }
+}
+
 #[derive(Clone)]
 pub struct CommandSender {
     tx: Sender<Command>,
+    open: Arc<std::sync::Mutex<bool>>,
 }
 
 impl CommandSender {
-    pub fn load_library(&self, lib: &str) {
-        let _ = self.tx.send(Command::LoadLibrary { lib: lib.to_string() });
+    // 与切换会话共用同一把锁：旧表格即使还持有发送端，也不能越过重连命令。
+    fn send(&self, command: Command) -> Result<(), ()> {
+        let open = self.open.lock().unwrap();
+        if !*open && !command.session_control() { return Err(()); }
+        self.tx.send(command).map_err(|_| ())
     }
 
-    pub fn load_dataset_columns(&self, lib: &str, name: &str) {
-        let _ = self.tx.send(Command::LoadDatasetColumns {
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.open, &other.open)
+    }
+
+    pub fn load_library(&self, lib: &str) -> bool {
+        self.send(Command::LoadLibrary { lib: lib.to_string() }).is_ok()
+    }
+
+    pub fn load_dataset_columns(&self, lib: &str, name: &str) -> bool {
+        self.send(Command::LoadDatasetColumns {
             lib: lib.to_string(),
             name: name.to_string(),
-        });
+        }).is_ok()
     }
 
     pub fn load_dataset_page(
@@ -267,28 +294,30 @@ impl CommandSender {
         offset: u64,
         limit: u64,
         request_seq: u64,
-    ) {
-        let _ = self.tx.send(Command::LoadDatasetPage {
+    ) -> bool {
+        self.send(Command::LoadDatasetPage {
             lib: lib.to_string(),
             name: name.to_string(),
             filter,
             offset,
             limit,
             request_seq,
-        });
+        }).is_ok()
     }
 }
 
 pub struct EngineHandle {
-    tx: Sender<Command>,
+    tx: CommandSender,
     events: Receiver<EngineEvent>,
+    run_epoch: Arc<AtomicU64>,
 }
 
 impl EngineHandle {
     pub(crate) fn channels() -> (Self, mpsc::Receiver<Command>, AsyncSender<EngineEvent>) {
         let (tx, cmd_rx) = mpsc::channel();
         let (ev_tx, events) = async_channel::unbounded();
-        (Self { tx, events }, cmd_rx, ev_tx)
+        let tx = CommandSender { tx, open: Arc::new(std::sync::Mutex::new(true)) };
+        (Self { tx, events, run_epoch: Arc::default() }, cmd_rx, ev_tx)
     }
 
     #[cfg(test)]
@@ -298,9 +327,10 @@ impl EngineHandle {
 
     pub fn spawn() -> Self {
         let (handle, cmd_rx, ev_tx) = Self::channels();
+        let run_epoch = handle.run_epoch.clone();
         thread::Builder::new()
             .name("sas-engine".to_string())
-            .spawn(move || worker(cmd_rx, ev_tx))
+            .spawn(move || worker(cmd_rx, ev_tx, run_epoch))
             .expect("无法创建 SAS 引擎线程");
         handle
     }
@@ -313,16 +343,38 @@ impl EngineHandle {
         let _ = self.tx.send(Command::Start { fallback });
     }
 
-    pub fn connect(&self, config: ConnectionConfig) {
-        let _ = self.tx.send(Command::Connect { config });
+    pub fn connect(&self, config: ConnectionConfig) -> bool {
+        self.tx.send(Command::Connect { config }).is_ok()
     }
 
-    pub fn submit(&self, code: String) {
-        let _ = self.tx.send(Command::Submit { code, debug: false });
+    pub(crate) fn session_open(&self) -> bool {
+        *self.tx.open.lock().unwrap()
     }
 
-    pub fn submit_debug(&self, code: &str) {
-        let _ = self.tx.send(Command::Submit { code: debug_code(code), debug: true });
+    pub(crate) fn pause_session(&self) {
+        *self.tx.open.lock().unwrap() = false;
+    }
+
+    pub(crate) fn resume_session(&mut self, new_workspace: bool) {
+        if new_workspace {
+            self.pause_session();
+            self.tx.open = Arc::new(std::sync::Mutex::new(true));
+        } else {
+            *self.tx.open.lock().unwrap() = true;
+        }
+    }
+
+    pub fn submit(&self, code: String) -> bool {
+        self.send_submit(code, false)
+    }
+
+    pub fn submit_debug(&self, code: &str) -> bool {
+        self.send_submit(debug_code(code), true)
+    }
+
+    fn send_submit(&self, code: String, debug: bool) -> bool {
+        let epoch = self.run_epoch.load(Ordering::Acquire);
+        self.tx.send(Command::Submit { code, debug, epoch }).is_ok()
     }
 
     pub fn load_dataset(&self, lib: &str, name: &str, max_rows: u64) {
@@ -366,8 +418,12 @@ impl EngineHandle {
         });
     }
 
-    pub fn load_diff(&self, seq: u64, req: crate::diff::CompareRequest, max_rows: u64) {
-        let _ = self.tx.send(Command::LoadDiff { seq, req, max_rows });
+    pub fn load_diff(&self, seq: u64, req: crate::diff::CompareRequest, max_rows: u64) -> bool {
+        self.tx.send(Command::LoadDiff { seq, req, max_rows }).is_ok()
+    }
+
+    pub(crate) fn full_diff(&self, seq: u64, req: crate::diff::CompareRequest, options: FullOptions) -> bool {
+        self.tx.send(Command::FullDiff { seq, req, options }).is_ok()
     }
 
     pub fn refresh_libraries(&self) -> Result<(), String> {
@@ -379,7 +435,7 @@ impl EngineHandle {
     }
 
     pub fn command_sender(&self) -> CommandSender {
-        CommandSender { tx: self.tx.clone() }
+        self.tx.clone()
     }
 
     pub fn load_library(&self, lib: &str) -> Result<(), String> {
@@ -458,8 +514,10 @@ impl EngineHandle {
             .map_err(|_| "SAS 引擎已停止".to_string())
     }
 
-    pub fn cancel(&self) {
-        let _ = self.tx.send(Command::Cancel);
+    pub fn cancel(&self) -> bool {
+        // 同步 Submit 阻塞时，Cancel 可能排在多条旧提交之后。先让它们失效。
+        self.run_epoch.fetch_add(1, Ordering::AcqRel);
+        self.tx.send(Command::Cancel).is_ok()
     }
 
     pub fn shutdown(&self) {
@@ -596,7 +654,24 @@ fn user_code_arg(code: &str) -> Var {
     Var::bstr(code.strip_prefix('\u{feff}').unwrap_or(code))
 }
 
-fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
+// 普通队列和异步执行期间的 deferred 共用此检查。每条提交都必须按序返回一个结束事件。
+fn skip_cancelled_submit(epoch: u64, current: &AtomicU64, ev_tx: &AsyncSender<EngineEvent>) -> bool {
+    if epoch == current.load(Ordering::Acquire) {
+        return false;
+    }
+    let _ = ev_tx.send_blocking(EngineEvent::RunSkipped);
+    true
+}
+
+// 断线到 UI 确认重建之间，两种队列中的旧请求都不得走 ensure_workspace。
+fn reject_disconnected(cmd: &Command, events: &AsyncSender<EngineEvent>) -> bool {
+    if matches!(cmd, Command::Submit { .. }) {
+        let _ = events.send_blocking(EngineEvent::RunSkipped);
+    }
+    !cmd.session_control()
+}
+
+fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>, run_epoch: Arc<AtomicU64>) {
     if let Err(e) = com::init_com() {
         let _ = ev_tx.send_blocking(EngineEvent::WorkspaceFailed(e));
         return;
@@ -607,7 +682,9 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
         let mut deferred: VecDeque<Command> = VecDeque::new();
         let mut fetch_seq: u64 = 0;
         let mut pdf_seq: u64 = 0;
+        let mut disconnected = false;
         while let Some(cmd) = deferred.pop_front().or_else(|| cmd_rx.recv().ok()) {
+            if disconnected && reject_disconnected(&cmd, &ev_tx) { continue; }
             match cmd {
                 Command::Start { fallback } => match ensure_workspace(&mut ws, &config) {
                     Ok(()) => {
@@ -656,6 +733,7 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             }
                             ws = Some(created);
                             config = new_config;
+                            disconnected = false;
                             let libraries = query_libraries(ws.as_ref());
                             let _ = ev_tx.send_blocking(EngineEvent::WorkspaceReady {
                                 info: workspace_info(&config),
@@ -672,10 +750,13 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         }
                     }
                 }
-                Command::Submit { code, debug } => {
+                Command::Submit { code, debug, epoch } => {
+                    if skip_cancelled_submit(epoch, &run_epoch, &ev_tx) { continue; }
                     if ws.is_none() {
                         if let Err(e) = ensure_workspace(&mut ws, &config) {
-                            let _ = ev_tx.send_blocking(EngineEvent::RunFailed(format!(
+                            run_epoch.fetch_add(1, Ordering::AcqRel);
+                            disconnected = true;
+                            let _ = ev_tx.send_blocking(EngineEvent::RunConnectionLost(format!(
                                 "SAS 工作区尚未就绪: {e}"
                             )));
                             continue;
@@ -686,15 +767,23 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                             libraries,
                         });
                     }
+                    // 连接工作区期间也可能收到停止请求。
+                    if skip_cancelled_submit(epoch, &run_epoch, &ev_tx) { continue; }
                     let Some(w) = ws.as_mut() else { continue };
-                    let _ = ev_tx.send_blocking(EngineEvent::RunStarted { debug });
-                    let shutdown_requested = run_submit(w, &code, debug, &cmd_rx, &mut deferred, &ev_tx);
-                    if shutdown_requested {
-                        if let Some(w) = ws.take() {
-                            w.close();
+                    match run_submit(w, &code, debug, &cmd_rx, &mut deferred, &ev_tx, epoch, &run_epoch) {
+                        SubmitExit::Done => {}
+                        SubmitExit::Shutdown => {
+                            if let Some(w) = ws.take() { w.close(); }
+                            let _ = ev_tx.send_blocking(EngineEvent::Stopped);
+                            break;
                         }
-                        let _ = ev_tx.send_blocking(EngineEvent::Stopped);
-                        break;
+                        SubmitExit::Lost(error) => {
+                            // 未能确认会话可用时不能继续消费同批程序或复用失效的工作区。
+                            run_epoch.fetch_add(1, Ordering::AcqRel);
+                            disconnected = true;
+                            let _ = ev_tx.send_blocking(EngineEvent::RunConnectionLost(error));
+                            if let Some(w) = ws.take() { w.close(); }
+                        }
                     }
                 }
                 Command::LoadDataset {
@@ -817,6 +906,18 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                     });
                     let _ = ev_tx.send_blocking(EngineEvent::DiffLoaded { seq, req, result });
                 }
+                Command::FullDiff { seq, req, options } => {
+                    if options.active.strong_count() == 0 { continue; }
+                    let result = ensure_workspace(&mut ws, &config)
+                        .map_err(|e| format!("SAS 工作区尚未就绪: {e}"))
+                        .and_then(|_| {
+                            let w = ws.as_ref().ok_or("SAS 工作区尚未就绪")?;
+                            read_full_diff(&w.workspace, &req, &options, seq, &ev_tx)
+                        });
+                    if options.active.strong_count() != 0 {
+                        let _ = ev_tx.send_blocking(EngineEvent::FullDiffLoaded { seq, result });
+                    }
+                }
                 Command::FetchOutputFile { path } => {
                     let result = match ws.as_ref() {
                         Some(w) => {
@@ -868,10 +969,13 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         |w| query_libraries(Some(w)),
                         &info,
                     );
+                    // 断线后的恢复必须实际读通工作区，不能只凭 COM 创建成功就放行。
+                    disconnected = !reconnected || (disconnected && libraries.is_err());
+                    if disconnected && let Some(w) = ws.take() { w.close(); }
                     let _ = ev_tx.send_blocking(EngineEvent::LibrariesReset {
                         libraries,
                         notice,
-                        reconnected,
+                        reconnected: !disconnected,
                     });
                 }
                 Command::LoadLibrary { lib } => {
@@ -989,12 +1093,8 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>) {
                         }
                     }
                 }
-                Command::Cancel => {
-                    deferred.retain(|c| !matches!(c, Command::Submit { .. }));
-                    if let Some(w) = ws.as_ref() {
-                        let _ = com::call_method(&w.language, "Cancel", &[]);
-                    }
-                }
+                // 正在执行的异步提交在 run_submit 内处理中断；这里已没有运行中的提交。
+                Command::Cancel => {}
                 Command::Shutdown => {
                     if let Some(w) = ws.take() {
                         w.close();
@@ -1937,7 +2037,7 @@ fn finish_session_after_run(
     debug: bool,
     cancelled: bool,
     ev_tx: &AsyncSender<EngineEvent>,
-) {
+) -> Result<(), String> {
     let restore_res = match before {
         Ok(state) => state.restore_after_run(&w.language, log, debug, cancelled),
         Err(e) => {
@@ -1951,11 +2051,11 @@ fn finish_session_after_run(
             Err(e)
         }
     };
-    if debug
-        && let Err(e) = restore_res
-    {
+    if cancelled {
+        restore_res.map_err(|e| format!("停止后无法确认 SAS 会话状态已恢复：{e}"))?;
+    } else if debug && let Err(e) = restore_res {
         let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
-            "WARNING: [SASIDE] 无法确认调试后 SAS 会话状态已恢复：{e}"
+            "WARNING: [SASIDE] 无法确认运行后 SAS 会话状态已恢复：{e}"
         )));
     }
     let effect = analyze_listing_gpath_effect(code);
@@ -1970,11 +2070,27 @@ fn finish_session_after_run(
     {
         let _ = internal_log(&w.language, build_ensure_listing_gpath_code());
     }
+    Ok(())
+}
+
+enum SubmitExit {
+    Done,
+    Shutdown,
+    Lost(String),
+}
+
+fn submit_error(w: &Workspace, error: String, events: &AsyncSender<EngineEvent>) -> SubmitExit {
+    // 仅探测原有 COM 服务，不再 Submit，避免将普通程序错误当作断线或重跑程序。
+    if let Err(e) = com::get_property(&w.workspace, "LanguageService").and_then(|v| v.as_dispatch()) {
+        return SubmitExit::Lost(format!("提交失败：{error}；SAS 语言服务不可用：{e}"));
+    }
+    let _ = events.send_blocking(EngineEvent::RunFailed(error));
+    SubmitExit::Done
 }
 
 /// 优先以 Async=true + 复用的 CILanguageEvents 订阅流式执行并实时推送 LogChunk；
 /// 若未挂接连接点或 Async 设置失败，则自动回退到同步 Submit。
-/// 返回是否收到 Shutdown 命令。
+/// Done 已发出终止回执；Shutdown 和 Lost 交给工作线程关闭会话并通知 UI。
 fn run_submit(
     w: &mut Workspace,
     code: &str,
@@ -1982,10 +2098,14 @@ fn run_submit(
     cmd_rx: &mpsc::Receiver<Command>,
     deferred: &mut VecDeque<Command>,
     ev_tx: &AsyncSender<EngineEvent>,
-) -> bool {
+    epoch: u64,
+    current: &AtomicU64,
+) -> SubmitExit {
     let start = Instant::now();
     let before = SessionState::prepare_before_run(&w.language);
     com::pump_messages();
+    if skip_cancelled_submit(epoch, current, ev_tx) { return SubmitExit::Done; }
+    let _ = ev_tx.send_blocking(EngineEvent::RunStarted { debug });
     let ods_collector = w.ods_sub.as_ref().map(|sub| sub.collector().clone());
     if let Some(collector) = &ods_collector {
         collector.begin_run();
@@ -2014,8 +2134,7 @@ fn run_submit(
             if let Some(collector) = &data_mem_collector {
                 let _ = collector.end_run();
             }
-            let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
-            return false;
+            return submit_error(w, e, ev_tx);
         }
 
         let mut run_log = String::new();
@@ -2059,10 +2178,7 @@ fn run_submit(
                 if let Some(collector) = &data_mem_collector {
                     let _ = collector.end_run();
                 }
-                let _ = ev_tx.send_blocking(EngineEvent::RunFailed(format!(
-                    "读取 SAS 日志连接中断: {last_flush_err}"
-                )));
-                return false;
+                return SubmitExit::Lost(format!("读取 SAS 日志连接中断: {last_flush_err}"));
             }
 
             if last_list_poll.elapsed() >= Duration::from_millis(500) {
@@ -2084,10 +2200,15 @@ fn run_submit(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     Command::Cancel => {
-                        deferred.retain(|c| !matches!(c, Command::Submit { .. }));
-                        if cancel_at.is_none() {
-                            let _ = com::call_method(&w.language, "Cancel", &[]);
-                            cancel_at = Some(Instant::now());
+                        if cancel_at.is_none() && !sub.signal().is_done() {
+                            match com::call_method(&w.language, "Cancel", &[]) {
+                                Ok(_) => cancel_at = Some(Instant::now()),
+                                Err(e) => {
+                                    let _ = ev_tx.send_blocking(EngineEvent::IdeWarning(format!(
+                                        "[SASIDE] SAS 未接受停止请求，继续等待实际执行结果：{e}"
+                                    )));
+                                }
+                            }
                         }
                     }
                     Command::Shutdown => {
@@ -2155,12 +2276,24 @@ fn run_submit(
         let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
 
         if shutdown_requested {
-            return true;
+            return SubmitExit::Shutdown;
         }
-        if cancelled && !submit_done {
-            let _ = com::call_method(&w.language, "Reset", &[]);
+        let reset = cancelled && !submit_done;
+        if reset && let Err(e) = com::call_method(&w.language, "Reset", &[]) {
+            return SubmitExit::Lost(format!("停止超时且语言服务重置失败，无法确认执行结果：{e}"));
         }
-        finish_session_after_run(w, before, code, &run_log, &ods_events, debug, cancelled, ev_tx);
+        if let Err(e) = finish_session_after_run(w, before, code, &run_log, &ods_events, debug, cancelled, ev_tx) {
+            return SubmitExit::Lost(e);
+        }
+        if cancelled {
+            let libraries = match query_libraries(Some(w)) {
+                Ok(libraries) => libraries,
+                Err(e) => return SubmitExit::Lost(format!("停止后无法确认 SAS 会话可用：{e}")),
+            };
+            // 中断后的数据集和文件可能不完整，不触发自动比较和输出检查。
+            let _ = ev_tx.send_blocking(EngineEvent::RunCancelled { listing, elapsed, reset, libraries });
+            return SubmitExit::Done;
+        }
         let fast_mappings = super::fast_io::parse_fast_flush_mappings(&run_log);
         let (output_files, fast_path_map) =
             remap_staged_outputs(extract_output_files(&ods_events, &run_log), &fast_mappings);
@@ -2185,7 +2318,7 @@ fn run_submit(
             datasets,
             libraries,
         });
-        false
+        SubmitExit::Done
     } else {
         let _ = com::put_property(&w.language, "Async", Var::boolean(false));
         match com::call_method(&w.language, "Submit", &[user_code_arg(code)]) {
@@ -2196,7 +2329,9 @@ fn run_submit(
                 let ods_events = ods_collector.map(|c| c.end_run()).unwrap_or_default();
                 let has_mem_sub = data_mem_collector.is_some();
                 let mem_events = data_mem_collector.map(|c| c.end_run()).unwrap_or_default();
-                finish_session_after_run(w, before, code, &log, &ods_events, debug, false, ev_tx);
+                if let Err(e) = finish_session_after_run(w, before, code, &log, &ods_events, debug, false, ev_tx) {
+                    return SubmitExit::Lost(e);
+                }
                 let fast_mappings = super::fast_io::parse_fast_flush_mappings(&log);
                 let (output_files, fast_path_map) =
                     remap_staged_outputs(extract_output_files(&ods_events, &log), &fast_mappings);
@@ -2229,10 +2364,10 @@ fn run_submit(
                 if let Some(collector) = &data_mem_collector {
                     let _ = collector.end_run();
                 }
-                let _ = ev_tx.send_blocking(EngineEvent::RunFailed(e));
+                return submit_error(w, e, ev_tx);
             }
         }
-        false
+        SubmitExit::Done
     }
 }
 
@@ -4087,6 +4222,44 @@ fn extract_formatted_diff_columns(
     out
 }
 
+// 两种 QC 读取共用工作区注册和只读 ADO 游标。所有对象只在引擎 STA 线程上使用。
+fn with_diff_source<T>(workspace: &IDispatch, read: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+    let id = com::get_property(workspace, "UniqueIdentifier")?
+        .as_bstr()
+        .filter(|s| !s.is_empty())
+        .ok_or("无法获取 SAS 工作区标识")?;
+    let keeper = com::create_dispatch("SASObjectManager.ObjectKeeper")?;
+    com::call_method(&keeper, "AddObject", &[Var::i4(1), Var::bstr(&id), Var::dispatch(workspace)])?;
+    let result = read(&format!("Provider=SAS.IOMProvider.1;SAS Workspace ID={id}"));
+    let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
+    result
+}
+
+struct DiffAdo(IDispatch);
+
+impl Drop for DiffAdo {
+    fn drop(&mut self) {
+        let _ = com::call_method(&self.0, "Close", &[]);
+    }
+}
+
+fn diff_connection(source: &str) -> Result<DiffAdo, String> {
+    let connection = com::create_dispatch("ADODB.Connection")?;
+    com::call_method(&connection, "Open", &[Var::bstr(source)])
+        .map_err(|e| format!("无法连接当前工作区，请检查 64 位 SAS IOM OLE DB 提供程序: {e}"))?;
+    Ok(DiffAdo(connection))
+}
+
+fn diff_cell(cell: com::RawCell, is_numeric: bool) -> crate::diff::Cell {
+    use crate::diff::Cell;
+    match cell {
+        com::RawCell::Number(v) => Cell::number(v),
+        com::RawCell::Text(s) => Cell::Text(s.into_boxed_str()),
+        com::RawCell::Missing if is_numeric => Cell::Missing(None),
+        com::RawCell::Missing => Cell::Text("".into()),
+    }
+}
+
 fn read_diff_dataset(
     workspace: &IDispatch,
     language: &IDispatch,
@@ -4102,32 +4275,18 @@ fn read_diff_dataset(
     let (metadata, var_meta) = read_diff_metadata(language, &lib_u, &name_u)?;
     let wants_sas_format = var_meta.iter().any(column_needs_sas_format);
 
-    let id = com::get_property(workspace, "UniqueIdentifier")?
-        .as_bstr()
-        .filter(|s| !s.is_empty())
-        .ok_or("无法获取 SAS 工作区标识")?;
-    let keeper = com::create_dispatch("SASObjectManager.ObjectKeeper")?;
-    com::call_method(&keeper, "AddObject", &[Var::i4(1), Var::bstr(&id), Var::dispatch(workspace)])?;
     let table = format!("{lib_u}.{name_u}");
-    let read_res = (|| {
-        let connection = com::create_dispatch("ADODB.Connection")?;
-        let source = format!("Provider=SAS.IOMProvider.1;SAS Workspace ID={id}");
-        com::call_method(&connection, "Open", &[Var::bstr(&source)])
-            .map_err(|e| format!("无法连接当前工作区，请检查 64 位 SAS IOM OLE DB 提供程序: {e}"))?;
-        let res = (|| {
-            let (col_names, rows) = read_raw_table(&connection, &table, max_rows)?;
-            let formatted = if wants_sas_format && !rows.is_empty() {
-                read_formatted_table(&connection, &table, max_rows).ok()
-            } else {
-                None
-            };
-            Ok::<_, String>((col_names, rows, formatted))
-        })();
-        let _ = com::call_method(&connection, "Close", &[]);
-        res
-    })();
-    let _ = com::call_method(&keeper, "RemoveObject", &[Var::dispatch(workspace)]);
-    let (col_names, rows, formatted_payload) =
+    let read_res = with_diff_source(workspace, |source| {
+        let connection = diff_connection(source)?;
+        let (col_names, rows, truncated) = read_raw_table(&connection.0, &table, max_rows)?;
+        let formatted = if wants_sas_format && !rows.is_empty() {
+            read_formatted_table(&connection.0, &table, max_rows).ok()
+        } else {
+            None
+        };
+        Ok((col_names, rows, truncated, formatted))
+    });
+    let (col_names, rows, truncated, formatted_payload) =
         read_res.map_err(|e| format!("读取数据集 {table} 失败: {e}"))?;
 
     let mut variables = Vec::with_capacity(col_names.len());
@@ -4157,26 +4316,15 @@ fn read_diff_dataset(
     let mut columns: Vec<Vec<crate::diff::Cell>> = (0..col_names.len())
         .map(|_| Vec::with_capacity(rows.len()))
         .collect();
-    for row in &rows {
-        for (c, cell) in row.iter().enumerate() {
-            let is_num = variables[c].is_numeric;
-            let mapped = match cell {
-                com::RawCell::Number(v) => crate::diff::Cell::number(*v),
-                com::RawCell::Text(s) => crate::diff::Cell::Text(s.clone().into_boxed_str()),
-                com::RawCell::Missing => {
-                    if is_num {
-                        crate::diff::Cell::Missing(None)
-                    } else {
-                        crate::diff::Cell::Text(String::new().into_boxed_str())
-                    }
-                }
-            };
-            columns[c].push(mapped);
+    let row_count = rows.len();
+    for row in rows {
+        for (c, cell) in row.into_iter().enumerate() {
+            columns[c].push(diff_cell(cell, variables[c].is_numeric));
         }
     }
 
     let formatted_columns =
-        extract_formatted_diff_columns(&variables, rows.len(), formatted_payload.as_ref());
+        extract_formatted_diff_columns(&variables, row_count, formatted_payload.as_ref());
 
     Ok(crate::diff::Dataset {
         lib: lib_u,
@@ -4187,15 +4335,53 @@ fn read_diff_dataset(
         formats,
         formatted_columns,
         columns,
-        rows: rows.len(),
+        rows: row_count,
+        truncated: truncated || formatted_payload.is_some_and(|p| p.truncated),
     })
 }
 
-fn read_raw_table(
+// 达到上限后仍检查 EOF；恰好读完与还有下一行是不同的 QC 结论。
+fn read_diff_pages<T>(
+    limit: usize,
+    batch: usize,
+    mut eof: impl FnMut() -> Result<bool, String>,
+    mut read: impl FnMut(usize) -> Result<Vec<T>, String>,
+) -> Result<(Vec<T>, bool), String> {
+    let mut rows = Vec::new();
+    while !eof()? {
+        if rows.len() == limit {
+            return Ok((rows, true));
+        }
+        let n = batch.min(limit - rows.len());
+        let page = read(n)?;
+        if page.is_empty() || page.len() > n {
+            return Err("QC 读取返回了异常的行数".into());
+        }
+        rows.extend(page);
+    }
+    Ok((rows, false))
+}
+
+#[test]
+fn diff_read_limit_requires_an_actual_extra_row() {
+    for total in [0, 49_999, 50_000, 50_001] {
+        let pos = std::cell::Cell::new(0usize);
+        let (rows, truncated) = read_diff_pages(50_000, 512, || Ok(pos.get() == total), |n| {
+            let start = pos.get();
+            pos.set((start + n).min(total));
+            Ok((start..pos.get()).collect())
+        }).unwrap();
+        assert_eq!(rows.len(), total.min(50_000));
+        assert_eq!(truncated, total > 50_000);
+    }
+    assert!(read_diff_pages::<usize>(1, 1, || Ok(false), |_| Ok(vec![])).is_err());
+}
+
+fn open_raw_recordset(
     connection: &IDispatch,
     table: &str,
-    max_rows: u64,
-) -> Result<(Vec<String>, Vec<Vec<com::RawCell>>), String> {
+    mut inspect: impl FnMut(&IDispatch) -> Result<(), String>,
+) -> Result<(DiffAdo, Vec<String>), String> {
     const AD_OPEN_FORWARD_ONLY: i32 = 0;
     const AD_LOCK_READ_ONLY: i32 = 1;
     const AD_CMD_TABLE_DIRECT: i32 = 512;
@@ -4213,29 +4399,201 @@ fn read_raw_table(
             Var::i4(AD_CMD_TABLE_DIRECT),
         ],
     )?;
-    let res = (|| {
-        let fields = com::get_property(&rs, "Fields")?.as_dispatch()?;
-        let count = com::get_property(&fields, "Count")?.as_i32()?;
-        if count <= 0 {
-            return Err("数据集没有可读取的变量".into());
+    let rs = DiffAdo(rs);
+    let fields = com::get_property(&rs.0, "Fields")?.as_dispatch()?;
+    let count = com::get_property(&fields, "Count")?.as_i32()?;
+    if count <= 0 {
+        return Err("数据集没有可读取的变量".into());
+    }
+    let mut columns = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let field = com::call_method(&fields, "Item", &[Var::i4(i)])?.as_dispatch()?;
+        columns.push(com::get_property(&field, "Name")?.as_bstr().ok_or("无法读取变量名")?);
+        inspect(&field)?;
+    }
+    Ok((rs, columns))
+}
+
+fn raw_page(rs: &IDispatch, columns: usize, n: usize) -> Result<Vec<Vec<com::RawCell>>, String> {
+    com::call_method(rs, "GetRows", &[Var::i4(n as i32)])?.raw_rows(columns, n)
+}
+
+fn read_raw_table(
+    connection: &IDispatch,
+    table: &str,
+    max_rows: u64,
+) -> Result<(Vec<String>, Vec<Vec<com::RawCell>>, bool), String> {
+    let (rs, columns) = open_raw_recordset(connection, table, |_| Ok(()))?;
+    let batch = (32_768 / columns.len()).clamp(1, 512);
+    let limit = usize::try_from(max_rows).unwrap_or(usize::MAX);
+    let (rows, truncated) = read_diff_pages(
+        limit, batch,
+        || com::get_property(&rs.0, "EOF")?.as_bool(),
+        |n| raw_page(&rs.0, columns.len(), n),
+    )?;
+    Ok((columns, rows, truncated))
+}
+
+// 每侧只保留当前页。只有明确的 EOF 才能结束，异常的空页不能当成读完。
+fn stream_diff_rows<'a>(
+    numeric: &'a [bool],
+    batch: usize,
+    active: &'a std::sync::Weak<()>,
+    mut eof: impl FnMut() -> Result<bool, String> + 'a,
+    mut read: impl FnMut(usize) -> Result<Vec<Vec<com::RawCell>>, String> + 'a,
+) -> impl Iterator<Item = Result<Vec<crate::diff::Cell>, String>> + 'a {
+    let mut page = Vec::<Vec<com::RawCell>>::new().into_iter();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done { return None; }
+        done = true;
+        if active.strong_count() == 0 { return Some(Err("比较已取消".into())); }
+        if page.len() == 0 {
+            match eof() {
+                Ok(true) => return None,
+                Err(e) => return Some(Err(e)),
+                Ok(false) => {}
+            }
+            if active.strong_count() == 0 { return Some(Err("比较已取消".into())); }
+            page = match read(batch) {
+                Ok(rows) if !rows.is_empty() && rows.len() <= batch => rows.into_iter(),
+                Ok(_) => return Some(Err("QC 读取返回了异常的行数".into())),
+                Err(e) => return Some(Err(e)),
+            };
         }
-        let mut columns = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let field = com::call_method(&fields, "Item", &[Var::i4(i)])?.as_dispatch()?;
-            columns.push(com::get_property(&field, "Name")?.as_bstr().ok_or("无法读取变量名")?);
+        let row = page.next()?;
+        if row.len() != numeric.len() { return Some(Err("QC 读取返回了异常的列数".into())); }
+        done = false;
+        Some(Ok(row.into_iter().zip(numeric).map(|(cell, &num)| diff_cell(cell, num)).collect()))
+    })
+}
+
+struct FullCursor {
+    // 字段按声明顺序释放，先关游标，再关它自己的连接。
+    rs: DiffAdo,
+    _connection: DiffAdo,
+    names: Vec<String>,
+    numeric: Vec<bool>,
+    batch: usize,
+}
+
+impl FullCursor {
+    fn open(source: &str, table: &str, active: &std::sync::Weak<()>) -> Result<Self, String> {
+        if active.strong_count() == 0 { return Err("比较已取消".into()); }
+        let connection = diff_connection(source)?;
+        let mut numeric = Vec::new();
+        let mut width = 0usize;
+        let (rs, names) = open_raw_recordset(&connection.0, table, |field| {
+            if active.strong_count() == 0 { return Err("比较已取消".into()); }
+            // 用实际游标的 ADO DataTypeEnum 区分字符空值与数值缺失，不另跑 SAS 元数据程序。
+            let is_num = match com::get_property(field, "Type")?.as_i32()? {
+                8 | 129 | 130 | 200..=203 => false, // BSTR、Char、WChar 及长/变长文本
+                2..=7 | 14 | 16..=21 | 131 | 133..=135 | 139 => true,
+                t => return Err(format!("全量 QC 不支持该 ADO 列类型: {t}")),
+            };
+            numeric.push(is_num);
+            width += if is_num { 8 } else {
+                com::get_property(field, "DefinedSize")?.as_i32()?.max(1) as usize
+            };
+            Ok(())
+        })?;
+        let batch = (32_768 / names.len()).min(4 * 1024 * 1024 / width).clamp(1, 512);
+        Ok(Self { rs, _connection: connection, names, numeric, batch })
+    }
+
+    fn rows<'a>(&'a self, active: &'a std::sync::Weak<()>) -> impl Iterator<Item = Result<Vec<crate::diff::Cell>, String>> + 'a {
+        stream_diff_rows(&self.numeric, self.batch, active,
+            || {
+                com::pump_messages();
+                com::get_property(&self.rs.0, "EOF")?.as_bool()
+            },
+            |n| raw_page(&self.rs.0, self.names.len(), n),
+        )
+    }
+}
+
+fn read_full_diff(
+    workspace: &IDispatch,
+    req: &crate::diff::CompareRequest,
+    options: &FullOptions,
+    seq: u64,
+    events: &AsyncSender<EngineEvent>,
+) -> Result<FullReport, String> {
+    let active = &options.active;
+    if active.strong_count() == 0 { return Err("比较已取消".into()); }
+    for (lib, name) in [(&req.base_lib, &req.base_name), (&req.comp_lib, &req.comp_name)] {
+        if !valid_sas_name(lib) || !valid_sas_name(name) {
+            return Err(format!("无效的数据集名称: {lib}.{name}"));
         }
-        let batch = (32_768 / columns.len()).clamp(1, 512);
-        let limit = usize::try_from(max_rows).unwrap_or(usize::MAX);
-        let mut rows = Vec::new();
-        while rows.len() < limit && !com::get_property(&rs, "EOF")?.as_bool()? {
-            let n = batch.min(limit - rows.len());
-            let page = com::call_method(&rs, "GetRows", &[Var::i4(n as i32)])?;
-            rows.extend(page.raw_rows(columns.len(), n)?);
-        }
-        Ok((columns, rows))
-    })();
-    let _ = com::call_method(&rs, "Close", &[]);
-    res
+    }
+    with_diff_source(workspace, |source| {
+        let open = |table: String| FullCursor::open(source, &table.to_ascii_uppercase(), active)
+            .map_err(|e| format!("读取数据集 {table} 失败: {e}"));
+        let left = open(req.base_label())?;
+        let right = open(req.comp_label())?;
+        let mut last = Instant::now();
+        compare_full(
+            &left.names, &right.names, left.rows(active), right.rows(active),
+            &req.keys, &options.hidden, req.tolerance,
+            |left, right| {
+                if active.strong_count() == 0 { return false; }
+                if (left == 0 && right == 0) || last.elapsed() >= Duration::from_millis(150) {
+                    last = Instant::now();
+                    return events.send_blocking(EngineEvent::FullDiffProgress { seq, left, right }).is_ok();
+                }
+                true
+            },
+        ).map(|report| report.for_request(req))
+    })
+}
+
+#[test]
+fn full_diff_stream_is_lazy_and_compares_past_quick_limit() {
+    use std::cell::Cell;
+    let job = Arc::new(());
+    let active = Arc::downgrade(&job);
+    let position = Cell::new(0usize);
+    let total = 50_001;
+    let mut rows = stream_diff_rows(&[true, false], 128, &active, || Ok(position.get() == total), |n| {
+        let start = position.get();
+        position.set((start + n.min(77)).min(total));
+        Ok((start..position.get()).map(|i| vec![com::RawCell::Number(i as f64), com::RawCell::Missing]).collect())
+    });
+    assert_eq!(position.get(), 0);
+    let first = rows.next().unwrap().unwrap();
+    assert_eq!(position.get(), 77);
+    assert_eq!(first[1], crate::diff::Cell::Text("".into()));
+    let right = (0..total).map(|i| Ok(vec![
+        crate::diff::Cell::number(if i == total - 1 { -1.0 } else { i as f64 }),
+        crate::diff::Cell::Text("".into()),
+    ]));
+    let names = ["X".into(), "Y".into()];
+    let report = compare_full(&names, &names, std::iter::once(Ok(first)).chain(rows), right,
+        &[], &HashSet::new(), 0., |_, _| true).unwrap();
+    assert_eq!(report.page(0).unwrap().len(), 1);
+    assert!(report.page(0).unwrap()[0].contains("左行 50001"));
+    assert_eq!(position.get(), total);
+}
+
+#[test]
+fn full_diff_stream_fails_closed_on_bad_pages_and_cancellation() {
+    let job = Arc::new(());
+    let active = Arc::downgrade(&job);
+    for bad in [Ok(vec![]), Ok(vec![vec![], vec![]]), Ok(vec![vec![]]), Err("GetRows".into())] {
+        let mut bad = Some(bad);
+        let mut rows = stream_diff_rows(&[true], 1, &active, || Ok(false), |_| bad.take().unwrap());
+        assert!(rows.next().unwrap().is_err());
+        assert!(rows.next().is_none());
+    }
+    let mut rows = stream_diff_rows(&[true], 1, &active, || Err("EOF".into()), |_| panic!());
+    assert_eq!(rows.next().unwrap().unwrap_err(), "EOF");
+    let mut rows = stream_diff_rows(&[true], 2, &active, || Ok(false), |_| {
+        Ok(vec![vec![com::RawCell::Missing], vec![com::RawCell::Number(5.)]])
+    });
+    assert_eq!(rows.next().unwrap().unwrap(), vec![crate::diff::Cell::Missing(None)]);
+    drop(job);
+    assert!(rows.next().unwrap().unwrap_err().contains("取消"));
+    assert!(stream_diff_rows(&[true], 1, &active, || panic!(), |_| panic!()).next().unwrap().is_err());
 }
 
 /// 无界面自检：启动工作区、提交一段 SAS 代码并打印日志/结果，返回进程退出码。
@@ -4304,7 +4662,8 @@ pub fn run_engine_cli(code: String) -> i32 {
                     println!("[engine] 检测到 PROC COMPARE: {} vs {}", r.base_label(), r.comp_label());
                 }
             }
-            Ok(EngineEvent::DiffLoaded { .. }) => {}
+            Ok(EngineEvent::DiffLoaded { .. } | EngineEvent::FullDiffLoaded { .. }
+                | EngineEvent::FullDiffProgress { .. } | EngineEvent::RunSkipped) => {}
             Ok(EngineEvent::RunFinished {
                 log,
                 listing,
@@ -4366,7 +4725,8 @@ pub fn run_engine_cli(code: String) -> i32 {
                 | EngineEvent::IoTuningApplied { .. }
                 | EngineEvent::FastCacheStatus { .. }
             ) => {}
-            Ok(EngineEvent::RunFailed(e)) => {
+            Ok(EngineEvent::RunCancelled { .. }) => return 1,
+            Ok(EngineEvent::RunConnectionLost(e) | EngineEvent::RunFailed(e)) => {
                 eprintln!("[engine] 运行失败: {e}");
                 return 1;
             }
@@ -4382,6 +4742,55 @@ mod tests {
         parse_completion_catalog, parse_dataset_columns, parse_datasets, parse_libraries,
         query_libraries, read_metadata_log, user_code_arg,
     };
+
+    #[test]
+    fn disconnected_barrier_skips_queued_work_and_retires_old_senders() {
+        use super::{Command, EngineEvent, EngineHandle, reject_disconnected};
+        let (mut engine, commands, events) = EngineHandle::channels();
+        let old = engine.command_sender();
+        engine.submit("old;".into());
+        let deferred = commands.recv().unwrap();
+        engine.load_dataset("WORK", "A", 5);
+        engine.submit("late;".into());
+        engine.pause_session();
+        engine.reset_libraries().unwrap();
+        assert!(!engine.submit("too early;".into()));
+        assert!(reject_disconnected(&deferred, &events));
+        assert!(reject_disconnected(&commands.recv().unwrap(), &events));
+        assert!(reject_disconnected(&commands.recv().unwrap(), &events));
+        assert!(!reject_disconnected(&commands.recv().unwrap(), &events));
+        assert!(matches!(engine.events.try_recv(), Ok(EngineEvent::RunSkipped)));
+        assert!(matches!(engine.events.try_recv(), Ok(EngineEvent::RunSkipped)));
+        assert!(engine.events.try_recv().is_err());
+        engine.resume_session(true);
+        old.load_library("OLD");
+        engine.command_sender().load_library("NEW");
+        assert!(matches!(commands.try_recv(), Ok(Command::LoadLibrary { lib }) if lib == "NEW"));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancel_skips_deferred_and_buffered_runs_but_not_new_submissions() {
+        use super::{Command, EngineEvent, EngineHandle, skip_cancelled_submit};
+        let (engine, commands, events) = EngineHandle::channels();
+        let replies = engine.events();
+        assert!(engine.submit("a;".into()));
+        let deferred = commands.try_recv().unwrap();
+        assert!(engine.submit_debug("b;"));
+        engine.cancel();
+        assert!(engine.submit("c;".into()));
+        for old in [deferred, commands.try_recv().unwrap()] {
+            let Command::Submit { epoch, .. } = old else { panic!() };
+            assert!(skip_cancelled_submit(epoch, &engine.run_epoch, &events));
+            assert!(matches!(replies.try_recv(), Ok(EngineEvent::RunSkipped)));
+        }
+        assert!(matches!(commands.try_recv(), Ok(Command::Cancel)));
+        let Command::Submit { epoch, .. } = commands.try_recv().unwrap() else { panic!() };
+        assert!(!skip_cancelled_submit(epoch, &engine.run_epoch, &events));
+        assert!(replies.try_recv().is_err());
+        drop(commands);
+        assert!(!engine.submit("d;".into()));
+    }
 
     #[test]
     fn iom_submit_strips_only_the_leading_bom() {
@@ -4681,7 +5090,7 @@ mod tests {
                         cancelled = true;
                     }
                 }
-                EngineEvent::RunFinished { .. } => break,
+                EngineEvent::RunCancelled { .. } => break,
                 event => panic!("{event:?}"),
             }
         }
@@ -5300,6 +5709,59 @@ mod tests {
 
         engine.shutdown();
         assert!(matches!(next(), EngineEvent::Stopped));
+    }
+
+    #[test]
+    #[ignore = "需要本机 SAS 9.4 工作区和 64 位 SAS IOM Provider"]
+    fn iom_full_diff_reads_two_cursors_past_quick_limit() {
+        use super::{ConnectionConfig, EngineEvent, EngineHandle, FullOptions};
+        use std::sync::Arc;
+
+        let engine = EngineHandle::spawn();
+        let events = engine.events();
+        let next = || events.recv_blocking().unwrap();
+        engine.connect(ConnectionConfig {
+            host: "localhost".into(), protocol: 0, port: 0, user: String::new(), password: String::new(),
+        });
+        assert!(matches!(next(), EngineEvent::WorkspaceReady { .. }));
+        assert!(engine.submit(
+            "data work.qcleft work.qcright; length txt $8; format dt date9.; \
+             do id=1 to 50001; x=.; txt=' '; dt='01JAN2026'd; output work.qcleft; \
+             if id=50001 then do; x=1.25; txt='last'; end; output work.qcright; end; run;".into(),
+        ));
+        loop {
+            match next() {
+                EngineEvent::RunStarted { .. } | EngineEvent::LogChunk(_) | EngineEvent::OutputFiles(_)
+                | EngineEvent::RtfPageChecks(_) => {}
+                EngineEvent::RunFinished { .. } => break,
+                event => panic!("{event:?}"),
+            }
+        }
+        let job = Arc::new(());
+        let req = crate::diff::CompareRequest {
+            base_lib: "WORK".into(), base_name: "QCLEFT".into(),
+            comp_lib: "WORK".into(), comp_name: "QCRIGHT".into(),
+            keys: vec!["ID".into()], tolerance: 0.,
+        };
+        assert!(engine.full_diff(8, req, FullOptions {
+            hidden: Default::default(), active: Arc::downgrade(&job),
+        }));
+        let report = loop {
+            match next() {
+                EngineEvent::FullDiffProgress { seq: 8, .. } => {}
+                EngineEvent::FullDiffLoaded { seq: 8, result } => break result.unwrap(),
+                event => panic!("{event:?}"),
+            }
+        };
+        engine.shutdown();
+        assert!(matches!(next(), EngineEvent::Stopped));
+        assert!(report.summary().contains("左表行数: 50001\n右表行数: 50001"));
+        assert_eq!(report.page_count(), 1);
+        let lines = report.page(0).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|s| s.contains("左行 50001 | 右行 50001")));
+        assert!(lines.iter().any(|s| s.ends_with("左值 . | 右值 1.25")), "{lines:?}");
+        assert!(lines.iter().any(|s| s.contains("右值 \"last")), "{lines:?}");
     }
 
     #[test]

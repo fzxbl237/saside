@@ -1,9 +1,9 @@
 //! IOM 连接配置持久化：地址、端口、用户名明文保存，密码用 Windows DPAPI 按当前用户加密保存。
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::projects::data_dir;
+use crate::projects::{data_dir, load_json_with_backup, with_file_lock, write_text_with_backup};
 
 fn config_file() -> PathBuf {
     data_dir().join("iom.json")
@@ -87,30 +87,47 @@ impl IomConfig {
     }
 }
 
-pub fn load() -> Result<IomConfig, String> {
-    let path = config_file();
-    if !path.exists() {
-        return Ok(IomConfig::default());
+fn parse_config(text: &str) -> Result<IomConfig, String> {
+    let config = serde_json::from_str::<IomConfig>(text)
+        .map_err(|e| format!("iom.json 格式错误: {e}"))?;
+    if config.protected_password.as_deref().is_some_and(|s| hex_decode(s).is_none()) {
+        return Err("iom.json 加密密码字段格式错误".into());
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
-    if text.trim().is_empty() {
-        return Ok(IomConfig::default());
+    Ok(config)
+}
+
+fn validate_config(text: &str) -> Result<(), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("iom.json 格式错误: {e}"))?;
+    if value.get("password").is_some() {
+        return Err("iom.json 不允许保存明文密码字段".to_string());
     }
-    let mut config: IomConfig =
-        serde_json::from_str(&text).map_err(|e| format!("iom.json 格式错误: {e}"))?;
+    parse_config(text).map(|_| ())
+}
+
+fn load_from_path(path: &Path) -> Result<IomConfig, String> {
+    let mut config = load_json_with_backup(path, "iom.json", parse_config)?
+        .unwrap_or_default();
     config.host = config.host.trim().to_string();
     config.user = config.user.trim().to_string();
     Ok(config)
 }
 
+fn save_to_path(path: &Path, config: &IomConfig) -> Result<(), String> {
+    let mut text =
+        serde_json::to_string_pretty(config).map_err(|e| format!("序列化失败: {e}"))?;
+    text.push('\n');
+    with_file_lock(path, || {
+        write_text_with_backup(path, &text, "iom.json", &validate_config)
+    })
+}
+
+pub fn load() -> Result<IomConfig, String> {
+    load_from_path(&config_file())
+}
+
 pub fn save(config: &IomConfig) -> Result<(), String> {
-    let path = config_file();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
-    }
-    let text = serde_json::to_string_pretty(config).map_err(|e| format!("序列化失败: {e}"))?;
-    std::fs::write(&path, format!("{text}\n")).map_err(|e| format!("写入 iom.json 失败: {e}"))
+    save_to_path(&config_file(), config)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -123,7 +140,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.is_ascii() || text.len() % 2 != 0 {
         return None;
     }
     (0..text.len())
@@ -221,6 +238,8 @@ mod tests {
         assert_eq!(hex, "00010f107f80ff");
         assert_eq!(hex_decode(&hex).unwrap(), bytes);
         assert!(hex_decode("abc").is_none());
+        assert!(hex_decode("中a").is_none());
+        assert!(parse_config(r#"{"protectedPassword":"中a"}"#).is_err());
     }
 
     #[test]
@@ -299,5 +318,59 @@ mod tests {
                 .to_connection_config()
                 .is_none()
         );
+    }
+
+    fn persisted(host: &str, protected: &str) -> IomConfig {
+        IomConfig {
+            host: host.to_string(),
+            port: 8591,
+            user: "user".to_string(),
+            protected_password: Some(protected.to_string()),
+            slow_disk_accel: true,
+            fast_ods_staging: false,
+        }
+    }
+
+    #[test]
+    fn persistence_keeps_encrypted_password_backup_and_recovers_without_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iom.json");
+        let backup = crate::projects::backup_path(&path);
+        save_to_path(&path, &persisted("h1", "aabbcc")).unwrap();
+        assert!(!backup.exists());
+        save_to_path(&path, &persisted("h2", "ddeeff")).unwrap();
+        assert_eq!(load_from_path(&backup).unwrap().host, "h1");
+        assert_eq!(load_from_path(&backup).unwrap().protected_password.as_deref(), Some("aabbcc"));
+
+        // 损坏主文件不能被写入备份。
+        std::fs::write(&path, "{broken").unwrap();
+        save_to_path(&path, &persisted("h3", "112233")).unwrap();
+        let backup_cfg = load_from_path(&backup).unwrap();
+        assert_eq!(backup_cfg.host, "h1");
+        assert_eq!(backup_cfg.protected_password.as_deref(), Some("aabbcc"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"password\""));
+        assert!(text.contains("\"protectedPassword\""));
+
+        // 读取损坏主文件时从备份恢复，原文件保持不变。
+        std::fs::write(&path, "{broken").unwrap();
+        let recovered = load_from_path(&path).unwrap();
+        assert_eq!(recovered.host, "h1");
+        assert_eq!(recovered.protected_password.as_deref(), Some("aabbcc"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+
+        // 旧文件中的明文 password 字段不会被合并保留，也不能污染备份。
+        std::fs::write(
+            &path,
+            r#"{"host":"legacy","port":8591,"user":"u","password":"plaintext-secret","protectedPassword":"aabbcc"}"#,
+        )
+        .unwrap();
+        save_to_path(&path, &persisted("h2", "ddeeff")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("plaintext-secret"));
+        assert!(!text.contains("\"password\""));
+        let backup_cfg = load_from_path(&backup).unwrap();
+        assert_eq!(backup_cfg.host, "h1");
+        assert_eq!(backup_cfg.protected_password.as_deref(), Some("aabbcc"));
     }
 }

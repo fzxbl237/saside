@@ -2,10 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::projects::{data_dir, normalize_path, now_unix, path_key, resolve_path};
+use crate::projects::{
+    data_dir, load_json_with_backup, normalize_path, now_unix, path_key, resolve_path,
+    with_file_lock, write_text_with_backup,
+};
 
 pub const MAX_STORED_WORKSPACES: usize = 50;
 
@@ -144,16 +146,12 @@ pub fn expanded_paths_for(root: &Path, rels: &[String]) -> HashSet<PathBuf> {
     out
 }
 
+fn parse_state(text: &str) -> Result<ExplorerState, String> {
+    serde_json::from_str(text).map_err(|e| format!("explorer.json 格式错误: {e}"))
+}
+
 pub fn load_from(path: &Path) -> Result<ExplorerState, String> {
-    if !path.exists() {
-        return Ok(ExplorerState::default());
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
-    if text.trim().is_empty() {
-        return Ok(ExplorerState::default());
-    }
-    serde_json::from_str(&text).map_err(|e| format!("explorer.json 格式错误: {e}"))
+    Ok(load_json_with_backup(path, "explorer.json", parse_state)?.unwrap_or_default())
 }
 
 /// 读取最新磁盘状态后仅更新当前工作区并原子写回，避免多窗口相互覆盖其他工作区记录。
@@ -163,17 +161,16 @@ pub fn save_workspace(
     collapsed: bool,
     expanded_dirs: Vec<String>,
 ) -> Result<ExplorerState, String> {
-    let mut state = load_from(path).unwrap_or_default();
-    state.record_workspace(root, collapsed, expanded_dirs);
-    let parent = path.parent().ok_or("状态目录不可用")?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
-    let text = serde_json::to_string_pretty(&state).map_err(|e| format!("序列化失败: {e}"))?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    file.write_all(b"\n").map_err(|e| e.to_string())?;
-    file.persist(path)
-        .map_err(|e| format!("写入 explorer.json 失败: {e}"))?;
-    Ok(state)
+    with_file_lock(path, || {
+        let mut state = load_from(path)?;
+        state.record_workspace(root, collapsed, expanded_dirs);
+        let mut text =
+            serde_json::to_string_pretty(&state).map_err(|e| format!("序列化失败: {e}"))?;
+        text.push('\n');
+        let validate = |text: &str| -> Result<(), String> { parse_state(text).map(|_| ()) };
+        write_text_with_backup(path, &text, "explorer.json", &validate)?;
+        Ok(state)
+    })
 }
 
 #[cfg(test)]
@@ -252,6 +249,55 @@ mod tests {
         assert!(state.workspace_for(&newest).is_some());
         assert!(state.workspace_for(Path::new(r"C:\ws\p00")).is_none());
         assert!(state.workspace_for(Path::new(r"C:\ws\p01")).is_some());
+    }
+
+    #[test]
+    fn corrupt_main_recovers_from_backup_and_save_keeps_good_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state").join("explorer.json");
+        let backup_path = crate::projects::backup_path(&state_path);
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        let ws3 = dir.path().join("ws3");
+        fs_create(&ws1);
+        fs_create(&ws2);
+        fs_create(&ws3);
+
+        save_workspace(&state_path, &ws1, false, vec!["a".into()]).unwrap();
+        save_workspace(&state_path, &ws2, true, vec!["b".into()]).unwrap();
+        let backup_state = load_from(&backup_path).unwrap();
+        assert!(backup_state.workspace_for(&ws1).is_some());
+        assert!(backup_state.workspace_for(&ws2).is_none());
+
+        // 主文件损坏：从备份加载，但不修改原文件。
+        std::fs::write(&state_path, "{broken").unwrap();
+        let recovered = load_from(&state_path).unwrap();
+        assert!(recovered.workspace_for(&ws1).is_some());
+        assert!(recovered.workspace_for(&ws2).is_none());
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), "{broken");
+
+        // 损坏主文件存在时保存：保留好备份，不被坏内容覆盖，新主文件可正常加载。
+        save_workspace(&state_path, &ws3, false, vec!["c".into()]).unwrap();
+        let backup_text = std::fs::read_to_string(&backup_path).unwrap();
+        let backup_after: ExplorerState = serde_json::from_str(&backup_text).unwrap();
+        assert!(backup_after.workspace_for(&ws1).is_some());
+        assert!(backup_after.workspace_for(&ws3).is_none());
+        let main_state = load_from(&state_path).unwrap();
+        assert!(main_state.workspace_for(&ws1).is_some());
+        assert!(main_state.workspace_for(&ws3).is_some());
+        assert!(main_state.workspace_for(&ws2).is_none());
+    }
+
+    #[test]
+    fn autosave_never_overwrites_two_broken_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("explorer.json");
+        let backup = crate::projects::backup_path(&path);
+        std::fs::write(&path, "{broken").unwrap();
+        std::fs::write(&backup, "{old").unwrap();
+        assert!(save_workspace(&path, dir.path(), false, Vec::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{old");
     }
 
     fn fs_create(path: &Path) {

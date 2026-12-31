@@ -20,10 +20,70 @@ pub fn sas_highlighter_factory() -> InputHighlighterFactory {
     })
 }
 
+type Token = (Range<usize>, &'static str);
+const LEX_BLOCK: usize = 8 * 1024;
+
+#[derive(Default)]
+struct HighlightCache {
+    // 只在词法器确认的语句结束处重启，不能把字符串或注释中的分号当作边界。
+    restarts: Vec<usize>,
+    covered: Range<usize>,
+    tokens: Vec<Token>,
+}
+
+impl HighlightCache {
+    fn invalidate(&mut self, start: usize) {
+        self.restarts.truncate(self.restarts.partition_point(|&p| p <= start));
+        self.covered = 0..0;
+        self.tokens.clear();
+    }
+
+    fn visible(&mut self, text: &Rope, range: &Range<usize>) -> &[Token] {
+        let end = range.end.min(text.len());
+        if range.start >= end { return &[]; }
+        if range.start < self.covered.start || end > self.covered.end {
+            let n = self.restarts.partition_point(|&p| p <= range.start);
+            let mut start = if n == 0 { 0 } else { self.restarts[n - 1] };
+            self.tokens.clear();
+            self.covered = start..start;
+            while start < end {
+                // 若试读窗口在多行语句内结束，扩大窗口，绝不把临时 EOF 当作语句结束。
+                let mut size = LEX_BLOCK * 2;
+                let (tokens, next) = loop {
+                    let limit = text.floor_char_boundary((start + size).min(text.len()));
+                    let source = text.slice(start..limit).to_string();
+                    let (tokens, boundary) = lex_block(&source, LEX_BLOCK);
+                    if let Some(offset) = boundary {
+                        let next = start + offset;
+                        if self.restarts.last().is_none_or(|&last| next > last) {
+                            self.restarts.push(next);
+                        }
+                        break (tokens, next);
+                    }
+                    if limit == text.len() { break (tokens, limit); }
+                    size *= 2;
+                };
+                if next > range.start {
+                    self.tokens.extend(tokens.into_iter().map(|(r, kind)| {
+                        (start + r.start..start + r.end, kind)
+                    }));
+                } else {
+                    self.covered.start = next;
+                }
+                start = next;
+            }
+            self.covered.end = start;
+        }
+        let first = self.tokens.partition_point(|(r, _)| r.end <= range.start);
+        let count = self.tokens[first..].partition_point(|(r, _)| r.start < end);
+        &self.tokens[first..first + count]
+    }
+}
+
 #[derive(Default)]
 pub struct SasHighlighter {
-    highlights: RefCell<Vec<(Range<usize>, &'static str)>>,
-    folds: RefCell<Vec<FoldRange>>,
+    text: Rope,
+    cache: RefCell<HighlightCache>,
 }
 
 impl InputHighlighter for SasHighlighter {
@@ -33,14 +93,28 @@ impl InputHighlighter for SasHighlighter {
 
     fn update(
         &mut self,
-        _edit: Option<InputEdit>,
+        edit: Option<InputEdit>,
         text: &Rope,
         _folding: bool,
         _window: &mut Window,
         _cx: &mut Context<EditorState>,
     ) {
-        let source = text.to_string();
-        *self.highlights.borrow_mut() = lex_sas(&source);
+        self.cache.get_mut().invalidate(edit.map_or(0, |e| e.start_byte));
+        self.text = text.clone();
+    }
+
+    fn update_batch(
+        &mut self,
+        edits: &[(InputEdit, Rope)],
+        _folding: bool,
+        _window: &mut Window,
+        _cx: &mut Context<EditorState>,
+    ) {
+        if let Some((_, text)) = edits.last() {
+            let first = edits.iter().map(|(e, _)| e.start_byte).min().unwrap_or(0);
+            self.cache.get_mut().invalidate(first);
+            self.text = text.clone();
+        }
     }
 
     fn styles(
@@ -48,16 +122,10 @@ impl InputHighlighter for SasHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let highlights = self.highlights.borrow();
+        let mut cache = self.cache.borrow_mut();
         let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         let mut pos = range.start;
-        for (r, name) in highlights.iter() {
-            if r.end <= range.start {
-                continue;
-            }
-            if r.start >= range.end {
-                break;
-            }
+        for (r, name) in cache.visible(&self.text, range) {
             let start = r.start.max(range.start);
             let end = r.end.min(range.end);
             if start >= end {
@@ -77,7 +145,7 @@ impl InputHighlighter for SasHighlighter {
     }
 
     fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
-        self.folds.borrow().clone()
+        Vec::new()
     }
 }
 
@@ -126,7 +194,27 @@ enum NameCtx {
     DataName,
 }
 
-fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
+#[cfg(test)]
+fn lex_sas(text: &str) -> Vec<Token> {
+    lex_block(text, usize::MAX).0
+}
+
+// 只在语句开头识别内联数据；未遇到终止行时不能在数据内按分号重启。
+pub(crate) fn inline_data(text: &str, word_end: usize, word: &str) -> Option<(Range<usize>, bool)> {
+    let term = crate::macro_nav::datalines_terminator(word)?;
+    let tail = text[word_end..].trim_start().strip_prefix(';')?;
+    let start = text.len() - tail.len();
+    let mut end = start;
+    for line in tail.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_start().starts_with(term) {
+            return Some((start..end, true));
+        }
+    }
+    Some((start..end, false))
+}
+
+fn lex_block(text: &str, min_end: usize) -> (Vec<Token>, Option<usize>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out: Vec<(Range<usize>, &'static str)> = Vec::new();
@@ -195,6 +283,7 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
             } else {
                 out.push((start..i, "comment"));
             }
+            if i >= min_end && bytes[i - 1] == b';' { return (out, Some(i)); }
             prev_sig = b';';
             name_ctx = NameCtx::None;
             continue;
@@ -291,6 +380,13 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
             let raw = &text[start..i];
             let word = raw.to_ascii_lowercase();
             let lower = word.as_str();
+            if prev_sig == b';' && let Some((data, _)) = inline_data(text, i, lower) {
+                out.push((start..i, "keyword"));
+                i = data.end;
+                if !data.is_empty() { out.push((data, "string")); }
+                name_ctx = NameCtx::None;
+                continue;
+            }
             if KEYWORDS.contains(&lower) {
                 out.push((start..i, "keyword"));
                 name_ctx = if lower == "proc" {
@@ -326,6 +422,7 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
         // 运算符与标点
         match b {
             b';' => {
+                if i + 1 >= min_end { return (out, Some(i + 1)); }
                 name_ctx = NameCtx::None;
                 prev_sig = b';';
             }
@@ -340,7 +437,7 @@ fn lex_sas(text: &str) -> Vec<(Range<usize>, &'static str)> {
         }
         i += 1;
     }
-    out
+    (out, None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -425,6 +522,20 @@ pub fn comment_ranges(text: &str) -> Vec<Range<usize>> {
             prev_sig = quote;
             continue;
         }
+        // 内联数据中的引号和注释符号不影响后续 SAS 代码的注释范围。
+        if prev_sig == b';' && matches!(b.to_ascii_lowercase(), b'd' | b'c' | b'l' | b'p') {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if let Some((data, _)) = inline_data(text, i, &text[start..i].to_ascii_lowercase()) {
+                i = data.end;
+                continue;
+            }
+            prev_sig = b;
+            continue;
+        }
         prev_sig = b;
         i += 1;
     }
@@ -449,6 +560,142 @@ fn selected_line_bounds(text: &str, selection: Range<usize>) -> (usize, usize) {
         line_end
     };
     (block_start, block_end)
+}
+
+fn is_bracket_byte(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}')
+}
+
+/// 在 SAS 代码中查找与当前选区或光标相邻的配对括号（支持 `()`、`[]`、`{}`）。
+/// 跳过 `/* ... */`、`* ... ;`、`%* ... ;` 注释，单双引号字符串（含 `''`/`""` 转义）及内联数据块。
+pub fn find_matching_bracket(
+    text: &str,
+    selection: Range<usize>,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let start = selection.start.min(selection.end);
+    let end = selection.start.max(selection.end);
+    if end > len || end - start > 1 {
+        return None;
+    }
+
+    let (cand0, cand1) = if end - start == 1 {
+        if !is_bracket_byte(bytes[start]) {
+            return None;
+        }
+        (Some(start), None)
+    } else {
+        let right = (start < len && is_bracket_byte(bytes[start])).then_some(start);
+        let left = (start > 0 && is_bracket_byte(bytes[start - 1])).then_some(start - 1);
+        match (right, left) {
+            (Some(r), Some(l)) => (Some(r), Some(l)),
+            (Some(r), None) => (Some(r), None),
+            (None, Some(l)) => (Some(l), None),
+            (None, None) => return None,
+        }
+    };
+
+    let mut parens = Vec::new();
+    let mut brackets = Vec::new();
+    let mut braces = Vec::new();
+    let mut match0: Option<(Range<usize>, Range<usize>)> = None;
+    let mut match1: Option<(Range<usize>, Range<usize>)> = None;
+
+    let mut i = 0;
+    let mut prev_sig = b';';
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            let ch = text[i..].chars().next().unwrap_or('\u{FFFD}');
+            if ch != '\u{feff}' && !ch.is_whitespace() {
+                prev_sig = b;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            continue;
+        }
+        let macro_comment = b == b'%' && bytes.get(i + 1) == Some(&b'*');
+        if macro_comment || (b == b'*' && prev_sig == b';') {
+            while i < len && bytes[i] != b';' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_sig = quote;
+            continue;
+        }
+        if prev_sig == b';' && matches!(b.to_ascii_lowercase(), b'd' | b'c' | b'l' | b'p') {
+            let word_start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if let Some((data, _)) = inline_data(text, i, &text[word_start..i].to_ascii_lowercase()) {
+                i = data.end;
+                continue;
+            }
+            prev_sig = b;
+            continue;
+        }
+
+        match b {
+            b'(' => parens.push(i),
+            b'[' => brackets.push(i),
+            b'{' => braces.push(i),
+            b')' | b']' | b'}' => {
+                let open_pos = match b {
+                    b')' => parens.pop(),
+                    b']' => brackets.pop(),
+                    b'}' => braces.pop(),
+                    _ => None,
+                };
+                if let Some(open) = open_pos {
+                    let pair = (open..open + 1, i..i + 1);
+                    if cand0 == Some(open) || cand0 == Some(i) {
+                        match0 = Some(pair.clone());
+                    }
+                    if cand1 == Some(open) || cand1 == Some(i) {
+                        match1 = Some(pair);
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev_sig = b;
+        i += 1;
+    }
+
+    match0.or(match1)
 }
 
 struct LineSlice<'a> {
@@ -877,6 +1124,68 @@ mod tests {
     }
 
     #[test]
+    fn visible_blocks_match_full_scan_across_multiline_tokens() {
+        let text = format!("\u{feff}data 中文;\r\n/* {} */\r\n** @CheckNotEmpty(ds=work.a);\r\n\
+            %* 说明; * 中文; x='{}'';仍在字符串中';\r\n\
+            datalines4;\n{};;;;\r\nrun;\nproc means;\n/* {}@CheckNotEmpty(ds=work.b) */\nquit;\n{}",
+            "前缀;\r\n".repeat(3200), "中文;\n".repeat(4600), "' %not_code;\r\n".repeat(2000),
+            " ".repeat(20000), "没有分号".repeat(2300));
+        let rope = Rope::from(text.as_str());
+        let full = lex_sas(&text);
+        assert!(full.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start));
+        assert!(!full.iter().any(|(r, _)| &text[r.clone()] == "%not_code"));
+        let mut cache = HighlightCache::default();
+        for start in (0..text.len()).step_by(3127).chain([text.len() - 17, 50, 8191, 0]) {
+            let range = start..start + 9765;
+            let expected: Vec<_> = full.iter().filter(|(r, _)| r.end > start && r.start < range.end).cloned().collect();
+            assert_eq!(cache.visible(&rope, &range), expected);
+        }
+        assert!(cache.visible(&rope, &(text.len()..text.len() + 5)).is_empty());
+    }
+
+    #[test]
+    fn visible_blocks_only_retain_viewport_and_reuse_prefix_after_tail_edit() {
+        let mut text = "data work.a; x='中文'; run;\r\n".repeat(40000);
+        let mut cache = HighlightCache::default();
+        let rope = Rope::from(text.as_str());
+        assert!(!cache.visible(&rope, &(0..100)).is_empty());
+        assert!(cache.covered.end <= 2 * LEX_BLOCK);
+        let end = text.len();
+        cache.visible(&rope, &(end - 20..end));
+        let count = cache.restarts.len();
+        assert!(count > 100);
+        cache.invalidate(end);
+        assert_eq!(cache.restarts.len(), count);
+        text.push_str("%tail_macro;");
+        let rope = Rope::from(text.as_str());
+        assert_eq!(cache.visible(&rope, &(end..text.len())), &[(end..end + 11, "function")]);
+        assert!(cache.covered.start >= end - 2 * LEX_BLOCK);
+        cache.invalidate(0);
+        assert!(cache.restarts.is_empty());
+        text.insert_str(0, "/*");
+        let rope = Rope::from(text.as_str());
+        assert_eq!(cache.visible(&rope, &(end..text.len())), &[(0..text.len(), "comment")]);
+        cache.invalidate(0);
+        assert!(cache.visible(&Rope::from(""), &(0..10)).is_empty());
+    }
+
+    #[test]
+    fn comment_ranges_ignore_inline_data_until_the_right_terminator() {
+        for name in ["DataLines", "CARDS", "lines", "parmcards", "datalines4", "Cards4", "LINES4", "parmcards4"] {
+            let four = name.ends_with('4');
+            let term = if four { ";;;;" } else { ";" };
+            let extra = if four { ";\r\n;;;\r\n/* 仍在数据内 */\r\n" } else { "" };
+            let data = format!("\u{feff}data x;\r\n{name} ;\r\n{extra}中文 /* 假 */ %* 假;\r\n'未闭合 \" /*\r\n");
+            assert!(comment_ranges(&data).is_empty(), "{name}");
+            let text = format!("{data}  {term}\r\n* 真实; run; /* 中文 */ %* 宏;");
+            let comments: Vec<_> = comment_ranges(&text).into_iter().map(|r| &text[r]).collect();
+            assert_eq!(comments, ["* 真实;", "/* 中文 */", "%* 宏;"], "{name}");
+        }
+        let ordinary = "set cards; datalines_var=2; /* 注释 */";
+        assert_eq!(comment_ranges(ordinary), [ordinary.find('/').unwrap()..ordinary.len()]);
+    }
+
+    #[test]
     fn highlights_comment_annotations() {
         for src in [
             "** @CheckRowNumberConsistency(ds=work.a, with=raw.dm);",
@@ -1001,6 +1310,112 @@ mod tests {
         let bom_blk = "\u{feff}/*\r\nline1\r\nline2\r\n*/\r\n";
         let ub_blk = uncomment_lines(bom_blk, 8..8).unwrap();
         assert_eq!(apply_edit(bom_blk, &ub_blk), "\u{feff}line1\r\nline2\r\n");
+    }
+
+    #[test]
+    fn find_matching_bracket_handles_nested_and_selection_modes() {
+        let code = "x = coalesce(strip(put(a, best.)), 'N/A');";
+        let outer_open = code.find('(').unwrap();
+        let outer_close = code.rfind(')').unwrap();
+        let strip_open = code.find("(put").unwrap();
+        let strip_close = code.find("))").unwrap() + 1;
+        let inner_open = code.find("(a").unwrap();
+        let inner_close = code.find(".)").unwrap() + 1;
+
+        // 选中单个左/右括号
+        assert_eq!(
+            find_matching_bracket(code, outer_open..outer_open + 1),
+            Some((outer_open..outer_open + 1, outer_close..outer_close + 1))
+        );
+        assert_eq!(
+            find_matching_bracket(code, outer_close..outer_close + 1),
+            Some((outer_open..outer_open + 1, outer_close..outer_close + 1))
+        );
+
+        // 光标紧邻左括号前 / 右括号后
+        assert_eq!(
+            find_matching_bracket(code, inner_open..inner_open),
+            Some((inner_open..inner_open + 1, inner_close..inner_close + 1))
+        );
+        assert_eq!(
+            find_matching_bracket(code, outer_close + 1..outer_close + 1),
+            Some((outer_open..outer_open + 1, outer_close..outer_close + 1))
+        );
+        // 连续右括号 `))` 之间优先匹配光标右侧括号
+        assert_eq!(
+            find_matching_bracket(code, inner_close + 1..inner_close + 1),
+            Some((strip_open..strip_open + 1, strip_close..strip_close + 1))
+        );
+        assert_eq!(
+            find_matching_bracket(code, inner_close..inner_close),
+            Some((inner_open..inner_open + 1, inner_close..inner_close + 1))
+        );
+
+        // 支持 [] 与 {}
+        let arr = "array x{3} a1-a3; y = x[1];";
+        let brace_open = arr.find('{').unwrap();
+        let brace_close = arr.find('}').unwrap();
+        let sq_open = arr.find('[').unwrap();
+        let sq_close = arr.find(']').unwrap();
+        assert_eq!(
+            find_matching_bracket(arr, brace_open..brace_open + 1),
+            Some((brace_open..brace_open + 1, brace_close..brace_close + 1))
+        );
+        assert_eq!(
+            find_matching_bracket(arr, sq_close..sq_close + 1),
+            Some((sq_open..sq_open + 1, sq_close..sq_close + 1))
+        );
+
+        // 多字符选区不高亮
+        assert_eq!(find_matching_bracket(code, outer_open - 2..outer_open + 1), None);
+
+        // 未配对括号返回 None
+        assert_eq!(find_matching_bracket("x = (a + b;", 4..5), None);
+        assert_eq!(find_matching_bracket("x = a + b);", 9..10), None);
+    }
+
+    #[test]
+    fn find_matching_bracket_ignores_sas_comments_strings_and_datalines() {
+        let code = concat!(
+            "/* ( */\n",
+            "* ( ;\n",
+            "%* ( ;\n",
+            "data t;\n",
+            "  y = coalesce('a''(b', \"foo(bar)\");\n",
+            "  cards;\n",
+            "(\n",
+            ";\n",
+            "run;\n",
+        );
+        let real_open = code.find("('a").unwrap();
+        let real_close = code.find("\");").unwrap() + 1;
+        assert_eq!(
+            find_matching_bracket(code, real_open..real_open + 1),
+            Some((real_open..real_open + 1, real_close..real_close + 1))
+        );
+        assert_eq!(
+            find_matching_bracket(code, real_close..real_close + 1),
+            Some((real_open..real_open + 1, real_close..real_close + 1))
+        );
+
+        // 光标/选区在注释、字符串或 cards 数据块中的括号上时返回 None
+        for needle in ["/* (", "* (", "%* (", "a''(", "foo(", "\n(\n"] {
+            let paren_pos = code.find(needle).unwrap() + needle.find('(').unwrap();
+            assert_eq!(
+                find_matching_bracket(code, paren_pos..paren_pos + 1),
+                None,
+                "unexpected match for {needle:?}"
+            );
+        }
+
+        // 外层括号包裹含不平衡括号的注释/字符串时仍正确配对
+        let wrapped = "x = f(/* ) */ ')', \"(\");";
+        let w_open = wrapped.find('(').unwrap();
+        let w_close = wrapped.rfind(')').unwrap();
+        assert_eq!(
+            find_matching_bracket(wrapped, w_open..w_open + 1),
+            Some((w_open..w_open + 1, w_close..w_close + 1))
+        );
     }
 }
 

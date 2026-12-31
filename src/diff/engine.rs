@@ -1,8 +1,11 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::sas_format::SasFormat;
 
@@ -89,6 +92,7 @@ pub struct Dataset {
     pub formatted_columns: Vec<Option<Vec<Box<str>>>>,
     pub columns: Vec<Vec<Cell>>,
     pub rows: usize,
+    pub truncated: bool,
 }
 
 impl Dataset {
@@ -242,6 +246,1211 @@ pub fn cells_equal(left: &Cell, right: &Cell, tolerance: f64) -> bool {
         }
         _ => left == right,
     }
+}
+
+const FULL_PAGE_SIZE: usize = 10;
+const FULL_CANCELLED: &str = "比较已取消";
+const FULL_CORRUPT: &str = "差异临时文件内容损坏";
+const FULL_KIND_CHANGED: u8 = 0;
+const FULL_KIND_LEFT_ROW_CELL: u8 = 1;
+const FULL_KIND_RIGHT_ROW_CELL: u8 = 2;
+const FULL_KIND_LEFT_COLUMN_CELL: u8 = 3;
+const FULL_KIND_RIGHT_COLUMN_CELL: u8 = 4;
+const FULL_KIND_LEFT_ROW: u8 = 5;
+const FULL_KIND_RIGHT_ROW: u8 = 6;
+const FULL_KIND_LEFT_COLUMN: u8 = 7;
+const FULL_KIND_RIGHT_COLUMN: u8 = 8;
+
+pub(crate) struct FullOptions {
+    pub hidden: HashSet<String>,
+    // 仅当前视图持有强引用；无需等 SAS 命令队列处理取消。
+    pub active: std::sync::Weak<()>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FullReport {
+    store: Arc<Mutex<FullReportStore>>,
+    page_count: usize,
+    summary: String,
+    pub(crate) columns: Arc<[(String, bool)]>, // 列名、是否两表共有（包括隐藏列）
+}
+
+#[derive(Debug)]
+struct FullReportStore {
+    data: File,
+    offsets: File,
+}
+
+impl FullReport {
+    pub(crate) fn for_request(mut self, req: &CompareRequest) -> Self {
+        self.summary.insert_str(0, &format!("全量 QC · 左表 {} / 右表 {}\n", req.base_label(), req.comp_label()));
+        self
+    }
+
+    pub fn summary(&self) -> String {
+        self.summary.clone()
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    pub fn page(&self, index: usize) -> Result<Vec<String>, String> {
+        if index >= self.page_count {
+            return Err(format!(
+                "页码超出范围：{index}（共 {} 页，页码从 0 开始）",
+                self.page_count
+            ));
+        }
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| "差异存储锁不可用".to_string())?;
+        read_full_page_lines(&mut store, self.page_count, index)
+    }
+
+    pub fn export(&self, path: &std::path::Path) -> Result<(), String> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| "差异存储锁不可用".to_string())?;
+        let exists = || format!("导出失败：目标文件已存在，不覆盖：{}", path.display());
+        if path.exists() { return Err(exists()); }
+        // 只发布完整报告；导出期间同名文件被创建时也不能覆盖。
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)
+            .map_err(|e| format!("导出失败：无法创建临时文件: {e}"))?;
+        let mut output = std::io::BufWriter::new(&mut file);
+        output
+            .write_all(self.summary.as_bytes())
+            .map_err(|error| format!("导出失败：写入摘要失败: {error}"))?;
+        output
+            .write_all("\n差异明细:\n".as_bytes())
+            .map_err(|error| format!("导出失败：写入明细标题失败: {error}"))?;
+        if self.page_count == 0 {
+            output
+                .write_all("（无差异条目，比较范围见摘要）\n".as_bytes())
+                .map_err(|error| format!("导出失败：写入差异明细失败: {error}"))?;
+        } else {
+            for index in 0..self.page_count {
+                let lines = read_full_page_lines(&mut store, self.page_count, index)
+                    .map_err(|error| format!("导出失败：{error}"))?;
+                for (offset, line) in lines.iter().enumerate() {
+                    let sequence = index * FULL_PAGE_SIZE + offset + 1;
+                    output
+                        .write_all(format!("{sequence}. {line}\n").as_bytes())
+                        .map_err(|error| format!("导出失败：写入差异明细失败: {error}"))?;
+                }
+            }
+        }
+        output
+            .flush()
+            .map_err(|error| format!("导出失败：刷新文件失败: {error}"))?;
+        drop(output);
+        file.as_file().sync_all().map_err(|e| format!("导出失败：同步文件失败: {e}"))?;
+        file.persist_noclobber(path).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists { exists() }
+            else { format!("导出失败：无法保存 {}: {e}", path.display()) }
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct FullDiffRecord {
+    kind: u8,
+    left_row: u64,
+    right_row: u64,
+    column: String,
+    left_value: Option<String>,
+    right_value: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FullDiffCounts {
+    total: usize,
+    changed: usize,
+    left_only_row: usize,
+    right_only_row: usize,
+    left_only_column: usize,
+    right_only_column: usize,
+}
+
+fn encode_full_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    buffer.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buffer.extend_from_slice(bytes);
+}
+
+fn encode_full_opt_string(buffer: &mut Vec<u8>, value: &Option<String>) {
+    match value {
+        Some(value) => {
+            buffer.push(1);
+            encode_full_bytes(buffer, value.as_bytes());
+        }
+        None => buffer.push(0),
+    }
+}
+
+fn encode_full_record(buffer: &mut Vec<u8>, record: &FullDiffRecord) {
+    buffer.clear();
+    buffer.push(record.kind);
+    buffer.extend_from_slice(&record.left_row.to_le_bytes());
+    buffer.extend_from_slice(&record.right_row.to_le_bytes());
+    encode_full_bytes(buffer, record.column.as_bytes());
+    encode_full_opt_string(buffer, &record.left_value);
+    encode_full_opt_string(buffer, &record.right_value);
+}
+
+struct FullByteCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FullByteCursor<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| FULL_CORRUPT.to_string())?;
+        if end > self.bytes.len() {
+            return Err(FULL_CORRUPT.to_string());
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let bytes = self.take(1)?;
+        Ok(bytes[0])
+    }
+
+    fn read_u64(&mut self) -> Result<u64, String> {
+        let bytes = self.take(8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(array))
+    }
+
+    fn read_string(&mut self) -> Result<String, String> {
+        let len = usize::try_from(self.read_u64()?).map_err(|_| FULL_CORRUPT.to_string())?;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map(|value| value.to_string())
+            .map_err(|_| FULL_CORRUPT.to_string())
+    }
+
+    fn read_opt_string(&mut self) -> Result<Option<String>, String> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_string()?)),
+            _ => Err(FULL_CORRUPT.to_string()),
+        }
+    }
+}
+
+fn decode_full_record(cursor: &mut FullByteCursor<'_>) -> Result<FullDiffRecord, String> {
+    let kind = cursor.read_u8()?;
+    if kind > FULL_KIND_RIGHT_COLUMN {
+        return Err(FULL_CORRUPT.to_string());
+    }
+    let left_row = cursor.read_u64()?;
+    let right_row = cursor.read_u64()?;
+    let column = cursor.read_string()?;
+    let left_value = cursor.read_opt_string()?;
+    let right_value = cursor.read_opt_string()?;
+    Ok(FullDiffRecord {
+        kind,
+        left_row,
+        right_row,
+        column,
+        left_value,
+        right_value,
+    })
+}
+
+fn read_full_page_lines(
+    store: &mut FullReportStore,
+    page_count: usize,
+    index: usize,
+) -> Result<Vec<String>, String> {
+    if index >= page_count {
+        return Err(format!(
+            "页码超出范围：{index}（共 {page_count} 页，页码从 0 开始）"
+        ));
+    }
+    let offset_pos = (index as u64)
+        .checked_mul(8)
+        .ok_or_else(|| "差异分页偏移定位失败".to_string())?;
+    let mut raw = [0u8; 16];
+    store
+        .offsets
+        .seek(SeekFrom::Start(offset_pos))
+        .map_err(|error| format!("读取差异分页偏移失败: {error}"))?;
+    store
+        .offsets
+        .read_exact(&mut raw)
+        .map_err(|error| format!("读取差异分页偏移失败: {error}"))?;
+    let mut start_bytes = [0u8; 8];
+    start_bytes.copy_from_slice(&raw[..8]);
+    let mut end_bytes = [0u8; 8];
+    end_bytes.copy_from_slice(&raw[8..]);
+    let start = u64::from_le_bytes(start_bytes);
+    let end = u64::from_le_bytes(end_bytes);
+    if end < start {
+        return Err(FULL_CORRUPT.to_string());
+    }
+    let len = usize::try_from(end - start).map_err(|_| FULL_CORRUPT.to_string())?;
+    let mut bytes = vec![0u8; len];
+    store
+        .data
+        .seek(SeekFrom::Start(start))
+        .map_err(|error| format!("读取差异临时文件失败: {error}"))?;
+    store
+        .data
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("读取差异临时文件失败: {error}"))?;
+    let mut output = Vec::new();
+    let mut cursor = FullByteCursor {
+        bytes: &bytes,
+        pos: 0,
+    };
+    while cursor.pos < cursor.bytes.len() {
+        let record = decode_full_record(&mut cursor)?;
+        output.push(format_full_record(&record));
+    }
+    Ok(output)
+}
+
+fn format_full_record(record: &FullDiffRecord) -> String {
+    let left_value = record.left_value.as_deref().unwrap_or("（无）");
+    let right_value = record.right_value.as_deref().unwrap_or("（无）");
+    match record.kind {
+        FULL_KIND_CHANGED => format!(
+            "变更 | 左行 {} | 右行 {} | 列 {} | 左值 {} | 右值 {}",
+            record.left_row, record.right_row, record.column, left_value, right_value
+        ),
+        FULL_KIND_LEFT_ROW_CELL => format!(
+            "仅左表行 | 左行 {} | 列 {} | 左值 {} | 右值 {}",
+            record.left_row, record.column, left_value, right_value
+        ),
+        FULL_KIND_RIGHT_ROW_CELL => format!(
+            "仅右表行 | 右行 {} | 列 {} | 左值 {} | 右值 {}",
+            record.right_row, record.column, left_value, right_value
+        ),
+        FULL_KIND_LEFT_COLUMN_CELL => format!(
+            "仅左表列 | 左行 {} | 右行 {} | 列 {} | 左值 {} | 右值 {}",
+            record.left_row, record.right_row, record.column, left_value, right_value
+        ),
+        FULL_KIND_RIGHT_COLUMN_CELL => format!(
+            "仅右表列 | 左行 {} | 右行 {} | 列 {} | 左值 {} | 右值 {}",
+            record.left_row, record.right_row, record.column, left_value, right_value
+        ),
+        FULL_KIND_LEFT_ROW => format!("仅左表行 | 左行 {} | 无可见列值", record.left_row),
+        FULL_KIND_RIGHT_ROW => format!("仅右表行 | 右行 {} | 无可见列值", record.right_row),
+        FULL_KIND_LEFT_COLUMN => format!("仅左表列 | 列 {} | 左表无数据行", record.column),
+        FULL_KIND_RIGHT_COLUMN => format!("仅右表列 | 列 {} | 右表无数据行", record.column),
+        _ => "未知差异类型".to_string(),
+    }
+}
+
+struct FullReportWriter {
+    data: std::io::BufWriter<File>,
+    offsets: std::io::BufWriter<File>,
+    data_len: u64,
+    total: usize,
+    page_count: usize,
+    counts: FullDiffCounts,
+    buffer: Vec<u8>,
+}
+
+impl FullReportWriter {
+    fn new() -> Result<Self, String> {
+        let data = tempfile::tempfile().map_err(|e| format!("创建差异临时文件失败: {e}"))?;
+        let offsets = tempfile::tempfile().map_err(|e| format!("创建分页偏移临时文件失败: {e}"))?;
+        Ok(Self {
+            data: std::io::BufWriter::with_capacity(128 * 1024, data),
+            offsets: std::io::BufWriter::new(offsets),
+            data_len: 0,
+            total: 0,
+            page_count: 0,
+            counts: FullDiffCounts::default(),
+            buffer: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, record: FullDiffRecord) -> Result<(), String> {
+        if self.total % FULL_PAGE_SIZE == 0 {
+            self.offsets
+                .write_all(&self.data_len.to_le_bytes())
+                .map_err(|e| format!("写入差异分页偏移失败: {e}"))?;
+            self.page_count += 1;
+        }
+        encode_full_record(&mut self.buffer, &record);
+        self.data
+            .write_all(&self.buffer)
+            .map_err(|e| format!("写入差异临时文件失败: {e}"))?;
+        self.data_len += self.buffer.len() as u64;
+        self.total += 1;
+        self.counts.total += 1;
+        match record.kind {
+            FULL_KIND_CHANGED => self.counts.changed += 1,
+            FULL_KIND_LEFT_ROW_CELL | FULL_KIND_LEFT_ROW => self.counts.left_only_row += 1,
+            FULL_KIND_RIGHT_ROW_CELL | FULL_KIND_RIGHT_ROW => self.counts.right_only_row += 1,
+            FULL_KIND_LEFT_COLUMN_CELL | FULL_KIND_LEFT_COLUMN => {
+                self.counts.left_only_column += 1
+            }
+            FULL_KIND_RIGHT_COLUMN_CELL | FULL_KIND_RIGHT_COLUMN => {
+                self.counts.right_only_column += 1
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(File, File, usize, FullDiffCounts), String> {
+        self.offsets
+            .write_all(&self.data_len.to_le_bytes())
+            .map_err(|e| format!("写入差异分页偏移失败: {e}"))?;
+        self.data
+            .flush()
+            .map_err(|e| format!("刷新差异临时文件失败: {e}"))?;
+        self.offsets
+            .flush()
+            .map_err(|e| format!("刷新分页偏移临时文件失败: {e}"))?;
+        let Self {
+            data,
+            offsets,
+            page_count,
+            counts,
+            ..
+        } = self;
+        Ok((data.into_parts().0, offsets.into_parts().0, page_count, counts))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FullColumnInfo {
+    name: String,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum FullSide {
+    Left,
+    Right,
+}
+
+impl FullSide {
+    fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Left => "左表",
+            Self::Right => "右表",
+        }
+    }
+}
+
+struct FullIndexedRow {
+    cells: Vec<Cell>,
+    row_no: u64,
+}
+
+struct FullKeyedRow {
+    row: FullIndexedRow,
+    key: Vec<Cell>,
+}
+
+fn full_push_record(
+    writer: &mut FullReportWriter,
+    kind: u8,
+    left_row: u64,
+    right_row: u64,
+    column: &str,
+    left: Option<&Cell>,
+    right: Option<&Cell>,
+) -> Result<(), String> {
+    // 文本加引号并转义换行，区分 "1" 和 1、"." 和缺失值，导出时每条差异只占一行。
+    let value = |cell: &Cell| match cell {
+        Cell::Text(text) => format!("{text:?}"),
+        _ => cell.display(),
+    };
+    writer.push(FullDiffRecord {
+        kind,
+        left_row,
+        right_row,
+        column: column.to_string(),
+        left_value: left.map(value),
+        right_value: right.map(value),
+    })
+}
+
+fn full_compare_paired_rows(
+    left_row: &FullIndexedRow,
+    right_row: &FullIndexedRow,
+    common: &[(usize, usize, String)],
+    left_only: &[(usize, String)],
+    right_only: &[(usize, String)],
+    tolerance: f64,
+    writer: &mut FullReportWriter,
+) -> Result<(), String> {
+    for (left_col, right_col, column_name) in common {
+        let left_cell = &left_row.cells[*left_col];
+        let right_cell = &right_row.cells[*right_col];
+        if !cells_equal(left_cell, right_cell, tolerance) {
+            full_push_record(
+                writer,
+                FULL_KIND_CHANGED,
+                left_row.row_no,
+                right_row.row_no,
+                column_name,
+                Some(left_cell),
+                Some(right_cell),
+            )?;
+        }
+    }
+    for (left_col, column_name) in left_only {
+        let left_cell = &left_row.cells[*left_col];
+        full_push_record(
+            writer,
+            FULL_KIND_LEFT_COLUMN_CELL,
+            left_row.row_no,
+            right_row.row_no,
+            column_name,
+            Some(left_cell),
+            None,
+        )?;
+    }
+    for (right_col, column_name) in right_only {
+        let right_cell = &right_row.cells[*right_col];
+        full_push_record(
+            writer,
+            FULL_KIND_RIGHT_COLUMN_CELL,
+            left_row.row_no,
+            right_row.row_no,
+            column_name,
+            None,
+            Some(right_cell),
+        )?;
+    }
+    Ok(())
+}
+
+fn full_emit_left_only_row(
+    row: &FullIndexedRow,
+    left_visible: &[(usize, String)],
+    writer: &mut FullReportWriter,
+) -> Result<(), String> {
+    if left_visible.is_empty() {
+        full_push_record(
+            writer,
+            FULL_KIND_LEFT_ROW,
+            row.row_no,
+            0,
+            "",
+            None,
+            None,
+        )?;
+        return Ok(());
+    }
+    for (left_col, column_name) in left_visible {
+        let left_cell = &row.cells[*left_col];
+        full_push_record(
+            writer,
+            FULL_KIND_LEFT_ROW_CELL,
+            row.row_no,
+            0,
+            column_name,
+            Some(left_cell),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+fn full_emit_right_only_row(
+    row: &FullIndexedRow,
+    right_visible: &[(usize, String)],
+    writer: &mut FullReportWriter,
+) -> Result<(), String> {
+    if right_visible.is_empty() {
+        full_push_record(
+            writer,
+            FULL_KIND_RIGHT_ROW,
+            0,
+            row.row_no,
+            "",
+            None,
+            None,
+        )?;
+        return Ok(());
+    }
+    for (right_col, column_name) in right_visible {
+        let right_cell = &row.cells[*right_col];
+        full_push_record(
+            writer,
+            FULL_KIND_RIGHT_ROW_CELL,
+            0,
+            row.row_no,
+            column_name,
+            None,
+            Some(right_cell),
+        )?;
+    }
+    Ok(())
+}
+
+fn full_emit_zero_row_column_markers(
+    counts: &[usize; 2],
+    left_only: &[(usize, String)],
+    right_only: &[(usize, String)],
+    writer: &mut FullReportWriter,
+) -> Result<(), String> {
+    if counts[0] == 0 {
+        for (_, column_name) in left_only {
+            full_push_record(
+                writer,
+                FULL_KIND_LEFT_COLUMN,
+                0,
+                0,
+                column_name,
+                None,
+                None,
+            )?;
+        }
+    }
+    if counts[1] == 0 {
+        for (_, column_name) in right_only {
+            full_push_record(
+                writer,
+                FULL_KIND_RIGHT_COLUMN,
+                0,
+                0,
+                column_name,
+                None,
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn pull_full_plain<I, P>(
+    iter: &mut I,
+    side: FullSide,
+    expected_cols: usize,
+    counts: &mut [usize; 2],
+    progress: &mut P,
+) -> Result<Option<FullIndexedRow>, String>
+where
+    I: Iterator<Item = Result<Vec<Cell>, String>>,
+    P: FnMut(usize, usize) -> bool,
+{
+    let cells = match iter.next() {
+        None => return Ok(None),
+        Some(Err(message)) => {
+            return Err(format!(
+                "读取{}第 {} 行失败: {message}",
+                side.label(),
+                counts[side.index()] + 1
+            ));
+        }
+        Some(Ok(cells)) => cells,
+    };
+    counts[side.index()] += 1;
+    if !progress(counts[0], counts[1]) {
+        return Err(FULL_CANCELLED.to_string());
+    }
+    let row_no = counts[side.index()] as u64;
+    if cells.len() != expected_cols {
+        return Err(format!(
+            "{}第 {row_no} 行列数 {} 与列名数 {expected_cols} 不一致",
+            side.label(),
+            cells.len()
+        ));
+    }
+    Ok(Some(FullIndexedRow { cells, row_no }))
+}
+
+fn full_key_cell_missing(cell: &Cell) -> bool {
+    match cell {
+        Cell::Missing(_) => true,
+        Cell::Text(value) => value.trim_matches(' ').is_empty(),
+        Cell::Bytes(value) => value.is_empty(),
+        Cell::Number(_) => false,
+    }
+}
+
+fn full_cell_rank(cell: &Cell) -> u8 {
+    match cell {
+        Cell::Number(_) => 0,
+        Cell::Text(_) => 1,
+        Cell::Bytes(_) => 2,
+        Cell::Missing(_) => 3,
+    }
+}
+
+fn full_compare_cell_exact(left: &Cell, right: &Cell) -> Ordering {
+    if left == right {
+        return Ordering::Equal;
+    }
+    match (left, right) {
+        (Cell::Number(left), Cell::Number(right)) => left.total_cmp(right),
+        (Cell::Text(left), Cell::Text(right)) => left.cmp(right),
+        (Cell::Bytes(left), Cell::Bytes(right)) => left.cmp(right),
+        (Cell::Missing(left), Cell::Missing(right)) => left.cmp(right),
+        _ => full_cell_rank(left).cmp(&full_cell_rank(right)),
+    }
+}
+
+fn full_compare_keys(left: &[Cell], right: &[Cell]) -> Ordering {
+    for (left_cell, right_cell) in left.iter().zip(right.iter()) {
+        let ordering = full_compare_cell_exact(left_cell, right_cell);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+fn pull_full_keyed<I, P>(
+    iter: &mut I,
+    side: FullSide,
+    expected_cols: usize,
+    key_cols: &[usize],
+    counts: &mut [usize; 2],
+    last_key: &mut Option<Vec<Cell>>,
+    duplicate_rows: &mut usize,
+    progress: &mut P,
+) -> Result<Option<FullKeyedRow>, String>
+where
+    I: Iterator<Item = Result<Vec<Cell>, String>>,
+    P: FnMut(usize, usize) -> bool,
+{
+    let cells = match iter.next() {
+        None => return Ok(None),
+        Some(Err(message)) => {
+            return Err(format!(
+                "读取{}第 {} 行失败: {message}",
+                side.label(),
+                counts[side.index()] + 1
+            ));
+        }
+        Some(Ok(cells)) => cells,
+    };
+    counts[side.index()] += 1;
+    if !progress(counts[0], counts[1]) {
+        return Err(FULL_CANCELLED.to_string());
+    }
+    let row_no = counts[side.index()] as u64;
+    if cells.len() != expected_cols {
+        return Err(format!(
+            "{}第 {row_no} 行列数 {} 与列名数 {expected_cols} 不一致",
+            side.label(),
+            cells.len()
+        ));
+    }
+    let key: Vec<Cell> = key_cols.iter().map(|&col| cells[col].clone()).collect();
+    if key.iter().any(full_key_cell_missing) {
+        return Err(format!("{}第 {row_no} 行主键缺失", side.label()));
+    }
+    if let Some(previous) = last_key.as_ref() {
+        match full_compare_keys(previous, &key) {
+            Ordering::Greater => {
+                return Err(format!(
+                    "{}第 {row_no} 行主键乱序（两侧主键必须按升序排列）",
+                    side.label()
+                ));
+            }
+            Ordering::Equal => *duplicate_rows += 1,
+            Ordering::Less => {}
+        }
+    }
+    *last_key = Some(key.clone());
+    Ok(Some(FullKeyedRow {
+        row: FullIndexedRow { cells, row_no },
+        key,
+    }))
+}
+
+fn compare_full_unkeyed<I, J, P>(
+    left: &mut I,
+    right: &mut J,
+    left_cols: usize,
+    right_cols: usize,
+    common: &[(usize, usize, String)],
+    left_only: &[(usize, String)],
+    right_only: &[(usize, String)],
+    left_visible: &[(usize, String)],
+    right_visible: &[(usize, String)],
+    tolerance: f64,
+    counts: &mut [usize; 2],
+    progress: &mut P,
+    writer: &mut FullReportWriter,
+) -> Result<(), String>
+where
+    I: Iterator<Item = Result<Vec<Cell>, String>>,
+    J: Iterator<Item = Result<Vec<Cell>, String>>,
+    P: FnMut(usize, usize) -> bool,
+{
+    let mut left_done = false;
+    let mut right_done = false;
+    loop {
+        let left_row = if left_done {
+            None
+        } else {
+            let row = pull_full_plain(left, FullSide::Left, left_cols, counts, progress)?;
+            if row.is_none() {
+                left_done = true;
+            }
+            row
+        };
+        let right_row = if right_done {
+            None
+        } else {
+            let row = pull_full_plain(right, FullSide::Right, right_cols, counts, progress)?;
+            if row.is_none() {
+                right_done = true;
+            }
+            row
+        };
+        match (left_row, right_row) {
+            (None, None) => break,
+            (Some(left_row), Some(right_row)) => {
+                full_compare_paired_rows(
+                    &left_row,
+                    &right_row,
+                    common,
+                    left_only,
+                    right_only,
+                    tolerance,
+                    writer,
+                )?;
+            }
+            (Some(left_row), None) => {
+                full_emit_left_only_row(&left_row, left_visible, writer)?;
+            }
+            (None, Some(right_row)) => {
+                full_emit_right_only_row(&right_row, right_visible, writer)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_full_keyed<I, J, P>(
+    left: &mut I,
+    right: &mut J,
+    left_cols: usize,
+    right_cols: usize,
+    key_left: &[usize],
+    key_right: &[usize],
+    common: &[(usize, usize, String)],
+    left_only: &[(usize, String)],
+    right_only: &[(usize, String)],
+    left_visible: &[(usize, String)],
+    right_visible: &[(usize, String)],
+    tolerance: f64,
+    counts: &mut [usize; 2],
+    duplicates: &mut [usize; 2],
+    progress: &mut P,
+    writer: &mut FullReportWriter,
+) -> Result<(), String>
+where
+    I: Iterator<Item = Result<Vec<Cell>, String>>,
+    J: Iterator<Item = Result<Vec<Cell>, String>>,
+    P: FnMut(usize, usize) -> bool,
+{
+    let mut last_left_key: Option<Vec<Cell>> = None;
+    let mut last_right_key: Option<Vec<Cell>> = None;
+    let mut current_left = pull_full_keyed(
+        left,
+        FullSide::Left,
+        left_cols,
+        key_left,
+        counts,
+        &mut last_left_key,
+        &mut duplicates[0],
+        progress,
+    )?;
+    let mut current_right = pull_full_keyed(
+        right,
+        FullSide::Right,
+        right_cols,
+        key_right,
+        counts,
+        &mut last_right_key,
+        &mut duplicates[1],
+        progress,
+    )?;
+    loop {
+        let ordering = match (&current_left, &current_right) {
+            (Some(left_row), Some(right_row)) => {
+                Some(full_compare_keys(&left_row.key, &right_row.key))
+            }
+            _ => None,
+        };
+        match ordering {
+            Some(Ordering::Less) => {
+                if let Some(left_row) = current_left.take() {
+                    full_emit_left_only_row(&left_row.row, left_visible, writer)?;
+                }
+                current_left = pull_full_keyed(
+                    left,
+                    FullSide::Left,
+                    left_cols,
+                    key_left,
+                    counts,
+                    &mut last_left_key,
+                    &mut duplicates[0],
+                    progress,
+                )?;
+            }
+            Some(Ordering::Greater) => {
+                if let Some(right_row) = current_right.take() {
+                    full_emit_right_only_row(&right_row.row, right_visible, writer)?;
+                }
+                current_right = pull_full_keyed(
+                    right,
+                    FullSide::Right,
+                    right_cols,
+                    key_right,
+                    counts,
+                    &mut last_right_key,
+                    &mut duplicates[1],
+                    progress,
+                )?;
+            }
+            Some(Ordering::Equal) => {
+                let left_row = current_left.take();
+                let right_row = current_right.take();
+                if let (Some(left_row), Some(right_row)) = (left_row, right_row) {
+                    full_compare_paired_rows(
+                        &left_row.row,
+                        &right_row.row,
+                        common,
+                        left_only,
+                        right_only,
+                        tolerance,
+                        writer,
+                    )?;
+                }
+                current_left = pull_full_keyed(
+                    left,
+                    FullSide::Left,
+                    left_cols,
+                    key_left,
+                    counts,
+                    &mut last_left_key,
+                    &mut duplicates[0],
+                    progress,
+                )?;
+                current_right = pull_full_keyed(
+                    right,
+                    FullSide::Right,
+                    right_cols,
+                    key_right,
+                    counts,
+                    &mut last_right_key,
+                    &mut duplicates[1],
+                    progress,
+                )?;
+            }
+            None => break,
+        }
+    }
+    while let Some(left_row) = current_left.take() {
+        full_emit_left_only_row(&left_row.row, left_visible, writer)?;
+        current_left = pull_full_keyed(
+            left,
+            FullSide::Left,
+            left_cols,
+            key_left,
+            counts,
+            &mut last_left_key,
+            &mut duplicates[0],
+            progress,
+        )?;
+    }
+    while let Some(right_row) = current_right.take() {
+        full_emit_right_only_row(&right_row.row, right_visible, writer)?;
+        current_right = pull_full_keyed(
+            right,
+            FullSide::Right,
+            right_cols,
+            key_right,
+            counts,
+            &mut last_right_key,
+            &mut duplicates[1],
+            progress,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_full_summary(
+    left_names: &[String],
+    right_names: &[String],
+    common_names: &[String],
+    left_only_names: &[String],
+    right_only_names: &[String],
+    hidden_names: &[String],
+    key_names: &[String],
+    keyed: bool,
+    tolerance: f64,
+    left_rows: usize,
+    right_rows: usize,
+    counts: &FullDiffCounts,
+    duplicates: [usize; 2],
+) -> String {
+    let list = |items: &[String]| -> String {
+        if items.is_empty() {
+            "（无）".to_string()
+        } else {
+            items.join(", ")
+        }
+    };
+    let mut summary = String::new();
+    summary.push_str("值比较结果（仅说明数据值比较，不判断元数据、类型、格式、标签或列顺序）\n");
+    summary.push_str(&format!("左表行数: {left_rows}\n"));
+    summary.push_str(&format!("右表行数: {right_rows}\n"));
+    summary.push_str(&format!("左表列数: {}\n", left_names.len()));
+    summary.push_str(&format!("右表列数: {}\n", right_names.len()));
+    summary.push_str(&format!(
+        "比较方式: {}\n",
+        if keyed {
+            "按主键升序流式归并"
+        } else {
+            "无主键，按物理行号逐行比较（不自动对齐）"
+        }
+    ));
+    summary.push_str(&format!(
+        "主键: {}\n",
+        if keyed { list(key_names) } else { "（无）".to_string() }
+    ));
+    summary.push_str(&format!("数值容差: {tolerance}\n"));
+    summary.push_str(&format!("应用列（共同可见）: {}\n", list(common_names)));
+    summary.push_str(&format!("仅左表可见列: {}\n", list(left_only_names)));
+    summary.push_str(&format!("仅右表可见列: {}\n", list(right_only_names)));
+    summary.push_str(&format!("隐藏列（不参与比较）: {}\n", list(hidden_names)));
+    summary.push_str(&format!("差异条目总数: {}\n", counts.total));
+    summary.push_str(&format!(
+        "差异分类（按条目，非去重行列数）: 值不同 {}；仅左表行 {}；仅右表行 {}；仅左表列 {}；仅右表列 {}\n",
+        counts.changed,
+        counts.left_only_row,
+        counts.right_only_row,
+        counts.left_only_column,
+        counts.right_only_column
+    ));
+    if counts.total == 0 && common_names.is_empty() {
+        summary.push_str("数据值: 无公共可见列，无法判断\n");
+    } else if counts.total == 0 {
+        summary.push_str("数据值: 未发现差异\n");
+    } else {
+        summary.push_str("数据值: 存在差异，明细见分页或导出文件\n");
+    }
+    if keyed {
+        if duplicates[0] + duplicates[1] > 0 {
+            summary.push_str(&format!(
+                "重复主键提示: 左表 {} 行 / 右表 {} 行重复，已按出现顺序配对\n",
+                duplicates[0], duplicates[1]
+            ));
+        } else {
+            summary.push_str("重复主键提示: 无\n");
+        }
+    }
+    if common_names.is_empty() {
+        summary.push_str(
+            "注意: 无公共可见列，无法比较共同列的单元格值；结果仅反映单侧列或单侧行差异\n",
+        );
+    }
+    summary
+}
+
+pub fn compare_full(
+    left_names: &[String],
+    right_names: &[String],
+    left: impl Iterator<Item = Result<Vec<Cell>, String>>,
+    right: impl Iterator<Item = Result<Vec<Cell>, String>>,
+    keys: &[String],
+    hidden: &HashSet<String>,
+    tolerance: f64,
+    mut progress: impl FnMut(usize, usize) -> bool,
+) -> Result<FullReport, String> {
+    let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        0.0
+    };
+    let mut left_col_map: HashMap<String, usize> = HashMap::new();
+    for (index, name) in left_names.iter().enumerate() {
+        if name.trim().is_empty() || left_col_map.insert(name.to_ascii_uppercase(), index).is_some() {
+            return Err(format!("左表列名为空或重复：{name}"));
+        }
+    }
+    let mut right_col_map: HashMap<String, usize> = HashMap::new();
+    for (index, name) in right_names.iter().enumerate() {
+        if name.trim().is_empty() || right_col_map.insert(name.to_ascii_uppercase(), index).is_some() {
+            return Err(format!("右表列名为空或重复：{name}"));
+        }
+    }
+    let mut columns: Vec<FullColumnInfo> = left_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| FullColumnInfo {
+            name: name.clone(),
+            left: Some(index),
+            right: None,
+        })
+        .collect();
+    for (index, name) in right_names.iter().enumerate() {
+        let upper = name.to_ascii_uppercase();
+        if let Some(&left_index) = left_col_map.get(&upper) {
+            columns[left_index].right = Some(index);
+        } else {
+            columns.push(FullColumnInfo {
+                name: name.clone(),
+                left: None,
+                right: Some(index),
+            });
+        }
+    }
+    let hidden_upper: HashSet<String> = hidden
+        .iter()
+        .map(|name| name.to_ascii_uppercase())
+        .collect();
+    let is_hidden = |name: &str| hidden_upper.contains(&name.to_ascii_uppercase());
+    let mut common: Vec<(usize, usize, String)> = Vec::new();
+    let mut left_only: Vec<(usize, String)> = Vec::new();
+    let mut right_only: Vec<(usize, String)> = Vec::new();
+    let mut hidden_names: Vec<String> = Vec::new();
+    for column in &columns {
+        if is_hidden(column.name.as_str()) {
+            hidden_names.push(column.name.clone());
+            continue;
+        }
+        match (column.left, column.right) {
+            (Some(left_col), Some(right_col)) => {
+                common.push((left_col, right_col, column.name.clone()));
+            }
+            (Some(left_col), None) => {
+                left_only.push((left_col, column.name.clone()));
+            }
+            (None, Some(right_col)) => {
+                right_only.push((right_col, column.name.clone()));
+            }
+            (None, None) => {}
+        }
+    }
+    let left_visible: Vec<(usize, String)> = left_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !is_hidden(name.as_str()))
+        .map(|(index, name)| (index, name.clone()))
+        .collect();
+    let right_visible: Vec<(usize, String)> = right_names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !is_hidden(name.as_str()))
+        .map(|(index, name)| (index, name.clone()))
+        .collect();
+    let common_names: Vec<String> = common.iter().map(|(_, _, name)| name.clone()).collect();
+    let left_only_names: Vec<String> = left_only.iter().map(|(_, name)| name.clone()).collect();
+    let right_only_names: Vec<String> = right_only.iter().map(|(_, name)| name.clone()).collect();
+    let keyed = !keys.is_empty();
+    let mut key_left_cols = Vec::with_capacity(keys.len());
+    let mut key_right_cols = Vec::with_capacity(keys.len());
+    let mut key_names = Vec::with_capacity(keys.len());
+    for key in keys {
+        let upper = key.to_ascii_uppercase();
+        let left_col = left_col_map
+            .get(&upper)
+            .copied()
+            .ok_or_else(|| format!("主键列缺失：左表不存在列 {key}"))?;
+        let right_col = right_col_map
+            .get(&upper)
+            .copied()
+            .ok_or_else(|| format!("主键列缺失：右表不存在列 {key}"))?;
+        key_left_cols.push(left_col);
+        key_right_cols.push(right_col);
+        key_names.push(key.clone());
+    }
+    if !progress(0, 0) {
+        return Err(FULL_CANCELLED.to_string());
+    }
+    let mut writer = FullReportWriter::new()?;
+    let mut left = left;
+    let mut right = right;
+    let mut counts = [0usize; 2];
+    let mut duplicates = [0usize; 2];
+    if keyed {
+        compare_full_keyed(
+            &mut left,
+            &mut right,
+            left_names.len(),
+            right_names.len(),
+            &key_left_cols,
+            &key_right_cols,
+            &common,
+            &left_only,
+            &right_only,
+            &left_visible,
+            &right_visible,
+            tolerance,
+            &mut counts,
+            &mut duplicates,
+            &mut progress,
+            &mut writer,
+        )?;
+    } else {
+        compare_full_unkeyed(
+            &mut left,
+            &mut right,
+            left_names.len(),
+            right_names.len(),
+            &common,
+            &left_only,
+            &right_only,
+            &left_visible,
+            &right_visible,
+            tolerance,
+            &mut counts,
+            &mut progress,
+            &mut writer,
+        )?;
+    }
+    full_emit_zero_row_column_markers(&counts, &left_only, &right_only, &mut writer)?;
+    let (data, offsets, page_count, diff_counts) = writer.finish()?;
+    let summary = build_full_summary(
+        left_names,
+        right_names,
+        &common_names,
+        &left_only_names,
+        &right_only_names,
+        &hidden_names,
+        &key_names,
+        keyed,
+        tolerance,
+        counts[0],
+        counts[1],
+        &diff_counts,
+        duplicates,
+    );
+    Ok(FullReport {
+        store: Arc::new(Mutex::new(FullReportStore { data, offsets })),
+        page_count,
+        summary,
+        columns: columns.into_iter().map(|c| (c.name, c.left.is_some() && c.right.is_some())).collect(),
+    })
 }
 
 fn rows_equal_on(
@@ -1250,8 +2459,19 @@ impl DiffData {
         self.visible_column_count() > self.left_only_cols + self.right_only_cols
     }
 
+    pub fn partial_warning(&self) -> Option<String> {
+        let scope = match (self.left.truncated, self.right.truncated) {
+            (false, false) => return None,
+            (true, false) => format!("左表前 {} 行", self.left.rows),
+            (false, true) => format!("右表前 {} 行", self.right.rows),
+            (true, true) => format!("左表前 {} 行、右表前 {} 行", self.left.rows, self.right.rows),
+        };
+        Some(format!("仅比较{scope}，结果不代表完整数据集"))
+    }
+
     pub fn agreement_label(&self) -> Option<&'static str> {
-        if !self.has_visible_shared_columns()
+        if self.left.truncated || self.right.truncated
+            || !self.has_visible_shared_columns()
             || self.diff_count != 0
             || self.left_only_cols != 0
             || self.right_only_cols != 0
@@ -1269,26 +2489,18 @@ impl DiffData {
         })
     }
 
-    pub fn configure(&mut self, mut hidden: HashSet<String>, keys: Vec<String>) {
+    pub fn configure(&mut self, mut hidden: HashSet<String>, keys: Vec<String>, tolerance: f64) {
         hidden.retain(|upper| self.col_index_by_upper.contains_key(upper));
         let keys: Vec<String> = keys.into_iter().map(|k| k.to_ascii_uppercase()).collect();
-        if self.hidden_columns == hidden && self.keys == keys {
+        if self.hidden_columns == hidden && self.keys == keys && self.numeric_tolerance == tolerance {
             return;
         }
         self.hidden_columns = hidden;
+        self.numeric_tolerance = tolerance.max(0.0);
         if self.keys != keys {
             self.keys = keys;
             self.align_keys();
         }
-        self.recompute_diffs();
-    }
-
-    pub fn set_tolerance(&mut self, tolerance: f64) {
-        let tolerance = tolerance.max(0.0);
-        if self.numeric_tolerance.to_bits() == tolerance.to_bits() {
-            return;
-        }
-        self.numeric_tolerance = tolerance;
         self.recompute_diffs();
     }
 
@@ -1406,7 +2618,12 @@ impl DiffData {
     }
 
     pub fn row_diff(&self, row: usize) -> RowDiff {
-        self.aligned_rows.get(row).map_or(RowDiff::Same, |r| r.diff)
+        // 单侧列不参与行配对，但必须参与差异筛选、行高亮和定位。
+        match self.aligned_rows.get(row) {
+            Some(r) if r.diff == RowDiff::Same && self.left_only_cols + self.right_only_cols > 0 => RowDiff::Changed,
+            Some(r) => r.diff,
+            None => RowDiff::Same,
+        }
     }
 
     pub fn row_gutter_label(&self, row: usize) -> String {
@@ -1634,23 +2851,56 @@ impl DiffData {
         hits
     }
 
-    pub fn search_matches(
+    #[cfg(test)]
+    pub fn search_matches(&self, query: &str, rows: &[usize], cols: &[usize]) -> Vec<(usize, usize)> {
+        self.search_until(query, rows, cols, || false)
+    }
+
+    pub fn search_until(
         &self,
         query: &str,
         visible_rows: &[usize],
         visible_cols: &[usize],
+        cancelled: impl Fn() -> bool,
     ) -> Vec<(usize, usize)> {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return Vec::new();
         }
+        let contains = |s: &str| s.contains(&needle)
+            || ((!s.is_ascii() || s.bytes().any(|b| b.is_ascii_uppercase()))
+                && s.to_lowercase().contains(&needle));
+        let numeric_query = needle.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.'));
+        // 仅对无格式列走快路径。自定义格式、日期及显示相同的不同值仍按界面文本搜索。
+        let cols: Vec<_> = visible_cols.iter().map(|&c| {
+            let col = &self.columns[c];
+            let plain = |ds: &Dataset, ix: Option<usize>| ix.is_none_or(|i| {
+                ds.formats.get(i).is_none_or(Option::is_none)
+                    && ds.formatted_columns.get(i).is_none_or(Option::is_none)
+            });
+            (c, plain(&self.left, col.left) && plain(&self.right, col.right))
+        }).collect();
+        let matches_raw = |cell: &Cell| match cell {
+            Cell::Number(n) if !numeric_query && n.is_finite() => false,
+            Cell::Text(text) => contains(text),
+            _ => contains(&cell.display()),
+        };
         let mut hits = Vec::new();
         for &r in visible_rows {
-            for &c in visible_cols {
-                let diff = self.cell_diff(r, c);
-                let (l, rr) = self.formatted_for(r, c, diff, None);
-                let found = l.as_deref().is_some_and(|s| s.to_lowercase().contains(&needle))
-                    || rr.as_deref().is_some_and(|s| s.to_lowercase().contains(&needle));
+            if cancelled() { return Vec::new(); }
+            for &(c, plain) in &cols {
+                let found = if plain {
+                    let (left, right) = self.cells(r, c);
+                    // 0 和 -0 数值相等，但左右两侧显示的字符串不同。
+                    let same_display = match (left, right) {
+                        (Some(Cell::Number(a)), Some(Cell::Number(b))) => a.to_bits() == b.to_bits(),
+                        _ => left == right,
+                    };
+                    left.is_some_and(matches_raw) || (!same_display && right.is_some_and(matches_raw))
+                } else {
+                    let (l, right) = self.formatted_for(r, c, self.cell_diff(r, c), None);
+                    l.as_deref().is_some_and(contains) || right.as_deref().is_some_and(contains)
+                };
                 if found {
                     hits.push((r, c));
                 }
@@ -2110,6 +3360,7 @@ mod tests {
         let formatted_columns = vec![None; cols.len()];
         let columns = cols.into_iter().map(|(_, _, v)| v).collect();
         Dataset {
+            truncated: false,
             lib: "WORK".into(),
             name: name.into(),
             metadata: Some(DatasetMetadata {
@@ -2125,6 +3376,55 @@ mod tests {
             columns,
             rows,
         }
+    }
+
+    #[test]
+    fn truncated_prefix_is_never_an_agreement() {
+        let table = mk_ds("A", vec![("ID", true, vec![Cell::Number(1.0); 50_000])]);
+        for (l, r) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut left = table.clone();
+            let mut right = table.clone();
+            left.truncated = l;
+            right.truncated = r;
+            let diff = DiffData::build(left, right);
+            assert_eq!(diff.agreement_label().is_none(), l || r);
+            assert_eq!(diff.partial_warning().is_some(), l || r);
+        }
+    }
+
+    #[test]
+    fn one_sided_column_is_navigable_until_hidden() {
+        let ids = ("ID", true, vec![Cell::Number(1.), Cell::Number(2.)]);
+        let a = mk_ds("A", vec![ids.clone(), ("X", true, vec![Cell::Number(3.), Cell::Number(4.)])]);
+        let b = mk_ds("B", vec![ids]);
+        for (l, r) in [(&a, &b), (&b, &a)] {
+            for keys in [vec![], vec!["ID".into()]] {
+                let mut d = DiffData::build_configured(l.clone(), r.clone(), 0., HashSet::new(), keys.clone());
+                assert_eq!(d.visible_row_indices(true), vec![0, 1]);
+                assert_eq!(d.diff_positions(&[0, 1], &d.visible_col_indices()), vec![(0, 1), (1, 1)]);
+                d.configure(HashSet::from(["X".into()]), keys, 0.);
+                assert!(d.visible_row_indices(true).is_empty());
+                assert!(d.diff_positions(&[0, 1], &d.visible_col_indices()).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn search_can_cancel_and_handles_unicode_and_numeric_values() {
+        let a = mk_ds("A", vec![("A", false, vec![Cell::Text("Été".into())]), ("B", true, vec![Cell::Number(-2.5)])]);
+        let d = DiffData::build(a.clone(), a);
+        assert_eq!(d.search_matches("ÉT", &[0], &[0, 1]), vec![(0, 0)]);
+        assert_eq!(d.search_matches("-2.", &[0], &[0, 1]), vec![(0, 1)]);
+        assert!(d.search_until("é", &[0], &[0, 1], || true).is_empty());
+    }
+
+    #[test]
+    fn search_matches_displayed_negative_zero_on_either_side() {
+        let a = mk_ds("A", vec![("X", true, vec![Cell::Number(0.), Cell::Number(-0.)])]);
+        let b = mk_ds("B", vec![("X", true, vec![Cell::Number(-0.), Cell::Number(0.)])]);
+        let d = DiffData::build(a, b);
+        assert_eq!(d.changed_cells, 0);
+        assert_eq!(d.search_matches("-0", &[0, 1], &[0]), vec![(0, 0), (1, 0)]);
     }
 
     #[test]
@@ -2369,5 +3669,742 @@ mod tests {
             drsd.segments.as_deref(),
             Some([DetailSegment::Text { text, .. }]) if text == "Active (A2)"
         ));
+    }
+}
+
+#[cfg(test)]
+mod full_compare_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    fn hidden_set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    fn collect_lines(report: &FullReport) -> Vec<String> {
+        let mut lines = Vec::new();
+        for index in 0..report.page_count() {
+            lines.extend(report.page(index).unwrap());
+        }
+        lines
+    }
+
+    fn run(
+        left_names: &[&str],
+        right_names: &[&str],
+        left_rows: Vec<Vec<Cell>>,
+        right_rows: Vec<Vec<Cell>>,
+        keys: &[&str],
+        hidden: &[&str],
+        tolerance: f64,
+    ) -> Result<FullReport, String> {
+        let left_name_vec = strings(left_names);
+        let right_name_vec = strings(right_names);
+        let key_vec = strings(keys);
+        let hidden_vec = hidden_set(hidden);
+        compare_full(
+            &left_name_vec,
+            &right_name_vec,
+            left_rows.into_iter().map(Ok::<Vec<Cell>, String>),
+            right_rows.into_iter().map(Ok::<Vec<Cell>, String>),
+            &key_vec,
+            &hidden_vec,
+            tolerance,
+            |_, _| true,
+        )
+    }
+
+    #[test]
+    fn full_compare_more_than_50000_rows_detects_last_row_difference() {
+        let total = 50_005usize;
+        let mut left_rows = Vec::with_capacity(total);
+        let mut right_rows = Vec::with_capacity(total);
+        for index in 0..total {
+            left_rows.push(vec![Cell::Number(index as f64), Cell::Number(index as f64)]);
+            let right_value = if index + 1 == total {
+                index as f64 + 9.0
+            } else {
+                index as f64
+            };
+            right_rows.push(vec![Cell::Number(index as f64), Cell::Number(right_value)]);
+        }
+        let names = strings(&["ID", "VAL"]);
+        let hidden = HashSet::new();
+        let mut last_seen = (0usize, 0usize);
+        let report = compare_full(
+            &names,
+            &names,
+            left_rows.into_iter().map(Ok::<Vec<Cell>, String>),
+            right_rows.into_iter().map(Ok::<Vec<Cell>, String>),
+            &[],
+            &hidden,
+            0.0,
+            |left_read, right_read| {
+                last_seen = (left_read, right_read);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(last_seen, (total, total));
+        assert_eq!(report.page_count(), 1);
+        let lines = report.page(0).unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(line.contains("左行 50005"), "{line}");
+        assert!(line.contains("右行 50005"), "{line}");
+        assert!(line.contains("列 VAL"), "{line}");
+        assert!(line.contains("左值 50004"), "{line}");
+        assert!(line.contains("右值 50013"), "{line}");
+        let summary = report.summary();
+        assert!(summary.contains("左表行数: 50005"), "{summary}");
+        assert!(summary.contains("差异条目总数: 1"), "{summary}");
+    }
+
+    #[test]
+    fn full_compare_streams_million_row_generator() {
+        let total = 1_000_000usize;
+        let names = strings(&["ID", "VAL"]);
+        let make_left = || {
+            (0..total).map(|index| -> Result<Vec<Cell>, String> {
+                Ok(vec![
+                    Cell::Number(index as f64),
+                    Cell::Number((index % 11) as f64),
+                ])
+            })
+        };
+        let make_right = || {
+            (0..total).map(|index| -> Result<Vec<Cell>, String> {
+                Ok(vec![
+                    Cell::Number(index as f64),
+                    Cell::Number((index % 11) as f64),
+                ])
+            })
+        };
+        let hidden = HashSet::new();
+        let mut last_seen = (0usize, 0usize);
+        let report = compare_full(
+            &names,
+            &names,
+            make_left(),
+            make_right(),
+            &[],
+            &hidden,
+            0.0,
+            |left_read, right_read| {
+                last_seen = (left_read, right_read);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(last_seen, (total, total));
+        assert_eq!(report.page_count(), 0);
+        assert!(report.page(0).is_err());
+        let summary = report.summary();
+        assert!(summary.contains("左表行数: 1000000"), "{summary}");
+        assert!(summary.contains("差异条目总数: 0"), "{summary}");
+    }
+
+    #[test]
+    fn full_compare_pairs_duplicate_keys_by_occurrence_order_and_warns() {
+        let left_rows = vec![
+            vec![Cell::Text("A".into()), Cell::Number(1.0)],
+            vec![Cell::Text("A".into()), Cell::Number(2.0)],
+            vec![Cell::Text("A".into()), Cell::Number(3.0)],
+            vec![Cell::Text("B".into()), Cell::Number(4.0)],
+        ];
+        let right_rows = vec![
+            vec![Cell::Text("A".into()), Cell::Number(10.0)],
+            vec![Cell::Text("A".into()), Cell::Number(20.0)],
+            vec![Cell::Text("B".into()), Cell::Number(40.0)],
+        ];
+        let report = run(
+            &["ID", "VAL"],
+            &["ID", "VAL"],
+            left_rows,
+            right_rows,
+            &["ID"],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let summary = report.summary();
+        assert!(summary.contains("重复主键提示"), "{summary}");
+        assert!(summary.contains("已按出现顺序配对"), "{summary}");
+        let lines = collect_lines(&report);
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(
+            lines[0].contains("变更")
+                && lines[0].contains("左行 1")
+                && lines[0].contains("右行 1")
+                && lines[0].contains("左值 1")
+                && lines[0].contains("右值 10"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("左行 2")
+                && lines[1].contains("右行 2")
+                && lines[1].contains("左值 2")
+                && lines[1].contains("右值 20"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("仅左表行")
+                && lines[2].contains("左行 3")
+                && lines[2].contains("列 ID"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("仅左表行")
+                && lines[3].contains("左行 3")
+                && lines[3].contains("列 VAL")
+                && lines[3].contains("左值 3"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains("左行 4")
+                && lines[4].contains("右行 3")
+                && lines[4].contains("左值 4")
+                && lines[4].contains("右值 40"),
+            "{}",
+            lines[4]
+        );
+    }
+
+    #[test]
+    fn full_compare_key_errors_and_exact_key_compare() {
+        let unsorted_error = run(
+            &["ID", "VAL"],
+            &["ID", "VAL"],
+            vec![
+                vec![Cell::Text("B".into()), Cell::Number(1.0)],
+                vec![Cell::Text("A".into()), Cell::Number(2.0)],
+            ],
+            vec![
+                vec![Cell::Text("A".into()), Cell::Number(1.0)],
+                vec![Cell::Text("B".into()), Cell::Number(2.0)],
+            ],
+            &["ID"],
+            &[],
+            0.0,
+        )
+        .unwrap_err();
+        assert!(unsorted_error.contains("升序"), "{unsorted_error}");
+        let missing_column_error = run(
+            &["ID"],
+            &["OTHER"],
+            vec![vec![Cell::Text("A".into())]],
+            vec![vec![Cell::Text("A".into())]],
+            &["ID"],
+            &[],
+            0.0,
+        )
+        .unwrap_err();
+        assert!(missing_column_error.contains("主键列缺失"), "{missing_column_error}");
+        let missing_value_error = run(
+            &["ID"],
+            &["ID"],
+            vec![vec![Cell::Missing(None)]],
+            vec![vec![Cell::Missing(None)]],
+            &["ID"],
+            &[],
+            0.0,
+        )
+        .unwrap_err();
+        assert!(missing_value_error.contains("主键缺失"), "{missing_value_error}");
+
+        let exact_report = run(
+            &["ID", "VAL"],
+            &["ID", "VAL"],
+            vec![vec![Cell::Number(1.0), Cell::Number(10.0)]],
+            vec![vec![Cell::Number(1.000000001), Cell::Number(10.0)]],
+            &["ID"],
+            &[],
+            0.001,
+        )
+        .unwrap();
+        let summary = exact_report.summary();
+        assert!(!summary.contains("未发现差异"), "{summary}");
+        let lines = collect_lines(&exact_report);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("变更")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("仅左表行")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("仅右表行")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn full_compare_tolerance_and_raw_values() {
+        let left_rows = vec![vec![Cell::Text("A".into()), Cell::Number(1.00001)]];
+        let right_rows = vec![vec![Cell::Text("A".into()), Cell::Number(1.00002)]];
+        let loose = run(
+            &["ID", "VAL"],
+            &["ID", "VAL"],
+            left_rows.clone(),
+            right_rows.clone(),
+            &["ID"],
+            &[],
+            0.0001,
+        )
+        .unwrap();
+        assert_eq!(loose.page_count(), 0);
+        let loose_summary = loose.summary();
+        assert!(loose_summary.contains("未发现差异"), "{loose_summary}");
+        assert!(loose_summary.contains("数值容差: 0.0001"), "{loose_summary}");
+
+        let strict = run(
+            &["ID", "VAL"],
+            &["ID", "VAL"],
+            left_rows,
+            right_rows,
+            &["ID"],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(strict.page_count(), 1);
+        let lines = strict.page(0).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("左值 1.00001"), "{}", lines[0]);
+        assert!(lines[0].contains("右值 1.00002"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn full_compare_quotes_text_and_keeps_exported_records_on_one_line() {
+        let names = ["A", "B", "C"];
+        let report = run(
+            &names, &names,
+            vec![vec![Cell::Text("1".into()), Cell::Text(".".into()), Cell::Text("中文\r\n\"末行\" ".into())]],
+            vec![vec![Cell::number(1.), Cell::Missing(None), Cell::Text("".into())]],
+            &[], &[], 0.,
+        ).unwrap();
+        let lines = report.page(0).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("左值 \"1\" | 右值 1"));
+        assert!(lines[1].ends_with("左值 \".\" | 右值 ."));
+        assert!(lines[2].ends_with(r#"左值 "中文\r\n\"末行\" " | 右值 """#));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        report.export(&path).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let details = text.split_once("\n差异明细:\n").unwrap().1;
+        assert_eq!(details.lines().count(), 3);
+        assert!(details.ends_with(&format!("3. {}\n", lines[2])));
+    }
+
+    #[test]
+    fn full_compare_hidden_columns_are_ignored() {
+        let left_rows = vec![vec![
+            Cell::Text("A".into()),
+            Cell::Number(1.0),
+            Cell::Number(10.0),
+            Cell::Number(999.0),
+        ]];
+        let right_rows = vec![vec![
+            Cell::Text("A".into()),
+            Cell::Number(2.0),
+            Cell::Number(10.0),
+        ]];
+        let report = run(
+            &["ID", "HID", "VAL", "LONLY"],
+            &["ID", "hid", "VAL"],
+            left_rows,
+            right_rows,
+            &["ID"],
+            &["hid", "lonly"],
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(report.page_count(), 0);
+        let summary = report.summary();
+        assert!(summary.contains("未发现差异"), "{summary}");
+        assert!(
+            summary.contains("隐藏列（不参与比较）: HID, LONLY"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn full_compare_single_sided_rows_and_columns() {
+        let left_rows = vec![
+            vec![Cell::Text("A".into()), Cell::Number(1.0)],
+            vec![Cell::Text("B".into()), Cell::Number(2.0)],
+        ];
+        let right_rows = vec![vec![Cell::Text("A".into()), Cell::Number(10.0)]];
+        let report = run(
+            &["ID", "LV"],
+            &["ID", "RV"],
+            left_rows,
+            right_rows,
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let summary = report.summary();
+        assert!(summary.contains("仅左表可见列: LV"), "{summary}");
+        assert!(summary.contains("仅右表可见列: RV"), "{summary}");
+        assert!(summary.contains("左表行数: 2"), "{summary}");
+        assert!(summary.contains("右表行数: 1"), "{summary}");
+        let lines = collect_lines(&report);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("仅左表列")
+                && line.contains("左行 1")
+                && line.contains("列 LV")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("仅右表列")
+                && line.contains("右行 1")
+                && line.contains("列 RV")
+                && line.contains("右值 10")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("仅左表行")
+                && line.contains("左行 2")
+                && line.contains("列 ID")
+                && line.contains("左值 \"B\"")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("仅左表行")
+                && line.contains("左行 2")
+                && line.contains("列 LV")
+                && line.contains("左值 2")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn full_compare_empty_tables_and_no_common_visible_columns() {
+        let empty_report = run(
+            &["ID", "X"],
+            &["ID"],
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let empty_summary = empty_report.summary();
+        assert!(empty_summary.contains("左表行数: 0"), "{empty_summary}");
+        assert!(empty_summary.contains("右表行数: 0"), "{empty_summary}");
+        assert!(empty_summary.contains("仅左表可见列: X"), "{empty_summary}");
+        let empty_lines = collect_lines(&empty_report);
+        assert_eq!(empty_lines.len(), 1, "{empty_lines:?}");
+        assert!(
+            empty_lines[0].contains("仅左表列") && empty_lines[0].contains("列 X"),
+            "{:?}",
+            empty_lines
+        );
+
+        let one_sided_empty = run(
+            &["ID"],
+            &["ID"],
+            vec![
+                vec![Cell::Number(1.0)],
+                vec![Cell::Number(2.0)],
+            ],
+            Vec::new(),
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let one_sided_lines = collect_lines(&one_sided_empty);
+        assert_eq!(one_sided_lines.len(), 2, "{one_sided_lines:?}");
+        assert!(one_sided_lines.iter().all(|line| line.contains("仅左表行")), "{one_sided_lines:?}");
+
+        let no_common = run(
+            &["A"],
+            &["B"],
+            vec![vec![Cell::Number(1.0)]],
+            vec![vec![Cell::Number(2.0)]],
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let no_common_summary = no_common.summary();
+        assert!(no_common_summary.contains("无公共可见列"), "{no_common_summary}");
+        let no_common_lines = collect_lines(&no_common);
+        assert_eq!(no_common_lines.len(), 2, "{no_common_lines:?}");
+        assert!(
+            no_common_lines.iter().any(|line| line.contains("仅左表列")
+                && line.contains("列 A")
+                && line.contains("左值 1")),
+            "{no_common_lines:?}"
+        );
+        assert!(
+            no_common_lines.iter().any(|line| line.contains("仅右表列")
+                && line.contains("列 B")
+                && line.contains("右值 2")),
+            "{no_common_lines:?}"
+        );
+
+        let all_hidden = run(
+            &["A"],
+            &["A"],
+            vec![vec![Cell::Number(1.0)]],
+            vec![vec![Cell::Number(2.0)]],
+            &[],
+            &["a"],
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(all_hidden.page_count(), 0);
+        assert!(all_hidden.summary().contains("无公共可见列"));
+        assert!(!all_hidden.summary().contains("未发现差异"));
+        assert_eq!(&*all_hidden.columns, &[("A".to_string(), true)]);
+        assert!(run(&["A", "a"], &["A"], vec![], vec![], &[], &[], 0.0).is_err());
+        assert!(run(&["A"], &["A"], vec![vec![Cell::Text("  ".into())]], vec![], &["A"], &[], 0.0).is_err());
+    }
+
+    #[test]
+    fn full_compare_without_keys_uses_physical_row_numbers() {
+        let left_rows = vec![
+            vec![Cell::Number(1.0)],
+            vec![Cell::Number(2.0)],
+            vec![Cell::Number(3.0)],
+        ];
+        let right_rows = vec![vec![Cell::Number(1.0)], vec![Cell::Number(3.0)]];
+        let report = run(
+            &["ID"],
+            &["ID"],
+            left_rows.clone(),
+            right_rows.clone(),
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let lines = collect_lines(&report);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("变更")
+                && lines[0].contains("左行 2")
+                && lines[0].contains("右行 2")
+                && lines[0].contains("左值 2")
+                && lines[0].contains("右值 3"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("仅左表行")
+                && lines[1].contains("左行 3")
+                && lines[1].contains("左值 3"),
+            "{}",
+            lines[1]
+        );
+        let keyed = run(
+            &["ID"],
+            &["ID"],
+            left_rows,
+            right_rows,
+            &["ID"],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        let keyed_lines = collect_lines(&keyed);
+        assert_eq!(keyed_lines.len(), 1, "{keyed_lines:?}");
+        assert!(
+            keyed_lines[0].contains("仅左表行")
+                && keyed_lines[0].contains("左行 2")
+                && keyed_lines[0].contains("左值 2"),
+            "{}",
+            keyed_lines[0]
+        );
+    }
+
+    #[test]
+    fn full_compare_cancel_and_read_errors_stop_immediately() {
+        let names = strings(&["ID"]);
+        let hidden = HashSet::new();
+        let generated = Arc::new(AtomicUsize::new(0));
+        let left_generated = Arc::clone(&generated);
+        let right_generated = Arc::clone(&generated);
+        let left = (0..1000usize).map(move |index| {
+            left_generated.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok::<Vec<Cell>, String>(vec![Cell::Number(index as f64)])
+        });
+        let right = (0..1000usize).map(move |index| {
+            right_generated.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok::<Vec<Cell>, String>(vec![Cell::Number(index as f64)])
+        });
+        let mut calls = 0usize;
+        let error = compare_full(
+            &names,
+            &names,
+            left,
+            right,
+            &[],
+            &hidden,
+            0.0,
+            |left_read, _right_read| {
+                calls += 1;
+                left_read < 5
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("取消"), "{error}");
+        assert!(calls <= 12, "calls={calls}");
+        assert!(
+            generated.load(AtomicOrdering::SeqCst) <= 10,
+            "generated={}",
+            generated.load(AtomicOrdering::SeqCst)
+        );
+
+        let names = strings(&["ID"]);
+        let left_rows = vec![
+            Ok::<Vec<Cell>, String>(vec![Cell::Number(1.0)]),
+            Err("磁盘读取失败".to_string()),
+        ];
+        let right_rows = vec![
+            Ok::<Vec<Cell>, String>(vec![Cell::Number(1.0)]),
+            Ok::<Vec<Cell>, String>(vec![Cell::Number(2.0)]),
+        ];
+        let error = compare_full(
+            &names,
+            &names,
+            left_rows.into_iter(),
+            right_rows.into_iter(),
+            &[],
+            &hidden,
+            0.0,
+            |_, _| true,
+        )
+        .unwrap_err();
+        assert!(error.contains("读取左表第 2 行失败"), "{error}");
+        assert!(error.contains("磁盘读取失败"), "{error}");
+
+        let left_rows = vec![Ok::<Vec<Cell>, String>(vec![Cell::Number(1.0)])];
+        let right_rows = vec![Err::<Vec<Cell>, String>("右表错误".to_string())];
+        let error = compare_full(
+            &names,
+            &names,
+            left_rows.into_iter(),
+            right_rows.into_iter(),
+            &[],
+            &hidden,
+            0.0,
+            |_, _| true,
+        )
+        .unwrap_err();
+        assert!(error.contains("读取右表第 1 行失败"), "{error}");
+        assert!(error.contains("右表错误"), "{error}");
+    }
+
+    #[test]
+    fn full_compare_paging_and_export_do_not_overwrite() {
+        let total = 25usize;
+        let left_rows: Vec<Vec<Cell>> = (0..total)
+            .map(|index| vec![Cell::Number(index as f64), Cell::Number(index as f64)])
+            .collect();
+        let right_rows: Vec<Vec<Cell>> = (0..total)
+            .map(|index| {
+                vec![
+                    Cell::Number(index as f64),
+                    Cell::Number((index + 100) as f64),
+                ]
+            })
+            .collect();
+        let report = run(
+            &["ID", "VAL"],
+            &["ID", "VAL"],
+            left_rows,
+            right_rows,
+            &[],
+            &[],
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(report.page_count(), 3);
+        assert_eq!(report.page(0).unwrap().len(), 10);
+        assert_eq!(report.page(1).unwrap().len(), 10);
+        assert_eq!(report.page(2).unwrap().len(), 5);
+        assert!(report.page(3).is_err());
+        let cloned = report.clone();
+        assert_eq!(cloned.page(0).unwrap(), report.page(0).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("完整差异.txt");
+        report.export(&path).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let summary = report.summary();
+        assert!(content.contains(&summary), "导出应包含摘要");
+        assert!(
+            content.contains("应用列（共同可见）: ID, VAL"),
+            "{content}"
+        );
+        assert!(content.contains("主键: （无）"), "{content}");
+        assert!(content.contains("数值容差: 0"), "{content}");
+        assert!(
+            content.contains("1. 变更 | 左行 1 | 右行 1 | 列 VAL | 左值 0 | 右值 100"),
+            "{content}"
+        );
+        assert!(
+            content.contains("25. 变更 | 左行 25 | 右行 25 | 列 VAL | 左值 24 | 右值 124"),
+            "{content}"
+        );
+
+        std::fs::write(&path, "sentinel").unwrap();
+        let error = report.export(&path).unwrap_err();
+        assert!(error.contains("已存在") || error.contains("不覆盖"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "sentinel");
+    }
+
+    #[test]
+    fn full_report_is_send_sync_and_serializes_concurrent_page_and_export() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<FullReport>();
+
+        let left_rows: Vec<Vec<Cell>> = (0..30)
+            .map(|index| vec![Cell::Number(index as f64)])
+            .collect();
+        let right_rows: Vec<Vec<Cell>> = (0..30)
+            .map(|index| vec![Cell::Number((index + 1) as f64)])
+            .collect();
+        let report = run(&["V"], &["V"], left_rows, right_rows, &[], &[], 0.0).unwrap();
+        assert_eq!(report.page_count(), 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("并发.txt");
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cloned = report.clone();
+            handles.push(std::thread::spawn(move || {
+                for index in [0usize, 2usize] {
+                    assert_eq!(cloned.page(index).unwrap().len(), 10);
+                }
+            }));
+        }
+        let exporter = report.clone();
+        let export_path = path.clone();
+        let export_handle = std::thread::spawn(move || exporter.export(&export_path));
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        export_handle.join().unwrap().unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("30. 变更 | 左行 30 | 右行 30 | 列 V | 左值 29 | 右值 30"),
+            "{content}"
+        );
     }
 }

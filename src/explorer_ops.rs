@@ -410,16 +410,36 @@ fn remove_entry_permanent(path: &Path) -> Result<(), String> {
     res.map_err(|e| format!("删除失败：{e}"))
 }
 
+#[derive(Debug)]
+pub struct PasteError {
+    pub message: String,
+    // 前面已经完成的移动不会因后续失败而回滚，调用方仍需同步这些路径。
+    pub completed: Vec<(PathBuf, PathBuf)>,
+}
+
 /// 粘贴（复制或剪切移动）条目到目标文件夹，返回成功的 `(原路径, 新路径)` 列表。
 pub fn paste_entries(
     root: &Path,
     sources: &[PathBuf],
     dest_dir: &Path,
     cut: bool,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+) -> Result<Vec<(PathBuf, PathBuf)>, PasteError> {
+    let mut completed = Vec::new();
+    match paste_into(root, sources, dest_dir, cut, &mut completed) {
+        Ok(()) => Ok(completed),
+        Err(message) => Err(PasteError { message, completed }),
+    }
+}
+
+fn paste_into(
+    root: &Path,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    cut: bool,
+    results: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
     ensure_dir_in_workspace(root, dest_dir)?;
     let deduped = distinct_parents(sources.to_vec());
-    let mut results = Vec::new();
     for source in deduped {
         let meta = std::fs::symlink_metadata(&source)
             .map_err(|_| format!("源文件或文件夹不存在：{}", source.display()))?;
@@ -473,7 +493,7 @@ pub fn paste_entries(
         };
         results.push((source, target));
     }
-    Ok(results)
+    Ok(())
 }
 
 /// 将路径编码为 Windows `SHFileOperationW` 要求的双 NUL 结尾 UTF-16 缓冲区。
