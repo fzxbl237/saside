@@ -5,11 +5,12 @@ mod breaker;
 mod emf;
 mod font;
 mod layout;
-mod model;
+pub mod model;
 mod parser;
 mod pdf;
 pub mod preview;
 pub mod tuner;
+pub mod writer;
 
 pub use preview::RtfPreviewView;
 

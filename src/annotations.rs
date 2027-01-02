@@ -2392,6 +2392,13 @@ impl DatasetCatalog {
         self.clear_pending();
     }
 
+    pub fn cached_columns_map(&self) -> HashMap<(String, String), Vec<ColumnMeta>> {
+        self.columns
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_vec()))
+            .collect()
+    }
+
     pub(crate) fn clear_pending(&mut self) {
         self.session = Arc::new(());
         self.pending_libraries.clear();

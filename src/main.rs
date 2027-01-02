@@ -3,18 +3,23 @@
 
 mod components;
 mod annotations;
+mod batch_overview;
 mod completion;
 mod dataset_grid;
 mod diff;
 mod explorer_ops;
 mod explorer_state;
 mod iom_config;
+mod lineage;
 mod macro_nav;
 mod projects;
+mod qc_summary;
 mod rtf;
 mod sas;
+mod sas_lexer;
 mod snippets;
 mod syntax;
+mod tfl;
 mod ui;
 mod updater;
 

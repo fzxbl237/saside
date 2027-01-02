@@ -250,6 +250,7 @@ pub fn cells_equal(left: &Cell, right: &Cell, tolerance: f64) -> bool {
 
 const FULL_PAGE_SIZE: usize = 10;
 const FULL_CANCELLED: &str = "比较已取消";
+pub const FULL_CANCELLED_MSG: &str = FULL_CANCELLED;
 const FULL_CORRUPT: &str = "差异临时文件内容损坏";
 const FULL_KIND_CHANGED: u8 = 0;
 const FULL_KIND_LEFT_ROW_CELL: u8 = 1;
@@ -260,6 +261,41 @@ const FULL_KIND_LEFT_ROW: u8 = 5;
 const FULL_KIND_RIGHT_ROW: u8 = 6;
 const FULL_KIND_LEFT_COLUMN: u8 = 7;
 const FULL_KIND_RIGHT_COLUMN: u8 = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullReportMetrics {
+    pub left_rows: usize,
+    pub right_rows: usize,
+    pub common_visible_cols: usize,
+    pub left_only_cols: usize,
+    pub right_only_cols: usize,
+    pub keys: Vec<String>,
+    pub hidden_columns: Vec<String>,
+    pub tolerance: f64,
+    pub diff_total: usize,
+    pub changed_cells: usize,
+    pub left_only_rows: usize,
+    pub right_only_rows: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuickDiffMetrics {
+    pub left_rows: usize,
+    pub right_rows: usize,
+    pub left_truncated: bool,
+    pub right_truncated: bool,
+    pub common_visible_cols: usize,
+    pub left_only_cols: usize,
+    pub right_only_cols: usize,
+    pub keys: Vec<String>,
+    pub hidden_columns: Vec<String>,
+    pub tolerance: f64,
+    pub diff_total: usize,
+    pub changed_cells: usize,
+    pub left_only_rows: usize,
+    pub right_only_rows: usize,
+    pub has_visible_shared_columns: bool,
+}
 
 pub(crate) struct FullOptions {
     pub hidden: HashSet<String>,
@@ -272,6 +308,7 @@ pub struct FullReport {
     store: Arc<Mutex<FullReportStore>>,
     page_count: usize,
     summary: String,
+    metrics: FullReportMetrics,
     pub(crate) columns: Arc<[(String, bool)]>, // 列名、是否两表共有（包括隐藏列）
 }
 
@@ -289,6 +326,10 @@ impl FullReport {
 
     pub fn summary(&self) -> String {
         self.summary.clone()
+    }
+
+    pub fn metrics(&self) -> &FullReportMetrics {
+        &self.metrics
     }
 
     pub fn page_count(&self) -> usize {
@@ -1445,10 +1486,25 @@ pub fn compare_full(
         &diff_counts,
         duplicates,
     );
+    let metrics = FullReportMetrics {
+        left_rows: counts[0],
+        right_rows: counts[1],
+        common_visible_cols: common_names.len(),
+        left_only_cols: left_only_names.len(),
+        right_only_cols: right_only_names.len(),
+        keys: key_names.clone(),
+        hidden_columns: hidden_names.clone(),
+        tolerance,
+        diff_total: diff_counts.total,
+        changed_cells: diff_counts.changed,
+        left_only_rows: diff_counts.left_only_row,
+        right_only_rows: diff_counts.right_only_row,
+    };
     Ok(FullReport {
         store: Arc::new(Mutex::new(FullReportStore { data, offsets })),
         page_count,
         summary,
+        metrics,
         columns: columns.into_iter().map(|c| (c.name, c.left.is_some() && c.right.is_some())).collect(),
     })
 }
@@ -2457,6 +2513,36 @@ impl DiffData {
 
     pub fn has_visible_shared_columns(&self) -> bool {
         self.visible_column_count() > self.left_only_cols + self.right_only_cols
+    }
+
+    pub fn metrics(&self) -> QuickDiffMetrics {
+        let mut hidden_columns: Vec<String> = self.hidden_columns.iter().cloned().collect();
+        hidden_columns.sort();
+        let common_visible_cols = self
+            .visible_column_count()
+            .saturating_sub(self.left_only_cols + self.right_only_cols);
+        let diff_total = if self.diff_count > 0 {
+            self.diff_count
+        } else {
+            self.left_only_cols + self.right_only_cols + self.left_only_rows + self.right_only_rows
+        };
+        QuickDiffMetrics {
+            left_rows: self.left.rows,
+            right_rows: self.right.rows,
+            left_truncated: self.left.truncated,
+            right_truncated: self.right.truncated,
+            common_visible_cols,
+            left_only_cols: self.left_only_cols,
+            right_only_cols: self.right_only_cols,
+            keys: self.keys.clone(),
+            hidden_columns,
+            tolerance: self.numeric_tolerance,
+            diff_total,
+            changed_cells: self.changed_cells,
+            left_only_rows: self.left_only_rows,
+            right_only_rows: self.right_only_rows,
+            has_visible_shared_columns: common_visible_cols > 0,
+        }
     }
 
     pub fn partial_warning(&self) -> Option<String> {

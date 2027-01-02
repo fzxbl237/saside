@@ -25,7 +25,9 @@ use crate::components::{
 use super::engine::{
     build_detail_sides, parse_numeric_tolerance, Cell, CellDiff, ColumnDiff, CompareRequest,
     Dataset, DetailFormat, DetailSegment, DetailSide, DiffData, DiffViewMode, FullOptions, FullReport, GridPane, RowDiff,
+    FULL_CANCELLED_MSG,
 };
+use crate::qc_summary::{QcCompareMode, QcEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiffSubTab {
@@ -107,9 +109,13 @@ struct ReportPage {
 }
 
 type RequestDiff = Rc<dyn Fn(u64, CompareRequest, Option<FullOptions>, &mut App)>;
+type QcEventCallback = Rc<dyn Fn(QcEvent, &mut App)>;
 
 pub struct DiffView {
     pub pending_seq: Option<u64>,
+    active_qc_seq: Option<u64>,
+    active_qc_completed: bool,
+    on_qc_event: Option<QcEventCallback>,
     full_mode: bool,
     full_job: Option<Arc<()>>,
     full_progress: Option<(usize, usize)>,
@@ -196,6 +202,7 @@ impl DiffView {
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&tolerance_input, |this, state, ev, cx| {
             if this.full_mode && matches!(ev, InputEvent::Change) {
+                this.mark_active_qc_cancel_or_stale(cx);
                 this.clear_comparison();
                 this.tolerance_err = None;
                 cx.notify();
@@ -264,6 +271,9 @@ impl DiffView {
 
         Self {
             pending_seq,
+            active_qc_seq: pending_seq,
+            active_qc_completed: false,
+            on_qc_event: None,
             full_mode: false,
             full_job: None,
             full_progress: None,
@@ -323,6 +333,52 @@ impl DiffView {
             on_request_library,
             on_request_diff,
             on_title_changed,
+        }
+    }
+
+    pub(crate) fn set_qc_callback(&mut self, callback: QcEventCallback) {
+        self.on_qc_event = Some(callback);
+    }
+
+    fn emit_qc(&self, event: QcEvent, cx: &mut App) {
+        if let Some(cb) = &self.on_qc_event {
+            cb(event, cx);
+        }
+    }
+
+    fn table_labels(&self) -> (String, String) {
+        let left = if self.left_lib.is_empty() || self.left_ds.is_empty() {
+            String::new()
+        } else {
+            format!("{}.{}", self.left_lib, self.left_ds)
+        };
+        let right = if self.right_lib.is_empty() || self.right_ds.is_empty() {
+            String::new()
+        } else {
+            format!("{}.{}", self.right_lib, self.right_ds)
+        };
+        (left, right)
+    }
+
+    fn cancel_active_qc_if_running(&mut self, cx: &mut App) {
+        if self.active_qc_completed {
+            self.active_qc_seq = None;
+            self.active_qc_completed = false;
+            return;
+        }
+        let Some(seq) = self.active_qc_seq.take() else { return };
+        if self.pending_seq.is_some() || self.full_job.is_some() || self.build_job.is_some() {
+            self.emit_qc(QcEvent::Cancelled { seq }, cx);
+        }
+    }
+
+    fn mark_active_qc_cancel_or_stale(&mut self, cx: &mut App) {
+        let Some(seq) = self.active_qc_seq.take() else { return };
+        if self.active_qc_completed {
+            self.active_qc_completed = false;
+            self.emit_qc(QcEvent::MarkedStale { seq }, cx);
+        } else if self.pending_seq.is_some() || self.full_job.is_some() || self.build_job.is_some() {
+            self.emit_qc(QcEvent::Cancelled { seq }, cx);
         }
     }
 
@@ -394,6 +450,7 @@ impl DiffView {
     }
 
     pub fn reset_for_new_workspace(&mut self, cx: &mut Context<Self>) {
+        self.cancel_active_qc_if_running(cx);
         self.libraries.clear();
         self.library_members.clear();
         self.loading_libs.clear();
@@ -422,11 +479,18 @@ impl DiffView {
     }
 
     pub fn mark_loading(&mut self, req: &CompareRequest, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        self.mark_loading_with_mode(req, false, window, cx)
+    }
+
+    fn mark_loading_with_mode(&mut self, req: &CompareRequest, full: bool, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        self.mark_active_qc_cancel_or_stale(cx);
         self.clear_comparison();
-        self.full_mode = false; // 自动打开的 PROC COMPARE 默认走快速模式。
+        self.full_mode = full;
         self.picker = None;
         let seq = next_diff_request();
         self.pending_seq = Some(seq);
+        self.active_qc_seq = Some(seq);
+        self.active_qc_completed = false;
         self.left_lib = req.base_lib.clone();
         self.left_ds = req.base_name.clone();
         self.right_lib = req.comp_lib.clone();
@@ -438,6 +502,20 @@ impl DiffView {
             let text = if req.tolerance > 0.0 { req.tolerance.to_string() } else { String::new() };
             self.tolerance_input.update(cx, |s, cx| s.set_value(text, window, cx));
         }
+        let mut hidden_columns: Vec<String> = self.hidden_columns.iter().cloned().collect();
+        hidden_columns.sort();
+        self.emit_qc(
+            QcEvent::Started {
+                seq,
+                left_table: req.base_label(),
+                right_table: req.comp_label(),
+                mode: if full { QcCompareMode::Full } else { QcCompareMode::Quick },
+                keys: req.keys.clone(),
+                tolerance: req.tolerance,
+                hidden_columns,
+            },
+            cx,
+        );
         self.status = DiffLoadStatus::Loading;
         let title = format!("QC: {} vs {}", req.base_label(), req.comp_label());
         (self.on_title_changed)(title, cx);
@@ -452,9 +530,10 @@ impl DiffView {
         cx: &mut Context<Self>,
     ) {
         if self.full_mode { return; }
-        self.pending_seq = None;
+        let failed_seq = self.pending_seq.take();
         // 引擎只负责读表。等待回执期间修改的主键和容差以界面为准。
         if !self.current_request().is_some_and(|cur| cur.same_pair(&req)) {
+            self.mark_active_qc_cancel_or_stale(cx);
             self.clear_comparison();
             cx.notify();
             return;
@@ -466,7 +545,14 @@ impl DiffView {
                 let tolerance = self.tolerance;
                 self.build_async(move || DiffData::build_configured(left, right, tolerance, hidden, keys), cx);
             }
-            Err(err) => self.status = DiffLoadStatus::Error(err),
+            Err(err) => {
+                if let Some(seq) = failed_seq.or(self.active_qc_seq.take()) {
+                    self.active_qc_seq = None;
+                    self.active_qc_completed = false;
+                    self.emit_qc(QcEvent::Failed { seq, error: err.clone() }, cx);
+                }
+                self.status = DiffLoadStatus::Error(err);
+            }
         }
         cx.notify();
     }
@@ -474,10 +560,30 @@ impl DiffView {
     fn rebuild_indices(&mut self, cx: &mut Context<Self>) {
         if self.full_mode {
             // 全量报告只对本次设置有效，不能用旧数据在本地重算。
+            self.mark_active_qc_cancel_or_stale(cx);
             self.clear_comparison();
             return;
         }
         let Some(mut data) = self.diff.clone() else { return };
+        self.mark_active_qc_cancel_or_stale(cx);
+        let new_seq = next_diff_request();
+        self.active_qc_seq = Some(new_seq);
+        self.active_qc_completed = false;
+        let (left_table, right_table) = self.table_labels();
+        let mut hidden_vec: Vec<String> = self.hidden_columns.iter().cloned().collect();
+        hidden_vec.sort();
+        self.emit_qc(
+            QcEvent::Started {
+                seq: new_seq,
+                left_table,
+                right_table,
+                mode: QcCompareMode::Quick,
+                keys: self.keys.clone(),
+                tolerance: self.tolerance,
+                hidden_columns: hidden_vec,
+            },
+            cx,
+        );
         let hidden = self.hidden_columns.clone();
         let keys = self.keys.clone();
         let tolerance = self.tolerance;
@@ -519,6 +625,20 @@ impl DiffView {
                 if changed {
                     this.rebuild_indices(cx);
                     return;
+                }
+                if let Some(seq) = this.active_qc_seq {
+                    this.active_qc_completed = true;
+                    let (left_table, right_table) = this.table_labels();
+                    let metrics = this.diff.as_ref().unwrap().metrics();
+                    this.emit_qc(
+                        QcEvent::QuickCompleted {
+                            seq,
+                            left_table,
+                            right_table,
+                            metrics,
+                        },
+                        cx,
+                    );
                 }
                 this.visible_cols = cols;
                 this.visible_rows = rows;
@@ -679,12 +799,23 @@ impl DiffView {
     fn set_full_mode(&mut self, full: bool, cx: &mut Context<Self>) {
         if self.full_mode == full { return; }
         // 只保留配置和列清单，不保留快速模式的 5 万行预览。
+        self.mark_active_qc_cancel_or_stale(cx);
         self.clear_comparison();
         self.full_mode = full;
         self.close_picker(cx);
     }
 
     pub(crate) fn load_failed(&mut self, cx: &mut Context<Self>) {
+        if let Some(seq) = self.active_qc_seq.take().or(self.pending_seq) {
+            self.active_qc_completed = false;
+            self.emit_qc(
+                QcEvent::Failed {
+                    seq,
+                    error: "SAS 引擎已停止，无法读取数据集".into(),
+                },
+                cx,
+            );
+        }
         self.clear_comparison();
         self.status = DiffLoadStatus::Error("SAS 引擎已停止，无法读取数据集".into());
         cx.notify();
@@ -703,14 +834,36 @@ impl DiffView {
         self.full_progress = None;
         match result {
             Ok(report) => {
+                let metrics = report.metrics().clone();
                 self.picker_columns = report.columns.clone();
                 self.status = DiffLoadStatus::Ready;
                 self.full_page = Some(ReportPage {
                     seq, report, index: 0, lines: Vec::new(), busy: false, notice: None,
                 });
+                self.active_qc_seq = Some(seq);
+                self.active_qc_completed = true;
+                let (left_table, right_table) = self.table_labels();
+                self.emit_qc(
+                    QcEvent::FullCompleted {
+                        seq,
+                        left_table,
+                        right_table,
+                        metrics,
+                    },
+                    cx,
+                );
                 self.load_full_page(0, cx);
             }
-            Err(e) => self.status = DiffLoadStatus::Error(e),
+            Err(e) => {
+                self.active_qc_seq = None;
+                self.active_qc_completed = false;
+                if e == FULL_CANCELLED_MSG {
+                    self.emit_qc(QcEvent::Cancelled { seq }, cx);
+                } else {
+                    self.emit_qc(QcEvent::Failed { seq, error: e.clone() }, cx);
+                }
+                self.status = DiffLoadStatus::Error(e);
+            }
         }
         cx.notify();
     }
@@ -795,8 +948,7 @@ impl DiffView {
         self.picker = None;
         self.picker_highlight = None;
         let full = self.full_mode;
-        let seq = self.mark_loading(&req, window, cx);
-        self.full_mode = full;
+        let seq = self.mark_loading_with_mode(&req, full, window, cx);
         let options = full.then(|| FullOptions {
             hidden: self.hidden_columns.clone(),
             active: Arc::downgrade(self.full_job.insert(Arc::new(()))),
@@ -2676,6 +2828,7 @@ impl Render for DiffView {
                 })
                 .child(Button::new("diff-full-cancel").small().label("取消比对")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.mark_active_qc_cancel_or_stale(cx);
                         this.clear_comparison();
                         this.copy_notice = Some("已取消本次全量比对".into());
                         cx.notify();

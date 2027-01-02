@@ -1782,7 +1782,7 @@ fn merge_top_border_metrics(above: Option<&[bool]>, row: &mut RowMetrics) {
     }
 }
 
-fn measure_band_height(
+pub(crate) fn measure_band_height(
     blocks: &[RtfBlock],
     fonts: &FontSet,
     setup: &PageSetup,
@@ -2089,4 +2089,13 @@ pub fn count_pages_parallel(
 #[allow(dead_code)]
 pub fn layout_page_count(document: &RtfDocument, fonts: &FontSet) -> usize {
     layout_pages(document, fonts).len()
+}
+
+pub(crate) fn measure_table_row_heights(table: &RtfTable, fonts: &FontSet) -> Vec<f64> {
+    let grid = TableGrid::new(table);
+    table
+        .rows
+        .iter()
+        .map(|row| measure_row_metrics(row, fonts, &grid, 1).height)
+        .collect()
 }

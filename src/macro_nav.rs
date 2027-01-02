@@ -557,76 +557,13 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-// ---------- SAS 词法辅助（跳过注释、单引号字符串、datalines） ----------
+// ---------- SAS 词法辅助（复用 sas_lexer 公共实现） ----------
 
-#[inline]
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-#[inline]
-fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 2;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            return i + 2;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_until_semicolon(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b';' {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_single_quoted(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-            } else {
-                return i + 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    bytes.len()
-}
-
-fn skip_datalines(text: &str, after_semi: usize, terminator: &str) -> usize {
-    let mut pos = after_semi;
-    while pos < text.len() {
-        let next_nl = text[pos..].find('\n').map_or(text.len(), |d| pos + d + 1);
-        let line = &text[pos..next_nl];
-        pos = next_nl;
-        if line.trim_start().starts_with(terminator) {
-            return pos;
-        }
-    }
-    text.len()
-}
-
-pub(crate) fn datalines_terminator(lower_word: &str) -> Option<&'static str> {
-    match lower_word {
-        "datalines" | "cards" | "lines" | "parmcards" => Some(";"),
-        "datalines4" | "cards4" | "lines4" | "parmcards4" => Some(";;;;"),
-        _ => None,
-    }
-}
+pub(crate) use crate::sas_lexer::datalines_terminator;
+use crate::sas_lexer::{
+    is_ident_cont, is_ident_start, skip_block_comment, skip_datalines,
+    skip_quoted_string as skip_single_quoted, skip_until_semicolon,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MacroRef {
@@ -1167,21 +1104,9 @@ fn split_sas_statements(text: &str) -> Vec<String> {
             continue;
         }
         if b == b'"' {
-            let mut j = i + 1;
-            while j < len {
-                if bytes[j] == b'"' {
-                    if j + 1 < len && bytes[j + 1] == b'"' {
-                        j += 2;
-                    } else {
-                        j += 1;
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            buf.push_str(&text[i..j]);
-            i = j;
+            let end = skip_single_quoted(bytes, i);
+            buf.push_str(&text[i..end]);
+            i = end;
             stmt_start = false;
             pending_data_end = None;
             continue;

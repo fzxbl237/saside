@@ -9,9 +9,13 @@
 - **SAS 9.4 集成**：在独立 STA 线程托管 SAS 工作区（COM `IDispatch` 后期绑定），支持本地与远程 IOM 连接，自动读取 SAS Enterprise Guide 已保存的服务器配置用于预填连接信息。
 - **编辑器**：SAS 语法高亮、代码折叠、查找/替换（当前文件与整个工作区 `Ctrl+Shift+F` / `Ctrl+Shift+H`）、跳转行、多标签页与面包屑。
 - **注解系统**：支持 `** @Annotation(...);` 与 `/* @Annotation(...) */` 两种写法，源码保持原生 SAS 兼容；提交前仅在内存中展开为校验宏，不修改源文件，并提供注解补全。
-- **运行与日志**：F8 运行全部、F3 运行选中；日志按 Statement / Note / Warning / Error 着色并统计数量，支持导出为带 UTF-8 BOM 的 Windows 文本。
+- **运行与日志**：F3 运行选中内容（无选区时运行当前文件全文）；日志按 Statement / Note / Warning / Error 着色并统计数量，支持问题筛选与「↑ 上一处 / ↓ 下一处」循环跳转，支持导出为带 UTF-8 BOM 的 Windows 文本。
 - **调试模式**：调试运行时代码副本改写（`LOG=LOG`），保留 `PRINT=`、`NEW` 与原有行号，便于定位输出。
-- **数据集对比**：内置数据对比引擎，支持数值/文本单元格比较、SAS Format 解析与差异视图。
+- **批量质量总览与 QC 汇总**：按批次查看运行状态、原始 ERROR/WARNING 计数、去重诊断组数、风险 NOTE 与依赖阻断情况，关联并汇总 `PROC COMPARE` 的快速/全量结果，支持导出不含敏感明细与绝对路径的 UTF-8 CSV 摘要。
+- **内存治理**：`saved_outputs` 按 64 MiB LRU 预算优先淘汰已关闭标签页的历史输出；单次运行日志（32 MiB，截断后保留 ERROR/WARNING/风险 NOTE）与 Listing（16 MiB）均有上限保护。
+- **数据集血缘与变更影响分析**：纯只读静态解析 `DATA`/`SET`/`MERGE`/`PROC`/`PROC SQL`/`%include` 并支持同文件唯一 `%let` 推断（运行时锁定仍保持保守不展开），叠加运行时观察到的输出并显式标记未解析动态宏表名，区分直接与间接下游，支持从编辑器光标与资源管理器右键直达并定位源码，不提交任何 SAS 代码。
+- **数据集浏览与对比**：支持百万行分页浏览、变量结构查看、单列快速统计（缺失率、唯一值、数值均值/分位/极值与高频值）、多选复制动画及内置数据对比引擎（数值/文本单元格比较、SAS Format 解析与差异视图）。
+- **快速出表（TFL / SOC-PT / Shift Table）**：在面板中点选逻辑库、数据集与变量（默认分母为 `ADAM.ADSL` 的 `TRT01AN` / `TRT01A`），内置 **SOC/PT 汇总表** 与 **Shift 偏移表**（支持二层跨列表头、基线后最差/末次/按访视、多种分类预设与分母口径）两个模块；直接调用自研 RTF 排版引擎精确测量折行与行高，高密度生成零超页的横向 ODS TAGSETS.RTF 三线表，支持内嵌实时预览、本地参数即时重排、另存为 `.rtf`、导出 PDF 或进入独立调列宽视图。
 - **RTF 报表排版**：自研 RTF 解析、断行、字体与排版引擎，计算真实页码与分节计划页码，支持导出 PDF / EMF。
 - **项目管理**：收藏项目、`projects.json` / `settings.json` 持久化、文件夹类型自动检测与资源管理器展开状态记忆。
 - **自动更新**：基于 GitHub Releases，通过 Windows 原生 WinHTTP 检查与下载更新（自动兼容系统代理与企业根证书），内置 ZIP 解压、CRC-32 与 PE 头校验及原位替换重启。
@@ -47,14 +51,22 @@ cargo build --release
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `F8` | 运行全部 |
-| `F3` | 运行选中内容 |
+| `F3` | 运行选中代码（无选区时运行全文） |
 | `Ctrl+S` / `Ctrl+N` / `Ctrl+O` | 保存 / 新建 / 打开文件 |
 | `Ctrl+F` / `Ctrl+H` | 文件内查找 / 替换 |
 | `Ctrl+Shift+F` / `Ctrl+Shift+H` | 工作区查找 / 替换 |
 | `Ctrl+G` | 跳转到行 |
+| `Ctrl+Space` | 触发代码补全 |
+| `Ctrl+/` / `Ctrl+Shift+/` | 注释 / 取消注释选中行 |
+| `Ctrl+Shift+L` / `Ctrl+Shift+U` | 选中文本转小写 / 转大写 |
+| `F12` / `Alt+Left` | 转到宏定义 / 返回上一位置 |
+| `Ctrl+K Ctrl+T` | 切换颜色主题 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做 |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` | 剪切 / 复制 / 粘贴 / 全选 |
+| `F2` / `Delete` | 资源管理器重命名 / 删除 |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 资源管理器复制 / 剪切 / 粘贴 |
+| `Shift+Alt+R` / `Shift+Alt+C` / `Ctrl+K Ctrl+Shift+C` | 在系统资源管理器中显示 / 复制绝对路径 / 复制相对路径 |
+| `Ctrl+C` / `Ctrl+Shift+C` / `Shift+Left` / `Shift+Right` | 数据集表格复制 / 带表头复制 / 扩展选区 |
 
 ## 配置与数据目录
 
@@ -71,17 +83,27 @@ IOM 连接也可通过环境变量提供默认值：`SASIDE_SAS_HOST`、`SASIDE_
 ```
 src/
 ├─ main.rs           程序入口、窗口与快捷键绑定
-├─ ui.rs             主界面（标题栏、活动栏、资源管理器、编辑器、日志/结果面板、状态栏）
+├─ ui/               主界面模块化目录（theme / workbench / bottom_panel / batch / lineage_view / modals / dataset_view / find / output / explorer_tree / mod / tests）
 ├─ projects.rs       项目管理与配置持久化
 ├─ explorer_state.rs 资源管理器展开状态
+├─ explorer_ops.rs   资源管理器文件操作（复制、移动、重命名、回收站删除）
 ├─ iom_config.rs     IOM 连接配置（DPAPI 加密密码）
-├─ syntax.rs         SAS 语法高亮
+├─ syntax.rs         SAS 语法高亮与括号配对
+├─ sas_lexer.rs      共享 SAS 词法原语（注释/引号/datalines/标识符）
 ├─ annotations.rs    SAS 注解系统（解析、展开、补全）
+├─ completion.rs     SAS 代码补全引擎
+├─ macro_nav.rs      宏定义索引与 `%include` 解析跳转
+├─ snippets.rs       代码片段管理与展开
+├─ dataset_grid.rs   数据集虚拟分页缓存与单元格多选
+├─ batch_overview.rs 批次质量总览、诊断摘要与变量结构逻辑
+├─ qc_summary.rs     QC 对比结果汇总与安全 CSV 导出
+├─ lineage.rs        数据集血缘与变更影响分析（纯静态解析与缓存索引）
 ├─ components.rs     分段器、Combobox 等通用控件
 ├─ updater.rs        GitHub Releases 自动更新
-├─ sas/              SAS 引擎与 COM 封装（com / engine / eg_config / log）
+├─ sas/              SAS 引擎与 COM 封装（com / eg_config / fast_io / log / engine/{mod,access,output,metadata,dataset_io,tests}）
 ├─ diff/             数据集对比引擎与视图（engine / sas_format / view）
-└─ rtf/              RTF 解析、字体、断行、排版与 PDF/EMF 导出
+├─ tfl/              快速出表工作台：SOC/PT 与 Shift 偏移表（mod / socpt / shift / view）
+└─ rtf/              RTF 解析、字体、断行、排版、高密度三线表生成与 PDF/EMF 导出
 assets/              应用图标与界面 SVG 图标
 ```
 

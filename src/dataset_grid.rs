@@ -727,6 +727,18 @@ impl VirtualPageCache {
             .map(Vec::as_slice)
     }
 
+    /// 遍历当前内存中已加载的全部数据行（第 0 页 + 分页缓存中的已加载页）。
+    pub fn iter_cached_rows<'a>(&'a self, page0: &'a [Vec<String>]) -> impl Iterator<Item = &'a [String]> {
+        let mut page_indices: Vec<usize> = self.pages.keys().copied().collect();
+        page_indices.sort_unstable();
+        page0.iter().map(Vec::as_slice).chain(
+            page_indices
+                .into_iter()
+                .filter_map(|ix| self.pages.get(&ix).map(|(rows, _)| rows.iter().map(Vec::as_slice)))
+                .flatten(),
+        )
+    }
+
     pub fn missing_pages_for_visible(&self, page0_len: usize) -> Vec<usize> {
         if !self.is_virtual(page0_len) || self.total_rows == 0 || self.visible_rows.is_empty() {
             return Vec::new();
@@ -1217,5 +1229,202 @@ mod tests {
         assert_eq!(flash.cell_intensity(1, 1, t0), 1.0);
         assert_eq!(flash.cell_intensity(2, 2, t0 + Duration::from_millis(150)), i_150);
         assert_eq!(flash.cell_intensity(0, 0, t0), 0.0);
+    }
+
+    #[test]
+    fn column_quick_stats_handles_numeric_missing_and_top_values() {
+        let vals = ["10", "20", ".", "", "30", "20"];
+        let stats = compute_column_quick_stats(
+            "ADAM.ADSL".into(),
+            "AGE".into(),
+            6,
+            vals.iter().copied(),
+        );
+        assert_eq!(stats.loaded_rows, 6);
+        assert_eq!(stats.non_missing, 4);
+        assert_eq!(stats.missing, 2);
+        assert_eq!(stats.unique_non_missing, 3);
+        assert!(!stats.is_partial_sample);
+        let num = stats.numeric.as_ref().unwrap();
+        assert_eq!(num.count, 4);
+        assert_eq!(num.min, 10.0);
+        assert_eq!(num.max, 30.0);
+        assert_eq!(num.mean, 20.0);
+        assert_eq!(num.median, 20.0);
+        assert_eq!(stats.top_values[0], ("20".to_string(), 2));
+        let summary = stats.format_summary_text();
+        assert!(summary.contains("ADAM.ADSL.AGE"));
+        assert!(summary.contains("均值: 20"));
+    }
+
+    #[test]
+    fn column_quick_stats_handles_character_and_partial_sample() {
+        let vals = ["M", "F", "F", "M", "F", ""];
+        let stats = compute_column_quick_stats(
+            "SDTM.DM".into(),
+            "SEX".into(),
+            100,
+            vals.iter().copied(),
+        );
+        assert!(stats.is_partial_sample);
+        assert_eq!(stats.loaded_rows, 6);
+        assert_eq!(stats.total_rows, 100);
+        assert!(stats.numeric.is_none());
+        assert_eq!(stats.non_missing, 5);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(stats.top_values, vec![("F".into(), 3), ("M".into(), 2)]);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumericColumnStats {
+    pub count: usize,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub median: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnQuickStats {
+    pub dataset_label: String,
+    pub column_name: String,
+    pub loaded_rows: usize,
+    pub total_rows: usize,
+    pub is_partial_sample: bool,
+    pub non_missing: usize,
+    pub missing: usize,
+    pub unique_non_missing: usize,
+    pub numeric: Option<NumericColumnStats>,
+    pub top_values: Vec<(String, usize)>,
+}
+
+impl ColumnQuickStats {
+    pub fn missing_pct(&self) -> f64 {
+        if self.loaded_rows == 0 {
+            0.0
+        } else {
+            (self.missing as f64) * 100.0 / (self.loaded_rows as f64)
+        }
+    }
+
+    pub fn format_summary_text(&self) -> String {
+        let mut out = format!(
+            "{}.{} — 已加载 {} / {} 行{}\n非空: {} | 缺失: {} ({:.1}%) | 唯一值: {}\n",
+            self.dataset_label,
+            self.column_name,
+            self.loaded_rows,
+            self.total_rows,
+            if self.is_partial_sample { "（部分采样）" } else { "" },
+            self.non_missing,
+            self.missing,
+            self.missing_pct(),
+            self.unique_non_missing,
+        );
+        if let Some(n) = &self.numeric {
+            out.push_str(&format!(
+                "数值统计 — 最小: {} | 中位: {} | 均值: {} | 最大: {}\n",
+                format_stat_num(n.min),
+                format_stat_num(n.median),
+                format_stat_num(n.mean),
+                format_stat_num(n.max),
+            ));
+        }
+        if !self.top_values.is_empty() {
+            out.push_str("高频取值:\n");
+            for (val, cnt) in &self.top_values {
+                let pct = if self.non_missing == 0 {
+                    0.0
+                } else {
+                    (*cnt as f64) * 100.0 / (self.non_missing as f64)
+                };
+                out.push_str(&format!("  {val}\t{cnt} ({pct:.1}%)\n"));
+            }
+        }
+        out
+    }
+}
+
+pub fn format_stat_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{:.0}", v)
+    } else {
+        let s = format!("{:.4}", v);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+pub fn compute_column_quick_stats<'a>(
+    dataset_label: String,
+    column_name: String,
+    total_rows: usize,
+    values: impl Iterator<Item = &'a str>,
+) -> ColumnQuickStats {
+    let mut loaded_rows = 0usize;
+    let mut missing = 0usize;
+    let mut non_missing = 0usize;
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    let mut all_numeric = true;
+    let mut nums: Vec<f64> = Vec::new();
+
+    for raw in values {
+        loaded_rows += 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            missing += 1;
+            continue;
+        }
+        non_missing += 1;
+        *freq.entry(trimmed.to_string()).or_insert(0) += 1;
+        if all_numeric {
+            match trimmed.parse::<f64>() {
+                Ok(v) if v.is_finite() => nums.push(v),
+                _ => {
+                    all_numeric = false;
+                    nums.clear();
+                }
+            }
+        }
+    }
+
+    let unique_non_missing = freq.len();
+    let mut top_values: Vec<(String, usize)> = freq.into_iter().collect();
+    top_values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_values.truncate(8);
+
+    let numeric = if all_numeric && !nums.is_empty() {
+        nums.sort_by(f64::total_cmp);
+        let count = nums.len();
+        let min = nums[0];
+        let max = nums[count - 1];
+        let sum: f64 = nums.iter().copied().sum();
+        let mean = sum / (count as f64);
+        let median = if count % 2 == 1 {
+            nums[count / 2]
+        } else {
+            (nums[count / 2 - 1] + nums[count / 2]) / 2.0
+        };
+        Some(NumericColumnStats {
+            count,
+            min,
+            max,
+            mean,
+            median,
+        })
+    } else {
+        None
+    };
+
+    ColumnQuickStats {
+        dataset_label,
+        column_name,
+        loaded_rows,
+        total_rows: total_rows.max(loaded_rows),
+        is_partial_sample: loaded_rows < total_rows,
+        non_missing,
+        missing,
+        unique_non_missing,
+        numeric,
+        top_values,
     }
 }

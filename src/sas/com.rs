@@ -195,7 +195,10 @@ impl Var {
                     .map_err(|e| format!("读取单元格失败: {e}"))?;
                 match unsafe { cell.0.Anonymous.Anonymous.vt } {
                     VT_NULL | VT_EMPTY => row.push(String::new()),
-                    VT_BSTR => row.push(cell.as_bstr().unwrap()),
+                    VT_BSTR => row.push(
+                        cell.as_bstr()
+                            .ok_or_else(|| "SAS 返回了无效的字符串单元格 (VT_BSTR)".to_string())?,
+                    ),
                     vt => return Err(format!("SAS 未返回格式化文本 (VT={})", vt.0)),
                 }
             }

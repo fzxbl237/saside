@@ -1,6 +1,6 @@
 [package]
 name = "saside"
-version = "0.1.27"
+version = "0.1.28"
 edition = "2024"
 
 [dependencies]
@@ -38,3 +38,8 @@ gpui-kit = { version = "1.1", features = ["test-support"] }
 
 [profile.dev]
 opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

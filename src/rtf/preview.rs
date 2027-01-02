@@ -83,6 +83,7 @@ pub struct RtfPreviewView {
     pub source_path: PathBuf,
     pub display_key: String,
     pub title: String,
+    compact_embed: bool,
 
     status: PreviewLoadStatus,
     doc: Option<Arc<RtfDocument>>,
@@ -142,8 +143,12 @@ fn run_color_from_int(color_index: i32, doc: &RtfDocument) -> Hsla {
 
 fn compute_load(path: PathBuf) -> Result<LoadedDocument, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("读取 RTF 失败: {e}"))?;
-    let planned_pages = count_scheduled_pages(&bytes);
-    let doc = Arc::new(RtfParser::new(&bytes).parse());
+    compute_load_bytes(&bytes)
+}
+
+fn compute_load_bytes(bytes: &[u8]) -> Result<LoadedDocument, String> {
+    let planned_pages = count_scheduled_pages(bytes);
+    let doc = Arc::new(RtfParser::new(bytes).parse());
     let fonts = Arc::new(FontSet::load(&doc)?);
     let groups = extract_table_column_groups(&doc);
     let cancel = AtomicU64::new(0);
@@ -305,6 +310,32 @@ impl RtfPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut view = Self::new_inner(source_path.clone(), display_key, title, false, window, cx);
+        view.start_load(source_path, window, cx);
+        view
+    }
+
+    pub fn new_from_bytes(
+        bytes: Arc<Vec<u8>>,
+        display_key: String,
+        title: String,
+        compact_embed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new_inner(PathBuf::new(), display_key, title, compact_embed, window, cx);
+        view.start_load_bytes(bytes, window, cx);
+        view
+    }
+
+    fn new_inner(
+        source_path: PathBuf,
+        display_key: String,
+        title: String,
+        compact_embed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let page_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("页码");
             s.set_value("1", window, cx);
@@ -339,10 +370,11 @@ impl RtfPreviewView {
             }
         }));
 
-        let mut view = Self {
-            source_path: source_path.clone(),
+        Self {
+            source_path,
             display_key,
             title,
+            compact_embed,
             status: PreviewLoadStatus::Loading,
             doc: None,
             fonts: None,
@@ -376,13 +408,28 @@ impl RtfPreviewView {
             _load_task: None,
             _bg_check_task: None,
             _subs: subs,
-        };
-        view.start_load(source_path, window, cx);
-        view
+        }
     }
 
     pub fn reload(&mut self, source_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.source_path = source_path.clone();
+        self.reset_for_reload();
+        self.start_load(source_path, window, cx);
+        cx.notify();
+    }
+
+    pub fn reload_bytes(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_for_reload();
+        self.start_load_bytes(bytes, window, cx);
+        cx.notify();
+    }
+
+    fn reset_for_reload(&mut self) {
         self.status = PreviewLoadStatus::Loading;
         self.doc = None;
         self.fonts = None;
@@ -398,8 +445,6 @@ impl RtfPreviewView {
         self.layout_gen = self.layout_gen.wrapping_add(1);
         self.cancel_gen.store(self.layout_gen, Ordering::Relaxed);
         self._bg_check_task = None;
-        self.start_load(source_path, window, cx);
-        cx.notify();
     }
 
     fn start_load(&mut self, source_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,42 +452,63 @@ impl RtfPreviewView {
         let expected_gen = self.layout_gen;
         let task = cx.spawn_in(window, async move |this, cx| {
             let loaded = executor.spawn(async move { compute_load(source_path) }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.layout_gen != expected_gen {
-                    return;
-                }
-                match loaded {
-                    Ok(data) => {
-                        this.planned_pages = data.planned_pages;
-                        this.doc = Some(data.doc);
-                        this.fonts = Some(data.fonts);
-                        this.groups = data.groups;
-                        this.active_group = 0;
-                        this.base_col = this
-                            .groups
-                            .first()
-                            .map(TableColumnGroup::default_base_col)
-                            .unwrap_or(0);
-                        this.widths_twips = this
-                            .groups
-                            .first()
-                            .map(|g| g.default_widths_twips.clone())
-                            .unwrap_or_default();
-                        this.report = Some(data.report);
-                        this.page_cache.clear();
-                        this.page_cache.push_back((0, data.first_section_pages));
-                        this.current_page = 1;
-                        this.status = PreviewLoadStatus::Ready;
-                        this.sync_page_input(window, cx);
-                    }
-                    Err(err) => {
-                        this.status = PreviewLoadStatus::Error(err);
-                    }
-                }
-                cx.notify();
-            });
+            Self::finish_load_task(this, expected_gen, loaded, cx);
         });
         self._load_task = Some(task);
+    }
+
+    fn start_load_bytes(&mut self, bytes: Arc<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        let expected_gen = self.layout_gen;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let loaded = executor
+                .spawn(async move { compute_load_bytes(&bytes) })
+                .await;
+            Self::finish_load_task(this, expected_gen, loaded, cx);
+        });
+        self._load_task = Some(task);
+    }
+
+    fn finish_load_task(
+        this: WeakEntity<Self>,
+        expected_gen: u64,
+        loaded: Result<LoadedDocument, String>,
+        cx: &mut AsyncWindowContext,
+    ) {
+        let _ = this.update_in(cx, |this, window, cx| {
+            if this.layout_gen != expected_gen {
+                return;
+            }
+            match loaded {
+                Ok(data) => {
+                    this.planned_pages = data.planned_pages;
+                    this.doc = Some(data.doc);
+                    this.fonts = Some(data.fonts);
+                    this.groups = data.groups;
+                    this.active_group = 0;
+                    this.base_col = this
+                        .groups
+                        .first()
+                        .map(TableColumnGroup::default_base_col)
+                        .unwrap_or(0);
+                    this.widths_twips = this
+                        .groups
+                        .first()
+                        .map(|g| g.default_widths_twips.clone())
+                        .unwrap_or_default();
+                    this.report = Some(data.report);
+                    this.page_cache.clear();
+                    this.page_cache.push_back((0, data.first_section_pages));
+                    this.current_page = 1;
+                    this.status = PreviewLoadStatus::Ready;
+                    this.sync_page_input(window, cx);
+                }
+                Err(err) => {
+                    this.status = PreviewLoadStatus::Error(err);
+                }
+            }
+            cx.notify();
+        });
     }
 
     // ---------- 公开/测试辅助接口 ----------
@@ -1817,6 +1883,9 @@ impl RtfPreviewView {
                         return;
                     }
                     down_app.update(cx, |this, cx| {
+                        if this.compact_embed {
+                            return;
+                        }
                         let in_vp = bounds.contains(&event.position);
                         let in_ruler = this
                             .ruler_bounds_cell
@@ -2238,9 +2307,11 @@ impl Render for RtfPreviewView {
             .min_w_0()
             .bg(colors.background)
             .child(self.render_toolbar(&entity, cx))
-            .child(self.render_copy_bar(&entity, cx))
-            .child(self.render_column_strip(&entity, cx))
-            .child(sticky_ruler)
+            .when(!self.compact_embed, |el| {
+                el.child(self.render_copy_bar(&entity, cx))
+                    .child(self.render_column_strip(&entity, cx))
+                    .child(sticky_ruler)
+            })
             .child(
                 div()
                     .relative()
