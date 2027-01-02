@@ -1103,25 +1103,31 @@ impl IdeApp {
                 .h(px(self.panel_height))
                 .w_full()
                 .flex_none()
-                .bg(hsla(CHROME_BG))
-                .border_t_1()
-                .border_color(hsla(PANEL_BORDER)),
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(hsla(SURFACE))
+                .border_1()
+                .border_color(hsla(BORDER)),
             DockTarget::Left => v_flex()
                 .relative()
                 .w(px(self.panel_width))
                 .h_full()
                 .flex_none()
-                .bg(hsla(CHROME_BG))
-                .border_r_1()
-                .border_color(hsla(PANEL_BORDER)),
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(hsla(SURFACE))
+                .border_1()
+                .border_color(hsla(BORDER)),
             DockTarget::Right => v_flex()
                 .relative()
                 .w(px(self.panel_width))
                 .h_full()
                 .flex_none()
-                .bg(hsla(CHROME_BG))
-                .border_l_1()
-                .border_color(hsla(PANEL_BORDER)),
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(hsla(SURFACE))
+                .border_1()
+                .border_color(hsla(BORDER)),
         };
         let sash = match self.panel_dock {
             DockTarget::Bottom => resize_sash(
@@ -1282,24 +1288,25 @@ impl IdeApp {
         let status_app = entity.clone();
         let iom_app = entity.clone();
         h_flex()
-            .h(px(22.))
+            .h(px(26.))
             .flex_none()
             .w_full()
-            .px(px(10.))
+            .px(px(12.))
             .gap_3()
             .items_center()
-            .bg(hsla(CHROME_BG))
+            .bg(hsla(TITLE_ACTIVITY_BG))
             .border_t_1()
             .border_color(hsla(BORDER))
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .text_color(hsla(STATUS_FG))
             .child(
                 h_flex()
                     .id("status-connection")
                     .gap_1p5()
                     .items_center()
-                    .px(px(4.))
-                    .rounded(px(3.))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(999.))
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(HOVER_BG)))
                     .on_click(move |_, window, cx| {
@@ -1307,7 +1314,7 @@ impl IdeApp {
                             this.open_iom_connect_modal(window, cx)
                         });
                     })
-                    .child(div().size(px(8.)).rounded_full().bg(status_color))
+                    .child(div().size(px(7.)).rounded_full().bg(status_color))
                     .child(div().child(match &self.stop_request {
                         Some(_) if self.resetting_libraries => "重置逻辑库已排队，等待当前 SAS 调用返回".to_string(),
                         Some(stop) if stop.timed_out => "停止等待超时，SAS 可能仍在执行".to_string(),
@@ -1321,8 +1328,9 @@ impl IdeApp {
                     .flex_none()
                     .gap_1()
                     .items_center()
-                    .px(px(5.))
-                    .rounded(px(3.))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(5.))
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(HOVER_BG)))
                     .on_click(move |_, window, cx| {
@@ -1338,25 +1346,33 @@ impl IdeApp {
             .child(
                 div()
                     .text_color(hsla(MUTED_DIM))
-                    .child("F3 运行 · Ctrl+F 编辑器/日志查找 · Ctrl+H 替换 · Ctrl+G 跳转到行 · Ctrl+S 保存"),
+                    .child("F3 运行 · Ctrl+S 保存 · Ctrl+Shift+F 搜索"),
             )
             .child(position)
-            .child(div().child("空格: 4"))
             .when_some(self.active_tab().filter(|t| t.is_editor()), |s, tab| {
                 let encoding = source_encoding(tab.disk_stamp.as_ref()).unwrap_or(if tab.is_sas() {
                     SourceEncoding::Utf8Bom
                 } else { SourceEncoding::Utf8 });
-                s.child(div().child(encoding.label()))
+                s.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(hsla(HOVER_BG).opacity(0.6))
+                        .child(encoding.label()),
+                )
             })
-            .child(div().child("LF"))
             .when_some(self.active_tab().filter(|t| t.is_editor()), |s, tab| {
-                s.child(div().child(if tab.is_sas() { "SAS" } else { "纯文本" }))
+                s.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(hsla(ACCENT).opacity(0.14))
+                        .text_color(hsla(ACCENT))
+                        .child(if tab.is_sas() { "SAS" } else { "文本" }),
+                )
             })
-            .child(
-                Icon::new(IconName::Bell)
-                    .with_size(px(14.))
-                    .text_color(hsla(FG)),
-            )
             .child({
                 let upd_app = entity.clone();
                 let (label, fg, bg) = match &self.update_status {

@@ -229,6 +229,12 @@ impl IdeApp {
             .item(menu_item(&e, "快速出表 · Shift 偏移表…", |this, w, cx| {
                 this.open_tfl_builder_tab(Some(crate::tfl::TflModule::Shift), None, w, cx)
             }))
+            .item(menu_item(&e, "快速出表 · Change from Baseline 较基线变化…", |this, w, cx| {
+                this.open_tfl_builder_tab(Some(crate::tfl::TflModule::ChangeFromBaseline), None, w, cx)
+            }))
+            .item(menu_item(&e, "快速出表 · Baseline Summary 基线汇总…", |this, w, cx| {
+                this.open_tfl_builder_tab(Some(crate::tfl::TflModule::BaselineSummary), None, w, cx)
+            }))
             .item(menu_item(&e, "数据集血缘与影响分析…", |this, w, cx| {
                 this.open_lineage_tab(None, w, cx)
             }))
@@ -391,56 +397,151 @@ impl IdeApp {
             })
             .dropdown_menu(edit_menu);
 
+        let (sas_dot_color, sas_short_label) = match &self.status {
+            EngineStatus::Connecting => (hsla(WARNING_FG), "连接中"),
+            EngineStatus::Ready => (hsla(SUCCESS_FG), "SAS 就绪"),
+            EngineStatus::Running => (hsla(INFO_FG), "运行中"),
+            EngineStatus::Failed(_) => (hsla(ERROR_FG), "未连接"),
+        };
+        let proj_app = entity.clone();
         let left = h_flex()
             .h_full()
             .items_center()
-            .gap_0p5()
+            .gap(px(4.))
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
-                    .pl(px(4.))
+                    .gap(px(7.))
+                    .pl(px(8.))
                     .pr(px(6.))
                     .child(img(APP_LOGO.clone()).size(px(20.)).flex_none())
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(hsla(FG_BRIGHT))
-                            .child("SAS IDE"),
+                            .child("SASIDE"),
                     ),
             )
+            .child(
+                h_flex()
+                    .id("titlebar-workspace-pill")
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(999.))
+                    .bg(hsla(SURFACE))
+                    .border_1()
+                    .border_color(hsla(BORDER))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(HOVER_BG)).border_color(hsla(STRONG_BORDER)))
+                    .on_click(move |_, window, cx| {
+                        proj_app.update(cx, |this, cx| this.open_project_picker(false, window, cx));
+                    })
+                    .child(svg_icon(ICON_FOLDER, 12., hsla(FOLDER_ICON)))
+                    .child(
+                        div()
+                            .max_w(px(150.))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(FG))
+                            .child(ws_name),
+                    ),
+            )
+            .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(hsla(BORDER)))
             .child(menu_btn("menu-file", "文件").dropdown_menu(file_menu))
             .child(edit_button)
             .child(menu_btn("menu-run", "运行").dropdown_menu(run_menu))
             .child(theme_menu_button(menu_btn("menu-view", "视图"), entity).dropdown_menu(view_menu))
             .child(menu_btn("menu-help", "帮助").dropdown_menu(help_menu));
 
-        let command_center = div()
-            .id("command-center")
-            .absolute()
-            .top(px(5.))
-            .left(relative(0.5))
-            .ml(px(-210.))
-            .w(px(420.))
-            .h(px(24.))
-            .px(px(10.))
-            .flex()
+        let run_pill_app = entity.clone();
+        let sas_pill_app = entity.clone();
+        let right_actions = h_flex()
+            .h_full()
             .items_center()
-            .justify_center()
-            .gap_1p5()
-            .rounded(px(6.))
-            .bg(hsla(EDITOR_BG))
-            .border_1()
-            .border_color(hsla(BORDER))
-            .cursor_pointer()
-            .hover(|s| s.bg(hsla(SURFACE)).border_color(hsla(INPUT_HOVER)))
-            .child(svg_icon(ICON_SEARCH, 13., hsla(MUTED)))
+            .gap(px(6.))
+            .pr(px(14.))
+            .child(if running {
+                h_flex()
+                    .id("titlebar-run-btn")
+                    .h(px(22.))
+                    .px(px(9.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(px(999.))
+                    .bg(hsla(ERROR_BG))
+                    .border_1()
+                    .border_color(hsla(ERROR_FG).opacity(0.55))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(ERROR_FG))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .on_click(move |_, window, cx| {
+                        run_pill_app.update(cx, |this, cx| this.cancel_run(window, cx));
+                    })
+                    .child(svg_icon(ICON_STOP_ROUNDED, 11., hsla(ERROR_FG)))
+                    .child("停止")
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .id("titlebar-run-btn")
+                    .h(px(22.))
+                    .px(px(10.))
+                    .gap(px(4.))
+                    .items_center()
+                    .rounded(px(999.))
+                    .when(can_run, |s| {
+                        s.bg(hsla(ACCENT))
+                            .text_color(hsla(ON_ACCENT))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(ACCENT_HOVER)))
+                            .on_click(move |_, window, cx| {
+                                run_pill_app.update(cx, |this, cx| this.run_selection(window, cx));
+                            })
+                    })
+                    .when(!can_run, |s| {
+                        s.bg(hsla(HOVER_BG))
+                            .text_color(hsla(MUTED_DIM))
+                            .opacity(0.65)
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(svg_icon(
+                        ICON_PLAY,
+                        11.,
+                        hsla(if can_run { ON_ACCENT } else { MUTED_DIM }),
+                    ))
+                    .child("运行 F3")
+                    .into_any_element()
+            })
             .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(hsla(FG))
-                    .child(ws_name),
+                h_flex()
+                    .id("titlebar-sas-status")
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(999.))
+                    .bg(hsla(SURFACE))
+                    .border_1()
+                    .border_color(hsla(BORDER))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(HOVER_BG)).border_color(hsla(STRONG_BORDER)))
+                    .on_click(move |_, window, cx| {
+                        sas_pill_app.update(cx, |this, cx| this.open_iom_connect_modal(window, cx));
+                    })
+                    .child(div().size(px(7.)).rounded_full().bg(sas_dot_color))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(FG))
+                            .child(sas_short_label),
+                    ),
             );
 
         let app = entity.clone();
@@ -450,20 +551,26 @@ impl IdeApp {
             })
             .bg(hsla(TITLE_ACTIVITY_BG))
             .border_color(hsla(BORDER))
-            .child(left)
-            .child(command_center)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_between()
+                    .child(left)
+                    .child(right_actions),
+            )
     }
 
-    // ---------- 活动栏 ----------
+    // ---------- 导航栏（Labeled Studio Rail） ----------
     pub(super) fn render_activity_bar(&self, entity: &Entity<IdeApp>) -> impl IntoElement {
         let mut top_items: Vec<AnyElement> = Vec::new();
         for view in [
             ActivityView::Explorer,
-            ActivityView::Projects,
-            ActivityView::Search,
-            ActivityView::SourceControl,
+            ActivityView::Tables,
             ActivityView::Run,
-            ActivityView::Extensions,
+            ActivityView::Search,
+            ActivityView::Projects,
         ] {
             let active = self.sidebar_visible && self.active_view == view;
             let app = entity.clone();
@@ -471,41 +578,91 @@ impl IdeApp {
                 div()
                     .id(("activity", view as usize))
                     .test_support()
+                    .relative()
                     .w_full()
-                    .h(px(48.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(hsla(HOVER_BG)))
                     .on_click(move |_, window, cx| {
                         app.update(cx, |this, cx| this.activate_view(view, window, cx));
                     })
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(12.))
+                                .bottom(px(12.))
+                                .w(px(3.))
+                                .rounded_r(px(3.))
+                                .bg(hsla(ACCENT)),
+                        )
+                    })
                     .child(
-                        div()
-                            .size(px(40.))
-                            .rounded(px(8.))
-                            .flex()
+                        v_flex()
+                            .w(px(48.))
+                            .h(px(46.))
+                            .rounded(px(10.))
                             .items_center()
                             .justify_center()
-                            .when(active, |s| s.bg(hsla(HOVER_BG)))
+                            .gap(px(3.))
+                            .when(active, |s| s.bg(hsla(ACCENT).opacity(0.14)))
+                            .when(!active, |s| s.hover(|s| s.bg(hsla(HOVER_BG))))
                             .child(svg_icon(
                                 view.icon(),
-                                24.,
-                                hsla(if active { ICON_ACTIVE } else { ICON_IDLE }),
-                            )),
+                                18.,
+                                hsla(if active { ACCENT } else { ICON_IDLE }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(hsla(if active { FG_BRIGHT } else { MUTED }))
+                                    .child(view.short_label()),
+                            ),
                     )
                     .into_any_element(),
             );
         }
 
+        let diff_shortcut = {
+            let app = entity.clone();
+            icon_action(
+                "activity-diff",
+                svg_icon(ICON_QC_DIFF, 17., hsla(ICON_IDLE)),
+                34.,
+                17.,
+                hsla(ICON_IDLE),
+                hsla(HOVER_BG),
+                move |_, window, cx| app.update(cx, |this, cx| this.open_diff_tab(None, window, cx)),
+            )
+            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("数据集 QC 对比").build(w, cx))
+        };
+        let lineage_shortcut = {
+            let app = entity.clone();
+            icon_action(
+                "activity-lineage",
+                svg_icon(ICON_LINEAGE, 17., hsla(ICON_IDLE)),
+                34.,
+                17.,
+                hsla(ICON_IDLE),
+                hsla(HOVER_BG),
+                move |_, window, cx| app.update(cx, |this, cx| this.open_lineage_tab(None, window, cx)),
+            )
+            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("数据集血缘与影响分析").build(w, cx))
+        };
         let account = {
             let app = entity.clone();
             icon_action(
                 "activity-account",
-                svg_icon(ICON_ACCOUNT, 24., hsla(ICON_IDLE)),
-                40.,
-                24.,
+                svg_icon(ICON_ACCOUNT, 17., hsla(ICON_IDLE)),
+                34.,
+                17.,
                 hsla(ICON_IDLE),
                 hsla(HOVER_BG),
                 move |_, _, cx| app.update(cx, |this, cx| this.show_about(cx)),
@@ -514,7 +671,7 @@ impl IdeApp {
         let settings = {
             let app = entity.clone();
             let button = Button::new("activity-settings").ghost().dropdown_caret(false)
-                .size(px(40.)).icon(svg_icon(ICON_SETTINGS, 24., hsla(ICON_IDLE))).tooltip("设置");
+                .size(px(34.)).icon(svg_icon(ICON_SETTINGS, 17., hsla(ICON_IDLE))).tooltip("设置");
             theme_menu_button(button, entity).dropdown_menu(move |menu, _, _| {
                 menu.item(theme_menu_item(&app))
                     .item(menu_item(&app, "快捷键说明", |this, _, cx| this.show_shortcuts(cx)))
@@ -529,15 +686,339 @@ impl IdeApp {
             .h_full()
             .flex_none()
             .items_center()
-            .py_1()
-            .gap_0p5()
+            .py(px(8.))
+            .gap(px(4.))
             .bg(hsla(TITLE_ACTIVITY_BG))
             .border_r_1()
             .border_color(hsla(BORDER))
             .children(top_items)
             .child(div().flex_1())
-            .child(account)
+            .child(div().w(px(28.)).h(px(1.)).bg(hsla(BORDER)).my(px(4.)))
+            .child(diff_shortcut)
+            .child(lineage_shortcut)
             .child(settings)
+            .child(account)
+    }
+
+    // ---------- 自动出表侧边栏 ----------
+    pub(super) fn render_tables_sidebar(
+        &self,
+        entity: &Entity<IdeApp>,
+        _cx: &Context<IdeApp>,
+    ) -> AnyElement {
+        let launch_card = |id: &'static str,
+                           icon: &'static [u8],
+                           tint: Swatch,
+                           title: &'static str,
+                           desc: &'static str,
+                           module: crate::tfl::TflModule| {
+            let app = entity.clone();
+            h_flex()
+                .id(id)
+                .test_support()
+                .w_full()
+                .p(px(10.))
+                .gap(px(10.))
+                .items_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(hsla(BORDER))
+                .bg(hsla(EDITOR_BG))
+                .cursor_pointer()
+                .hover(|s| s.border_color(hsla(ACCENT).opacity(0.6)).bg(hsla(HOVER_BG)))
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.open_tfl_builder_tab(Some(module), None, window, cx)
+                    });
+                })
+                .child(
+                    div()
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded(px(8.))
+                        .bg(hsla(tint).opacity(0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_icon(icon, 16., hsla(tint))),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(FG_BRIGHT))
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(hsla(MUTED))
+                                .truncate()
+                                .child(desc),
+                        ),
+                )
+                .child(svg_icon(ICON_CHEVRON_RIGHT, 14., hsla(MUTED_DIM)))
+        };
+
+        let adam_loaded = self.library_members.get("ADAM");
+        let adam_exists = self.libraries.iter().any(|l| l.name.eq_ignore_ascii_case("ADAM"));
+        let quick_ds_section: AnyElement = match adam_loaded {
+            Some(LibMembers::Ready(list)) if !list.is_empty() => {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for ds in list.iter().take(8) {
+                    let up = ds.name.to_ascii_uppercase();
+                    let (label, target_mod, badge_color) = if up == "ADSL" {
+                        ("基线汇总", crate::tfl::TflModule::BaselineSummary, SUCCESS_FG)
+                    } else if up == "ADAE" {
+                        ("SOC/PT", crate::tfl::TflModule::SocPt, ACCENT)
+                    } else if up == "ADLB" {
+                        ("Shift", crate::tfl::TflModule::Shift, INFO_FG)
+                    } else if matches!(up.as_str(), "ADVS" | "ADEG" | "ADQS" | "ADEFF") {
+                        ("基线变化", crate::tfl::TflModule::ChangeFromBaseline, WARNING_FG)
+                    } else {
+                        ("出表", crate::tfl::TflModule::SocPt, MUTED)
+                    };
+                    let app = entity.clone();
+                    let ds_name = ds.name.clone();
+                    rows.push(
+                        h_flex()
+                            .id(format!("tables-ds-{up}"))
+                            .test_support()
+                            .w_full()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(HOVER_BG)))
+                            .on_click(move |_, window, cx| {
+                                let name = ds_name.clone();
+                                app.update(cx, |this, cx| {
+                                    this.open_tfl_builder_tab(
+                                        Some(target_mod),
+                                        Some(("ADAM".into(), name)),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            })
+                            .child(dataset_icon(14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(hsla(FG))
+                                    .child(format!("ADAM.{}", ds.name)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(hsla(badge_color).opacity(0.14))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(badge_color))
+                                    .child(label),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                v_flex().w_full().gap(px(2.)).children(rows).into_any_element()
+            }
+            Some(LibMembers::Loading) => div()
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(hsla(BORDER))
+                .bg(hsla(EDITOR_BG))
+                .text_size(px(11.5))
+                .text_color(hsla(MUTED))
+                .child("正在读取 ADAM 逻辑库成员…")
+                .into_any_element(),
+            _ => {
+                let open_app = entity.clone();
+                let load_app = entity.clone();
+                v_flex()
+                    .w_full()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(hsla(BORDER))
+                    .bg(hsla(EDITOR_BG))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(hsla(MUTED))
+                            .child(if adam_exists {
+                                "检测到 ADAM 逻辑库，点击加载表列表以快捷出表。"
+                            } else {
+                                "连接 SAS 后自动发现 ADAM.ADSL / ADAE / ADLB。"
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .when(adam_exists, |el| {
+                                el.child(
+                                    Button::new("tables-load-adam")
+                                        .xsmall()
+                                        .outline()
+                                        .label("加载 ADAM")
+                                        .on_click(move |_, _, cx| {
+                                            load_app.update(cx, |this, cx| {
+                                                let members = LibMembers::request(&this.engine, "ADAM");
+                                                this.library_members.insert("ADAM".into(), members);
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("tables-open-workbench")
+                                    .xsmall()
+                                    .primary()
+                                    .label("打开出表工作台")
+                                    .on_click(move |_, window, cx| {
+                                        open_app.update(cx, |this, cx| {
+                                            this.open_tfl_builder_tab(None, None, window, cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let tool_row = |id: &'static str, icon: &'static [u8], label: &'static str, on_open: Box<dyn Fn(&mut IdeApp, &mut Window, &mut Context<IdeApp>)>| {
+            let app = entity.clone();
+            h_flex()
+                .id(id)
+                .test_support()
+                .w_full()
+                .h(px(30.))
+                .px(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(HOVER_BG)))
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| on_open(this, window, cx));
+                })
+                .child(svg_icon(icon, 15., hsla(MUTED)))
+                .child(div().flex_1().text_size(px(12.)).text_color(hsla(FG)).child(label))
+                .child(svg_icon(ICON_CHEVRON_RIGHT, 13., hsla(MUTED_DIM)))
+        };
+
+        div()
+            .id("tables-sidebar")
+            .test_support()
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(10.))
+                    .gap(px(14.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .px(px(2.))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(MUTED))
+                                    .child("出表模块"),
+                            )
+                            .child(launch_card(
+                                "tables-launch-socpt",
+                                ICON_SOCPT,
+                                ACCENT,
+                                "SOC / PT 汇总表",
+                                "不良事件 · 默认分母 ADAM.ADSL",
+                                crate::tfl::TflModule::SocPt,
+                            ))
+                            .child(launch_card(
+                                "tables-launch-shift",
+                                ICON_SHIFT,
+                                INFO_FG,
+                                "Shift Table 偏移表",
+                                "基线 vs 基线后 · 二层跨列表头",
+                                crate::tfl::TflModule::Shift,
+                            ))
+                            .child(launch_card(
+                                "tables-launch-chgbase",
+                                ICON_CHG_BASE,
+                                WARNING_FG,
+                                "Change from Baseline",
+                                "实测值与较基线变化 · 连续变量",
+                                crate::tfl::TflModule::ChangeFromBaseline,
+                            ))
+                            .child(launch_card(
+                                "tables-launch-baseline",
+                                ICON_BASELINE,
+                                SUCCESS_FG,
+                                "Baseline Summary 基线汇总",
+                                "人口学与基线特征 · 默认 ADAM.ADSL",
+                                crate::tfl::TflModule::BaselineSummary,
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .px(px(2.))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(MUTED))
+                                    .child("快捷数据集 (ADAM)"),
+                            )
+                            .child(quick_ds_section),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .px(px(2.))
+                                    .pb(px(2.))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(MUTED))
+                                    .child("关联分析工具"),
+                            )
+                            .child(tool_row(
+                                "tables-open-diff",
+                                ICON_QC_DIFF,
+                                "数据集 QC 对比",
+                                Box::new(|this, w, cx| this.open_diff_tab(None, w, cx)),
+                            ))
+                            .child(tool_row(
+                                "tables-open-lineage",
+                                ICON_LINEAGE,
+                                "血缘与变更影响分析",
+                                Box::new(|this, w, cx| this.open_lineage_tab(None, w, cx)),
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_library_tree(&self, entity: &Entity<IdeApp>, cx: &Context<IdeApp>) -> AnyElement {
@@ -751,6 +1232,38 @@ impl IdeApp {
                                                     this.open_tfl_builder_tab(
                                                         Some(crate::tfl::TflModule::Shift),
                                                         Some((s_lib.clone(), s_name.clone())),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                        })
+                                        .item({
+                                            let c_lib = pin_lib.clone();
+                                            let c_name = pin_name.clone();
+                                            menu_item(
+                                                &menu_app,
+                                                "以此表快速出表 (Change from Baseline)…",
+                                                move |this, w, cx| {
+                                                    this.open_tfl_builder_tab(
+                                                        Some(crate::tfl::TflModule::ChangeFromBaseline),
+                                                        Some((c_lib.clone(), c_name.clone())),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                        })
+                                        .item({
+                                            let b_lib = pin_lib.clone();
+                                            let b_name = pin_name.clone();
+                                            menu_item(
+                                                &menu_app,
+                                                "以此表快速出表 (Baseline Summary)…",
+                                                move |this, w, cx| {
+                                                    this.open_tfl_builder_tab(
+                                                        Some(crate::tfl::TflModule::BaselineSummary),
+                                                        Some((b_lib.clone(), b_name.clone())),
                                                         w,
                                                         cx,
                                                     );
@@ -1575,6 +2088,20 @@ impl IdeApp {
                 .into_any_element()
         } else if self.active_view == ActivityView::Explorer {
             div().into_any_element()
+        } else if self.active_view == ActivityView::Tables {
+            let app = entity.clone();
+            icon_action(
+                "tables-header-open",
+                svg_icon(ICON_OPEN_NEW, 15., hsla(MUTED)),
+                22.,
+                15.,
+                hsla(MUTED),
+                hsla(HOVER_BG),
+                move |_, window, cx| {
+                    app.update(cx, |this, cx| this.open_tfl_builder_tab(None, None, window, cx));
+                },
+            )
+            .into_any_element()
         } else if self.active_view == ActivityView::Projects {
             let save_app = entity.clone();
             let refresh_app = entity.clone();
@@ -1636,6 +2163,8 @@ impl IdeApp {
 
         let content: AnyElement = if self.active_view == ActivityView::Search {
             self.render_workspace_search(cx)
+        } else if self.active_view == ActivityView::Tables {
+            self.render_tables_sidebar(entity, cx)
         } else if self.active_view == ActivityView::Run {
             self.render_batch_queue(cx)
         } else if self.active_view == ActivityView::Projects {
@@ -1941,8 +2470,10 @@ impl IdeApp {
             .w(px(self.sidebar_width))
             .h_full()
             .flex_none()
-            .bg(hsla(CHROME_BG))
-            .border_r_1()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(hsla(SURFACE))
+            .border_1()
             .border_color(hsla(BORDER))
             .child(header)
             .child(
@@ -2035,12 +2566,18 @@ impl IdeApp {
                     .id(format!("tab-{gid}-{i}"))
                     .test_support()
                     .relative()
-                    .h(px(35.))
-                    .px(px(11.))
-                    .gap_2()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
                     .items_center()
                     .cursor_pointer()
-                    .rounded_t(px(8.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if active {
+                        hsla(STRONG_BORDER).opacity(0.65)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .when(active, |s| s.bg(hsla(EDITOR_BG)))
                     .when(selected && !is_active_group, |s| s.bg(hsla(HOVER_BG)))
                     .when(!selected, |s| s.hover(|s| s.bg(hsla(TAB_HOVER_BG))))
@@ -2094,15 +2631,17 @@ impl IdeApp {
                     .child(if is_batch_overview {
                         svg_icon(ICON_DEBUG, 14., hsla(ACCENT))
                     } else if is_lineage {
-                        svg_icon(ICON_SOURCE_CONTROL, 14., hsla(ACCENT))
+                        svg_icon(ICON_LINEAGE, 14., hsla(ACCENT))
                     } else if is_rtf_preview {
                         svg_icon(crate::components::ICON_COLUMNS, 14., hsla(INFO_FG))
                     } else if is_tfl_builder {
-                        svg_icon(crate::components::ICON_TABLE, 14., hsla(ACCENT))
-                    } else if is_dataset || is_diff {
-                        dataset_icon(15.)
+                        svg_icon(ICON_TFL, 14., hsla(ACCENT))
+                    } else if is_diff {
+                        svg_icon(ICON_QC_DIFF, 14., hsla(DATASET_ICON))
+                    } else if is_dataset {
+                        dataset_icon(14.)
                     } else {
-                        file_icon(15.)
+                        file_icon(14.)
                     })
                     .child(
                         h_flex()
@@ -2365,14 +2904,15 @@ impl IdeApp {
         let mut bar = h_flex()
             .id(format!("tab-bar-{gid}"))
             .test_support()
-            .h(px(35.))
+            .h(px(38.))
             .flex_none()
             .w_full()
-            .items_end()
-            .pl(px(8.))
-            .pr(px(6.))
-            .gap_0p5()
-            .bg(hsla(CHROME_BG))
+            .items_center()
+            .px(px(6.))
+            .gap(px(4.))
+            .bg(hsla(SURFACE))
+            .border_b_1()
+            .border_color(hsla(BORDER))
             .child(tabs_row)
             .child(div().flex_1());
         if let Some(right) = right_controls {
@@ -2962,18 +3502,24 @@ impl IdeApp {
             .h_full()
             .min_w_0()
             .min_h_0()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(BORDER))
             .bg(hsla(EDITOR_BG))
             .when(self.accepts_file_drop(), |s| {
                 s.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(hsla(INFO_BG)))
             })
             .child(
                 h_flex()
-                    .h(px(35.))
+                    .h(px(38.))
                     .flex_none()
                     .w_full()
                     .items_center()
-                    .pl(px(8.))
-                    .bg(hsla(CHROME_BG))
+                    .px(px(6.))
+                    .bg(hsla(SURFACE))
+                    .border_b_1()
+                    .border_color(hsla(BORDER))
                     .child(add_tab),
             )
             .child(div().flex_1().min_h_0().min_w_0().child(self.render_empty_editor()))
@@ -3179,6 +3725,10 @@ impl IdeApp {
             .h_full()
             .min_w_0()
             .min_h_0()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(BORDER))
             .bg(hsla(EDITOR_BG))
             .on_mouse_down(
                 MouseButton::Left,
@@ -4061,7 +4611,7 @@ impl Render for IdeApp {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .bg(hsla(EDITOR_BG))
+                .gap(px(6.))
                 .child(build_editor())
                 .child(bottom_panel)
                 .into_any_element(),
@@ -4070,6 +4620,7 @@ impl Render for IdeApp {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
+                .gap(px(6.))
                 .items_stretch()
                 .child(bottom_panel)
                 .child(build_editor())
@@ -4079,6 +4630,7 @@ impl Render for IdeApp {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
+                .gap(px(6.))
                 .items_stretch()
                 .child(build_editor())
                 .child(bottom_panel)
@@ -4092,6 +4644,7 @@ impl Render for IdeApp {
             .flex_1()
             .min_h_0()
             .w_full()
+            .bg(hsla(CHROME_BG))
             .items_stretch()
             .on_drag_move(cx.listener(
                 |this: &mut IdeApp,
@@ -4151,10 +4704,19 @@ impl Render for IdeApp {
                 },
             ))
             .child(activity_bar);
+        let mut cards = h_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .p(px(6.))
+            .gap(px(6.))
+            .items_stretch();
         if self.sidebar_visible {
-            body = body.child(sidebar);
+            cards = cards.child(sidebar);
         }
-        body = body.child(main_col);
+        cards = cards.child(main_col);
+        body = body.child(cards);
         if let Some(target) = self.dock_drop_target {
             body = body.child(
                 h_flex()
@@ -4172,7 +4734,7 @@ impl Render for IdeApp {
         let mut root = v_flex()
             .relative()
             .size_full()
-            .bg(hsla(EDITOR_BG))
+            .bg(hsla(CHROME_BG))
             .text_color(hsla(FG))
             // 捕获阶段从窗口到分组再到标签逐层确定落点，只在根节点打开一次。
             .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, window, cx| {

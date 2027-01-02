@@ -2752,5 +2752,28 @@
         ));
         assert!(shift_with_where.contains("set ADAM.ADLB(obs=max);"));
         assert!(shift_with_where.contains("where (ABLFL ne 'Y');"));
+
+        let chg_with_where = build_tfl_projection_code(
+            "ADAM",
+            "ADLB",
+            &["USUBJID", "PARAM", "PARAMN", "AVISIT", "AVISITN", "AVAL", "BASE", "CHG", "PCHG", "ABLFL"],
+            Some((false, "ANL01FL='Y'")),
+        );
+        assert!(chg_with_where.contains(
+            "data work._si_tfl_tmp(keep=USUBJID PARAM PARAMN AVISIT AVISITN AVAL BASE CHG PCHG ABLFL);"
+        ));
+        assert!(chg_with_where.contains("set ADAM.ADLB(obs=max);"));
+        assert!(chg_with_where.contains("where (ANL01FL='Y');"));
+
+        let baseline_single_read = build_tfl_projection_code(
+            "ADAM",
+            "ADSL",
+            &["USUBJID", "TRT01AN", "TRT01A", "AGE", "SEX", "BMIBL"],
+            Some((false, "SAFFL='Y'")),
+        );
+        assert!(baseline_single_read.contains(
+            "data work._si_tfl_tmp(keep=USUBJID TRT01AN TRT01A AGE SEX BMIBL);"
+        ));
+        assert!(baseline_single_read.contains("where (SAFFL='Y');"));
     }
 

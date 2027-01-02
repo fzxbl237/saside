@@ -198,6 +198,14 @@ pub enum EngineEvent {
         seq: u64,
         result: Result<crate::tfl::shift::ShiftRawData, String>,
     },
+    ChgBaseDataLoaded {
+        seq: u64,
+        result: Result<crate::tfl::chg_base::ChgBaseRawData, String>,
+    },
+    BaselineDataLoaded {
+        seq: u64,
+        result: Result<crate::tfl::baseline::BaselineRawData, String>,
+    },
     LibraryMembers { lib: String, result: Result<Vec<DatasetInfo>, String> },
     CompletionCatalogLoaded(Result<Vec<(String, Vec<String>)>, String>),
     DatasetColumnsLoaded {
@@ -260,6 +268,14 @@ pub(crate) enum Command {
     FetchShiftData {
         seq: u64,
         req: crate::tfl::shift::ShiftFetchRequest,
+    },
+    FetchChgBaseData {
+        seq: u64,
+        req: crate::tfl::chg_base::ChgBaseFetchRequest,
+    },
+    FetchBaselineData {
+        seq: u64,
+        req: crate::tfl::baseline::BaselineFetchRequest,
     },
     FetchOutputFile { path: String },
     ConvertRtfToPdf { path: String },
@@ -473,6 +489,22 @@ impl EngineHandle {
         req: crate::tfl::shift::ShiftFetchRequest,
     ) -> bool {
         self.tx.send(Command::FetchShiftData { seq, req }).is_ok()
+    }
+
+    pub fn fetch_chg_base_data(
+        &self,
+        seq: u64,
+        req: crate::tfl::chg_base::ChgBaseFetchRequest,
+    ) -> bool {
+        self.tx.send(Command::FetchChgBaseData { seq, req }).is_ok()
+    }
+
+    pub fn fetch_baseline_data(
+        &self,
+        seq: u64,
+        req: crate::tfl::baseline::BaselineFetchRequest,
+    ) -> bool {
+        self.tx.send(Command::FetchBaselineData { seq, req }).is_ok()
     }
 
     pub fn refresh_libraries(&self) -> Result<(), String> {
@@ -956,6 +988,75 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>, run_
                         });
                     let _ = ev_tx.send_blocking(EngineEvent::ShiftDataLoaded { seq, result });
                 }
+                Command::FetchChgBaseData { seq, req } => {
+                    let result = ensure_workspace(&mut ws, &config)
+                        .map_err(|e| format!("SAS 工作区尚未就绪: {e}"))
+                        .and_then(|_| {
+                            let w = ws.as_ref().ok_or("SAS 工作区尚未就绪")?;
+                            let has_filter = req.denom_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || req.data_filter.as_deref().is_some_and(|s| !s.trim().is_empty());
+                            let may_rebind = req.denom_filter.as_deref().is_some_and(|s| s.contains(['%', '&', '(']))
+                                || req.data_filter.as_deref().is_some_and(|s| s.contains(['%', '&', '(']));
+                            let plan = if has_filter {
+                                AccessPlan::exclusive()
+                            } else {
+                                let mut p = w.library_map.borrow().read(&req.denom_lib, &req.denom_ds);
+                                let map = w.library_map.borrow();
+                                map.add(&mut p, &req.data_lib, &req.data_ds, false);
+                                map.add(&mut p, "WORK", "_SI_TFL_TMP", true);
+                                p
+                            };
+                            w.access.with_access(plan, || {
+                                if !may_rebind {
+                                    return read_chg_base_data(&w.workspace, &w.language, &req);
+                                }
+                                let old = w.library_map.take();
+                                let res = read_chg_base_data(&w.workspace, &w.language, &req);
+                                let libraries = query_libraries(Some(w));
+                                if libraries.is_err() || old.directories != w.library_map.borrow().directories {
+                                    let _ = ev_tx.send_blocking(EngineEvent::LibraryMappingChanged(libraries));
+                                }
+                                res
+                            })
+                        });
+                    let _ = ev_tx.send_blocking(EngineEvent::ChgBaseDataLoaded { seq, result });
+                }
+                Command::FetchBaselineData { seq, req } => {
+                    let result = ensure_workspace(&mut ws, &config)
+                        .map_err(|e| format!("SAS 工作区尚未就绪: {e}"))
+                        .and_then(|_| {
+                            let w = ws.as_ref().ok_or("SAS 工作区尚未就绪")?;
+                            let src_filter = req.data_source.as_ref().and_then(|s| s.data_filter.as_deref());
+                            let has_filter = req.denom_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || src_filter.is_some_and(|s| !s.trim().is_empty());
+                            let may_rebind = req.denom_filter.as_deref().is_some_and(|s| s.contains(['%', '&', '(']))
+                                || src_filter.is_some_and(|s| s.contains(['%', '&', '(']));
+                            let plan = if has_filter {
+                                AccessPlan::exclusive()
+                            } else {
+                                let mut p = w.library_map.borrow().read(&req.denom_lib, &req.denom_ds);
+                                let map = w.library_map.borrow();
+                                if let Some(ref src) = req.data_source {
+                                    map.add(&mut p, &src.data_lib, &src.data_ds, false);
+                                }
+                                map.add(&mut p, "WORK", "_SI_TFL_TMP", true);
+                                p
+                            };
+                            w.access.with_access(plan, || {
+                                if !may_rebind {
+                                    return read_baseline_data(&w.workspace, &w.language, &req);
+                                }
+                                let old = w.library_map.take();
+                                let res = read_baseline_data(&w.workspace, &w.language, &req);
+                                let libraries = query_libraries(Some(w));
+                                if libraries.is_err() || old.directories != w.library_map.borrow().directories {
+                                    let _ = ev_tx.send_blocking(EngineEvent::LibraryMappingChanged(libraries));
+                                }
+                                res
+                            })
+                        });
+                    let _ = ev_tx.send_blocking(EngineEvent::BaselineDataLoaded { seq, result });
+                }
                 Command::FetchOutputFile { path } => {
                     let result = match ws.as_ref() {
                         Some(w) => {
@@ -991,6 +1092,18 @@ fn worker(cmd_rx: mpsc::Receiver<Command>, ev_tx: AsyncSender<EngineEvent>, run_
                             }
                             Command::FetchShiftData { seq, .. } => {
                                 let _ = ev_tx.send_blocking(EngineEvent::ShiftDataLoaded {
+                                    seq,
+                                    result: Err("已重置 SAS 连接，请重新生成".into()),
+                                });
+                            }
+                            Command::FetchChgBaseData { seq, .. } => {
+                                let _ = ev_tx.send_blocking(EngineEvent::ChgBaseDataLoaded {
+                                    seq,
+                                    result: Err("已重置 SAS 连接，请重新生成".into()),
+                                });
+                            }
+                            Command::FetchBaselineData { seq, .. } => {
+                                let _ = ev_tx.send_blocking(EngineEvent::BaselineDataLoaded {
                                     seq,
                                     result: Err("已重置 SAS 连接，请重新生成".into()),
                                 });
@@ -2085,6 +2198,8 @@ pub fn run_engine_cli(code: String) -> i32 {
                 | EngineEvent::DatasetColumnsLoaded { .. }
                 | EngineEvent::SocPtDataLoaded { .. }
                 | EngineEvent::ShiftDataLoaded { .. }
+                | EngineEvent::ChgBaseDataLoaded { .. }
+                | EngineEvent::BaselineDataLoaded { .. }
                 | EngineEvent::SasautosLoaded(_)
                 | EngineEvent::RemoteMacroFetched { .. }
                 | EngineEvent::IoTuningApplied { .. }

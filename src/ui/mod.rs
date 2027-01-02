@@ -135,33 +135,40 @@ enum RunIssue {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivityView {
     Explorer,
-    Projects,
-    Search,
-    SourceControl,
+    Tables,
     Run,
-    Extensions,
+    Search,
+    Projects,
 }
 
 impl ActivityView {
     fn title(self) -> &'static str {
         match self {
-            Self::Explorer => "资源管理器",
-            Self::Projects => "项目 (Projects)",
+            Self::Explorer => "工作区与库",
+            Self::Tables => "自动出表",
+            Self::Run => "批量运行",
+            Self::Search => "全局搜索",
+            Self::Projects => "项目",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Explorer => "工作区",
+            Self::Tables => "出表",
+            Self::Run => "批跑",
             Self::Search => "搜索",
-            Self::SourceControl => "源代码管理",
-            Self::Run => "运行和调试",
-            Self::Extensions => "扩展",
+            Self::Projects => "项目",
         }
     }
 
     fn icon(self) -> &'static [u8] {
         match self {
             Self::Explorer => ICON_FILES,
-            Self::Projects => ICON_PROJECT,
-            Self::Search => ICON_SEARCH,
-            Self::SourceControl => ICON_SOURCE_CONTROL,
+            Self::Tables => ICON_TFL,
             Self::Run => ICON_DEBUG,
-            Self::Extensions => ICON_EXTENSIONS,
+            Self::Search => ICON_SEARCH,
+            Self::Projects => ICON_PROJECT,
         }
     }
 }
@@ -187,7 +194,7 @@ enum LibraryRow {
     Hint { text: String },
 }
 
-const ACTIVITY_BAR_WIDTH: f32 = 48.;
+const ACTIVITY_BAR_WIDTH: f32 = 60.;
 const SIDEBAR_DEFAULT_WIDTH: f32 = 240.;
 const SIDEBAR_MIN_WIDTH: f32 = 160.;
 const SIDEBAR_MAX_WIDTH: f32 = 560.;
@@ -2822,6 +2829,16 @@ impl IdeApp {
             EngineEvent::ShiftDataLoaded { seq, result } => {
                 if let Some(view) = self.pending_tfl(seq, cx) {
                     view.update(cx, |v, cx| v.apply_shift_data(seq, result, window, cx));
+                }
+            }
+            EngineEvent::ChgBaseDataLoaded { seq, result } => {
+                if let Some(view) = self.pending_tfl(seq, cx) {
+                    view.update(cx, |v, cx| v.apply_chg_base_data(seq, result, window, cx));
+                }
+            }
+            EngineEvent::BaselineDataLoaded { seq, result } => {
+                if let Some(view) = self.pending_tfl(seq, cx) {
+                    view.update(cx, |v, cx| v.apply_baseline_data(seq, result, window, cx));
                 }
             }
             EngineEvent::Stopped => {
@@ -10988,6 +11005,38 @@ impl IdeApp {
                 });
             }
         });
+        let on_req_chg_base = std::rc::Rc::new({
+            let app = ide_entity.clone();
+            move |seq: u64, req: crate::tfl::chg_base::ChgBaseFetchRequest, cx: &mut App| {
+                let app = app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |this, cx| {
+                        let Some(view) = this.pending_tfl(seq, cx) else { return };
+                        if !this.engine.fetch_chg_base_data(seq, req) {
+                            view.update(cx, |v, cx| {
+                                v.mark_fetch_failed(seq, "SAS 引擎未连接或已停止".into(), cx);
+                            });
+                        }
+                    });
+                });
+            }
+        });
+        let on_req_baseline = std::rc::Rc::new({
+            let app = ide_entity.clone();
+            move |seq: u64, req: crate::tfl::baseline::BaselineFetchRequest, cx: &mut App| {
+                let app = app.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |this, cx| {
+                        let Some(view) = this.pending_tfl(seq, cx) else { return };
+                        if !this.engine.fetch_baseline_data(seq, req) {
+                            view.update(cx, |v, cx| {
+                                v.mark_fetch_failed(seq, "SAS 引擎未连接或已停止".into(), cx);
+                            });
+                        }
+                    });
+                });
+            }
+        });
         let on_open_preview = std::rc::Rc::new({
             let app = ide_entity.clone();
             move |path: PathBuf, file_name: String, window: &mut Window, cx: &mut App| {
@@ -11009,6 +11058,8 @@ impl IdeApp {
                 on_req_cols,
                 on_req_socpt,
                 on_req_shift,
+                on_req_chg_base,
+                on_req_baseline,
                 on_open_preview,
                 window,
                 cx,

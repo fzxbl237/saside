@@ -93,41 +93,39 @@ pub(super) fn hsla(color: Swatch) -> Hsla {
     color.color(ACTIVE_PALETTE.get())
 }
 
-// 每行一个语义色，列顺序同 Palette：Dark、Light、One Dark、Solarized、深/浅高对比度、One Dark Pro。
+// 每行一个语义色，列顺序同 Palette：Dark（Slate-Teal）、Light（Paper-Teal）、One Dark、Solarized、深/浅高对比度、One Dark Pro。
 // One Dark Pro 参考 Binaryify 的 themes/OneDark-Pro.json（MIT），半透明色使用 RRGGBBAA。
-pub(super) const CHROME_BG: Swatch = Swatch([0x181818, 0xf8f8f8, 0x21252b, 0xeee8d5, 0x000000, 0xffffff, 0x21252b]);
-pub(super) const TITLE_ACTIVITY_BG: Swatch = CHROME_BG.with(Palette::OneDarkPro, 0x282c34);
-pub(super) const EDITOR_BG: Swatch = Swatch([0x1f1f1f, 0xffffff, 0x282c34, 0xfdf6e3, 0x000000, 0xffffff, 0x282c34]);
-pub(super) const SURFACE: Swatch = Swatch([0x252526, 0xffffff, 0x2c313a, 0xfffaee, 0x080808, 0xffffff, 0x21252b]);
-pub(super) const BORDER: Swatch = Swatch([0x2b2b2b, 0xe0e0e0, 0x3b4049, 0xd6cfb9, 0xffffff, 0x000000, 0x181a1f]);
-pub(super) const PANEL_BORDER: Swatch = BORDER.with(Palette::OneDarkPro, 0x3e4452);
-pub(super) const STRONG_BORDER: Swatch = Swatch([0x454545, 0xb9b9b9, 0x515865, 0xb1aa96, 0xffffff, 0x000000, 0x3e4452]);
-pub(super) const FG: Swatch = Swatch([0xcccccc, 0x333333, 0xabb2bf, 0x40575d, 0xffffff, 0x000000, 0xabb2bf]);
+pub(super) const CHROME_BG: Swatch = Swatch([0x0f141b, 0xedf2f7, 0x21252b, 0xeee8d5, 0x000000, 0xffffff, 0x21252b]);
+pub(super) const TITLE_ACTIVITY_BG: Swatch = Swatch([0x0b1016, 0xe6edf4, 0x21252b, 0xeee8d5, 0x000000, 0xffffff, 0x282c34]);
+pub(super) const EDITOR_BG: Swatch = Swatch([0x161c24, 0xffffff, 0x282c34, 0xfdf6e3, 0x000000, 0xffffff, 0x282c34]);
+pub(super) const SURFACE: Swatch = Swatch([0x1b222c, 0xf8fafc, 0x2c313a, 0xfffaee, 0x080808, 0xffffff, 0x21252b]);
+pub(super) const BORDER: Swatch = Swatch([0x252f3d, 0xd8e1eb, 0x3b4049, 0xd6cfb9, 0xffffff, 0x000000, 0x181a1f]);
+pub(super) const STRONG_BORDER: Swatch = Swatch([0x364457, 0xb5c2d1, 0x515865, 0xb1aa96, 0xffffff, 0x000000, 0x3e4452]);
+pub(super) const FG: Swatch = Swatch([0xd4dce7, 0x1e293b, 0xabb2bf, 0x40575d, 0xffffff, 0x000000, 0xabb2bf]);
 pub(super) const STATUS_FG: Swatch = FG.with(Palette::OneDarkPro, 0x9da5b4);
-pub(super) const FG_BRIGHT: Swatch = Swatch([0xffffff, 0x171717, 0xf0f3fa, 0x002b36, 0xffffff, 0x000000, 0xd7dae0]);
+pub(super) const FG_BRIGHT: Swatch = Swatch([0xf1f5f9, 0x0f172a, 0xf0f3fa, 0x002b36, 0xffffff, 0x000000, 0xd7dae0]);
 pub(super) const TAB_ACTIVE_FG: Swatch = FG_BRIGHT.with(Palette::OneDarkPro, 0xdcdcdc);
-pub(super) const MUTED: Swatch = Swatch([0x9d9d9d, 0x565656, 0x9ca5b5, 0x52676b, 0xf2f2f2, 0x161616, 0x9da5b4]);
-pub(super) const MUTED_DIM: Swatch = Swatch([0x909090, 0x656565, 0x939daf, 0x57696c, 0xdddddd, 0x252525, 0x7f848e]);
+pub(super) const MUTED: Swatch = Swatch([0x8c9bb0, 0x526277, 0x9ca5b5, 0x52676b, 0xf2f2f2, 0x161616, 0x9da5b4]);
+pub(super) const MUTED_DIM: Swatch = Swatch([0x6c7c93, 0x6d7f96, 0x939daf, 0x57696c, 0xdddddd, 0x252525, 0x7f848e]);
 pub(super) const LINE_NUMBER: Swatch = MUTED_DIM.with(Palette::OneDarkPro, 0x495162);
 pub(super) const ICON_IDLE: Swatch = MUTED_DIM;
-pub(super) const ICON_ACTIVE: Swatch = FG_BRIGHT;
-pub(super) const HOVER_BG: Swatch = Swatch([0x2a2d2e, 0xeaecef, 0x323842, 0xe6e0cc, 0x242424, 0xe2e2e2, 0x2c313a]);
-pub(super) const SELECTED_BG: Swatch = Swatch([0x37373d, 0xdceafa, 0x3b4353, 0xd6e4dd, 0x16394e, 0xc6e5ff, 0x2c313a]);
-pub(super) const ACCENT: Swatch = Swatch([0x0078d4, 0x005fb8, 0x61afef, 0x1169a0, 0x00ffff, 0x000080, 0x4d78cc]);
-pub(super) const ACCENT_HOVER: Swatch = Swatch([0x026ec1, 0x0052a0, 0x82c6ff, 0x095786, 0x89ffff, 0x000060, 0x528bff]);
-pub(super) const ACCENT_PRESSED: Swatch = Swatch([0x005fb8, 0x00478b, 0x4796d6, 0x054566, 0x00cccc, 0x000040, 0x4067ad]);
-pub(super) const ON_ACCENT: Swatch = Swatch([0xffffff, 0xffffff, 0x10151b, 0xffffff, 0x000000, 0xffffff, 0xf8fafd]);
-pub(super) const SAS_FILE_ICON: Swatch = Swatch([0x519aba, 0x176997, 0x61afef, 0x146495, 0x00ffff, 0x000080, 0x61afef]);
-pub(super) const DATASET_ICON: Swatch = Swatch([0x4fc1ff, 0x006a98, 0x56b6c2, 0x087471, 0x00ffff, 0x000080, 0x56b6c2]);
-pub(super) const FOLDER_ICON: Swatch = Swatch([0xdcb67a, 0x915908, 0xe5c07b, 0x865a08, 0xffff00, 0x592600, 0xe5c07b]);
-pub(super) const INPUT_BG: Swatch = Swatch([0x313131, 0xf1f1f1, 0x343a45, 0xf6efdb, 0x141414, 0xf5f5f5, 0x1d1f23]);
+pub(super) const HOVER_BG: Swatch = Swatch([0x212a36, 0xe6edf5, 0x323842, 0xe6e0cc, 0x242424, 0xe2e2e2, 0x2c313a]);
+pub(super) const SELECTED_BG: Swatch = Swatch([0x17323a, 0xd4f1ee, 0x3b4353, 0xd6e4dd, 0x16394e, 0xc6e5ff, 0x2c313a]);
+pub(super) const ACCENT: Swatch = Swatch([0x14b8a6, 0x0f766e, 0x61afef, 0x1169a0, 0x00ffff, 0x000080, 0x4d78cc]);
+pub(super) const ACCENT_HOVER: Swatch = Swatch([0x2dd4bf, 0x115e59, 0x82c6ff, 0x095786, 0x89ffff, 0x000060, 0x528bff]);
+pub(super) const ACCENT_PRESSED: Swatch = Swatch([0x0d9488, 0x134e4a, 0x4796d6, 0x054566, 0x00cccc, 0x000040, 0x4067ad]);
+pub(super) const ON_ACCENT: Swatch = Swatch([0x061617, 0xffffff, 0x10151b, 0xffffff, 0x000000, 0xffffff, 0xf8fafd]);
+pub(super) const SAS_FILE_ICON: Swatch = Swatch([0x38bdf8, 0x0284c7, 0x61afef, 0x146495, 0x00ffff, 0x000080, 0x61afef]);
+pub(super) const DATASET_ICON: Swatch = Swatch([0x2dd4bf, 0x0d9488, 0x56b6c2, 0x087471, 0x00ffff, 0x000080, 0x56b6c2]);
+pub(super) const FOLDER_ICON: Swatch = Swatch([0xeab308, 0xb45309, 0xe5c07b, 0x865a08, 0xffff00, 0x592600, 0xe5c07b]);
+pub(super) const INPUT_BG: Swatch = Swatch([0x11171f, 0xf1f5f9, 0x343a45, 0xf6efdb, 0x141414, 0xf5f5f5, 0x1d1f23]);
 pub(super) const BUTTON_BG: Swatch = INPUT_BG.with(Palette::OneDarkPro, 0x404754);
-pub(super) const INPUT_HOVER: Swatch = Swatch([0x3c3c3c, 0xe5e5e5, 0x414854, 0xe6dec9, 0x252525, 0xe5e5e5, 0x343a45]);
-pub(super) const SELECTION: Swatch = Swatch([0x264f78, 0xadd6ff, 0x394b63, 0xc7dfda, 0x003567, 0xbaddff, 0x67769660]);
-pub(super) const CARET: Swatch = Swatch([0xaeafad, 0x111111, 0x61afef, 0x073642, 0xffff00, 0x000080, 0x528bff]);
-pub(super) const ROW_ALT: Swatch = Swatch([0x232323, 0xf7f8fa, 0x2b303a, 0xf6efda, 0x101010, 0xf5f5f5, 0x2c313c]);
+pub(super) const INPUT_HOVER: Swatch = Swatch([0x263140, 0xe2e8f0, 0x414854, 0xe6dec9, 0x252525, 0xe5e5e5, 0x343a45]);
+pub(super) const SELECTION: Swatch = Swatch([0x1d4d57, 0x99e2d8, 0x394b63, 0xc7dfda, 0x003567, 0xbaddff, 0x67769660]);
+pub(super) const CARET: Swatch = Swatch([0x2dd4bf, 0x0f766e, 0x61afef, 0x073642, 0xffff00, 0x000080, 0x528bff]);
+pub(super) const ROW_ALT: Swatch = Swatch([0x1a212b, 0xf4f7fa, 0x2b303a, 0xf6efda, 0x101010, 0xf5f5f5, 0x2c313c]);
 pub(super) const TAB_HOVER_BG: Swatch = ROW_ALT.with(Palette::OneDarkPro, 0x323842);
-pub(super) const ACTIVE_LINE: Swatch = Swatch([0x282828, 0xf5f5f5, 0x303641, 0xeee8d5, 0x181818, 0xeeeeee, 0x2c313c]);
+pub(super) const ACTIVE_LINE: Swatch = Swatch([0x1e2632, 0xf1f5f9, 0x303641, 0xeee8d5, 0x181818, 0xeeeeee, 0x2c313c]);
 pub(super) const SCROLL_THUMB: Swatch = Swatch([0x424242, 0xc1c1c1, 0x505766, 0xcac4b3, 0xffffff, 0x000000, 0x4e566660]);
 pub(super) const SCROLL_HOVER: Swatch = Swatch([0x555555, 0xa0a0a0, 0x626b7e, 0xaba694, 0x00ffff, 0x000080, 0x5a637580]);
 pub(super) const LINK: Swatch = Swatch([0x4daafc, 0x005fb8, 0x77c1ff, 0x106496, 0x00ffff, 0x000080, 0x61afef]);
@@ -156,8 +154,15 @@ pub(super) static APP_LOGO: std::sync::LazyLock<Arc<Image>> = std::sync::LazyLoc
     Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../../assets/saside.svg").to_vec()))
 });
 
-// 内嵌 codicon SVG（来源于 @vscode/codicons）
+// 内嵌 Lucide 24×24 线性 SVG 图标
 pub(super) const ICON_FILES: &[u8] = include_bytes!("../../assets/icons/files.svg");
+pub(super) const ICON_TFL: &[u8] = include_bytes!("../../assets/icons/file-spreadsheet.svg");
+pub(super) const ICON_SOCPT: &[u8] = include_bytes!("../../assets/icons/table-properties.svg");
+pub(super) const ICON_SHIFT: &[u8] = include_bytes!("../../assets/icons/arrow-left-right.svg");
+pub(super) const ICON_CHG_BASE: &[u8] = include_bytes!("../../assets/icons/trending-up.svg");
+pub(super) const ICON_BASELINE: &[u8] = include_bytes!("../../assets/icons/clipboard-list.svg");
+pub(super) const ICON_QC_DIFF: &[u8] = include_bytes!("../../assets/icons/git-compare-arrows.svg");
+pub(super) const ICON_LINEAGE: &[u8] = include_bytes!("../../assets/icons/network.svg");
 pub(super) const ICON_SEARCH: &[u8] = include_bytes!("../../assets/icons/search.svg");
 pub(super) const ICON_SOURCE_CONTROL: &[u8] = include_bytes!("../../assets/icons/source-control.svg");
 pub(super) const ICON_DEBUG: &[u8] = include_bytes!("../../assets/icons/debug-alt.svg");
@@ -168,7 +173,7 @@ pub(super) const ICON_CHEVRON_DOWN: &[u8] = include_bytes!("../../assets/icons/c
 pub(super) const ICON_CHEVRON_RIGHT: &[u8] = include_bytes!("../../assets/icons/chevron-right.svg");
 pub(super) const ICON_CLOSE: &[u8] = include_bytes!("../../assets/icons/close.svg");
 pub(super) const ICON_PLAY: &[u8] = include_bytes!("../../assets/icons/play.svg");
-pub(super) const ICON_STOP_ROUNDED: &[u8] = br#"<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2.5" ry="2.5"/></svg>"#;
+pub(super) const ICON_STOP_ROUNDED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="3"/></svg>"#;
 pub(super) const ICON_ELLIPSIS: &[u8] = include_bytes!("../../assets/icons/ellipsis.svg");
 pub(super) const ICON_TABLE: &[u8] = include_bytes!("../../assets/icons/table.svg");
 pub(super) const ICON_LIBRARY: &[u8] = include_bytes!("../../assets/icons/library.svg");
@@ -178,13 +183,13 @@ pub(super) const ICON_PROJECT: &[u8] = include_bytes!("../../assets/icons/projec
 pub(super) const ICON_ADD: &[u8] = include_bytes!("../../assets/icons/add.svg");
 pub(super) const ICON_REFRESH: &[u8] = include_bytes!("../../assets/icons/refresh.svg");
 pub(super) const ICON_OPEN_NEW: &[u8] = include_bytes!("../../assets/icons/open-new.svg");
-pub(super) const ICON_NEW_FILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round"><path d="M6.5 14.5H2.5v-13H9l4 4V7M8.5 1.5v5H13"/><circle cx="11.5" cy="11.5" r="4"/><path d="M9 11.5h5M11.5 9v5"/></svg>"#;
-pub(super) const ICON_NEW_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round"><path d="M6 13.5H1.5v-11H6l2 2h6.5V7M1.5 6.5h8"/><circle cx="11.5" cy="11.5" r="4"/><path d="M9 11.5h5M11.5 9v5"/></svg>"#;
-pub(super) const ICON_COLLAPSE_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor"><rect x="1.5" y="1.5" width="10" height="10" rx="1.5"/><path d="M4 6.5h5M4.5 13q0 1.5 1.5 1.5h7q1.5 0 1.5-1.5V6q0-1.5-1.5-1.5"/></svg>"#;
+pub(super) const ICON_NEW_FILE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M3 15h6"/><path d="M6 12v6"/></svg>"#;
+pub(super) const ICON_NEW_FOLDER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
+pub(super) const ICON_COLLAPSE_ALL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>"#;
 pub(super) const ICON_LOADING: &[u8] = include_bytes!("../../assets/icons/loading.svg");
-pub(super) const ICON_RTF_TO_PDF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 1.5H4.5L1.5 4.5v9h7"/><path d="M8.5 1.5v3h3"/><path d="M8 9h6M11.5 6.5 14 9l-2.5 2.5"/></svg>"#;
-pub(super) const ICON_ISSUE_ERROR_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 5l6 6M11 5l-6 6"/></svg>"#;
-pub(super) const ICON_ISSUE_WARNING_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M8 4.2v4.6"/><circle cx="8" cy="11.7" r="1.1" fill="currentColor" stroke="none"/></svg>"#;
+pub(super) const ICON_RTF_TO_PDF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M12 18v-6"/><path d="m9 15 3 3 3-3"/></svg>"#;
+pub(super) const ICON_ISSUE_ERROR_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+pub(super) const ICON_ISSUE_WARNING_MARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v6"/><path d="M12 17h.01"/></svg>"#;
 
 pub(super) fn run_issue_circle_icon(id: impl Into<ElementId>, issue: RunIssue, size: f32) -> impl IntoElement {
     let (bg, mark, tip) = match issue {

@@ -10486,7 +10486,7 @@
                 .iter()
                 .rev()
                 .find(|q| {
-                    q.background.as_solid().is_some()
+                    q.background.as_solid().is_some_and(|c| c.a > 0.0)
                         && q.bounds.intersect(&q.content_mask.bounds).contains(&scaled)
                 })
                 .and_then(|q| q.background.as_solid())
@@ -12994,6 +12994,518 @@
             assert_eq!(g.actual_pages, g.planned_pages);
             let txt = String::from_utf8_lossy(&g.bytes);
             assert!(txt.contains("Worst Post-Baseline"));
+            assert!(txt.contains("Page "));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_tables_panel_launches_socpt_and_shift_modules(cx: &mut TestAppContext) {
+        use crate::sas::engine::{DatasetInfo, EngineEvent, LibraryInfo};
+        use crate::tfl::TflModule;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (_commands, events) = mock_iom(&view, cx);
+
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock-sas".into(),
+                libraries: Ok(vec![LibraryInfo {
+                    name: "ADAM".into(),
+                    alias_group: None,
+                }]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // 切换到侧边栏「自动出表」面板
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(("activity", ActivityView::Tables as usize), cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).active_view == ActivityView::Tables);
+            assert!(w.try_find("tables-sidebar").is_some());
+            assert!(w.try_find("tables-launch-socpt").is_some());
+            assert!(w.try_find("tables-launch-shift").is_some());
+        });
+
+        // 下发 ADAM 成员，确认快捷数据集入口出现
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.library_members.insert(
+                    "ADAM".into(),
+                    LibMembers::Ready(vec![
+                        DatasetInfo { lib: "ADAM".into(), name: "ADSL".into(), ..Default::default() },
+                        DatasetInfo { lib: "ADAM".into(), name: "ADAE".into(), ..Default::default() },
+                        DatasetInfo { lib: "ADAM".into(), name: "ADLB".into(), ..Default::default() },
+                    ]),
+                );
+            });
+        });
+
+        // 点击 SOC/PT 启动卡片
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tables-launch-socpt", cx);
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::TflBuilder(tv) = &tab.content else {
+                panic!("expected TflBuilder tab");
+            };
+            assert_eq!(tv.read(cx).module, TflModule::SocPt);
+        });
+
+        // 点击 Shift Table 启动卡片
+        cx.update(|w, cx| {
+            w.click("tables-launch-shift", cx);
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::TflBuilder(tv) = &tab.content else {
+                panic!("expected TflBuilder tab");
+            };
+            assert_eq!(tv.read(cx).module, TflModule::Shift);
+        });
+
+        // 点击 Change from Baseline 启动卡片
+        cx.update(|w, cx| {
+            assert!(w.try_find("tables-launch-chgbase").is_some());
+            w.click("tables-launch-chgbase", cx);
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::TflBuilder(tv) = &tab.content else {
+                panic!("expected TflBuilder tab");
+            };
+            assert_eq!(tv.read(cx).module, TflModule::ChangeFromBaseline);
+        });
+
+        // 点击 Baseline Summary 启动卡片
+        cx.update(|w, cx| {
+            assert!(w.try_find("tables-launch-baseline").is_some());
+            w.click("tables-launch-baseline", cx);
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::TflBuilder(tv) = &tab.content else {
+                panic!("expected TflBuilder tab");
+            };
+            assert_eq!(tv.read(cx).module, TflModule::BaselineSummary);
+        });
+
+        // 切回 SOC/PT 后点击快捷数据集 ADAM.ADSL，应直接打开 BaselineSummary
+        cx.update(|w, cx| {
+            w.click("tables-launch-socpt", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("tables-ds-ADSL").is_some());
+            w.click("tables-ds-ADSL", cx);
+            w.render_frame(cx);
+            let tab = view.read(cx).active_tab().unwrap();
+            let super::TabContent::TflBuilder(tv) = &tab.content else {
+                panic!("expected TflBuilder tab");
+            };
+            assert_eq!(tv.read(cx).module, TflModule::BaselineSummary);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tfl_builder_chg_base_module_switch_generate_and_local_repack(cx: &mut TestAppContext) {
+        use crate::annotations::ColumnMeta;
+        use crate::sas::engine::{Command, DatasetInfo, EngineEvent, LibraryInfo};
+        use crate::tfl::TflModule;
+        use crate::tfl::chg_base::{ChgBaseLayoutMode, ChgBaseRawData, ChgBaseRecord};
+        use crate::tfl::socpt::{DenomRecord, TableLang};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock-sas".into(),
+                libraries: Ok(vec![LibraryInfo {
+                    name: "ADAM".into(),
+                    alias_group: None,
+                }]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.library_members.insert(
+                    "ADAM".into(),
+                    LibMembers::Ready(vec![
+                        DatasetInfo { lib: "ADAM".into(), name: "ADSL".into(), ..Default::default() },
+                        DatasetInfo { lib: "ADAM".into(), name: "ADLB".into(), ..Default::default() },
+                    ]),
+                );
+            });
+        });
+
+        let tfl = cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_tfl_builder_tab(None, None, w, cx);
+                let tab = app.active_tab().unwrap();
+                let super::TabContent::TflBuilder(t) = &tab.content else {
+                    panic!("expected TflBuilder tab");
+                };
+                t.clone()
+            })
+        });
+        cx.run_until_parked();
+
+        let col = |n: &str, is_char: bool| ColumnMeta {
+            name: n.into(),
+            is_char,
+            length: if is_char { 32 } else { 8 },
+            format: String::new(),
+        };
+        events
+            .try_send(EngineEvent::DatasetColumnsLoaded {
+                lib: "ADAM".into(),
+                name: "ADLB".into(),
+                result: Ok(vec![
+                    col("USUBJID", true),
+                    col("PARAM", true),
+                    col("PARAMN", false),
+                    col("AVISIT", true),
+                    col("AVISITN", false),
+                    col("AVAL", false),
+                    col("BASE", false),
+                    col("CHG", false),
+                    col("PCHG", false),
+                    col("ABLFL", true),
+                ]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tfl-mod-chgbase", cx);
+            w.render_frame(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let v = tfl.read(cx);
+            assert_eq!(v.module, TflModule::ChangeFromBaseline);
+            assert_eq!(v.chg_lib, "ADAM");
+            assert_eq!(v.chg_ds, "ADLB");
+            assert_eq!(v.chg_aval, "AVAL");
+            assert_eq!(v.chg_base, "BASE");
+            assert_eq!(v.chg_chg, "CHG");
+            assert_eq!(v.chg_pchg, "PCHG");
+            assert_eq!(v.chg_ablfl, "ABLFL");
+        });
+
+        while commands.try_recv().is_ok() {}
+        cx.update(|w, cx| {
+            tfl.update(cx, |v, cx| v.trigger_generate(false, w, cx));
+        });
+        cx.run_until_parked();
+
+        let fetch_seq = match commands.try_recv() {
+            Ok(Command::FetchChgBaseData { seq, req }) => {
+                assert_eq!(req.data_lib, "ADAM");
+                assert_eq!(req.data_ds, "ADLB");
+                assert_eq!(req.aval_col, "AVAL");
+                assert_eq!(req.base_col.as_deref(), Some("BASE"));
+                assert_eq!(req.chg_col.as_deref(), Some("CHG"));
+                seq
+            }
+            _ => panic!("expected FetchChgBaseData"),
+        };
+
+        let mut denom = Vec::new();
+        for i in 0..24 {
+            let (n, l) = if i % 2 == 0 { (1.0, "安慰剂") } else { (2.0, "试验药") };
+            denom.push(DenomRecord {
+                usubjid: format!("S{i:03}"),
+                trt_num: Some(n),
+                trt_num_text: format!("{}", n as i32),
+                trt_label: l.into(),
+            });
+        }
+        let mut records = Vec::new();
+        for pi in 0..4 {
+            for vi in 0..4 {
+                let (vname, ablfl) = if vi == 0 {
+                    ("Baseline".to_string(), "Y".to_string())
+                } else {
+                    (format!("Week {}", vi * 4), String::new())
+                };
+                for i in 0..24 {
+                    let base = 20.0 + (i % 5) as f64 * 2.0;
+                    let aval = base + (vi * 2) as f64 + (i % 3) as f64;
+                    records.push(ChgBaseRecord {
+                        usubjid: format!("S{i:03}"),
+                        param: format!("指标 {pi} (Lab {pi})"),
+                        param_num: Some((pi + 1) as f64),
+                        param_num_text: format!("{}", pi + 1),
+                        visit: vname.clone(),
+                        visit_num: Some((vi * 4) as f64),
+                        visit_num_text: format!("{}", vi * 4),
+                        aval: Some(aval),
+                        base: Some(base),
+                        chg: None,
+                        pchg: None,
+                        ablfl: ablfl.clone(),
+                        trt_num: None,
+                        trt_num_text: String::new(),
+                        trt_label: String::new(),
+                    });
+                }
+            }
+        }
+        events
+            .try_send(EngineEvent::ChgBaseDataLoaded {
+                seq: fetch_seq,
+                result: Ok(ChgBaseRawData {
+                    denom,
+                    records,
+                    denom_truncated: false,
+                    data_truncated: false,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        for _ in 0..20 {
+            let ready = cx.update(|w, cx| {
+                w.render_frame(cx);
+                let v = tfl.read(cx);
+                v.is_ready() && v.preview_is_ready(cx)
+            });
+            if ready {
+                break;
+            }
+            cx.run_until_parked();
+        }
+        cx.update(|_, cx| {
+            let v = tfl.read(cx);
+            assert!(v.is_ready());
+            assert!(v.preview_is_ready(cx));
+            let g = v.chg_generated.as_ref().unwrap();
+            assert!(g.planned_pages >= 2, "expected >=2 pages, got {}", g.planned_pages);
+            assert_eq!(g.actual_pages, g.planned_pages);
+            assert_eq!(v.chg_summary.as_ref().unwrap().params.len(), 4);
+        });
+
+        // 切换纵向版式与英文：纯本地重排，不发新的 FetchChgBaseData
+        while commands.try_recv().is_ok() {}
+        cx.update(|w, cx| {
+            tfl.update(cx, |v, cx| {
+                v.set_chg_layout_for_test(ChgBaseLayoutMode::Stacked, w, cx);
+                v.set_chg_lang_for_test(TableLang::English, w, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err(), "local repack must not refetch from SAS");
+        cx.update(|_, cx| {
+            let v = tfl.read(cx);
+            let g = v.chg_generated.as_ref().unwrap();
+            assert_eq!(g.actual_pages, g.planned_pages);
+            let txt = String::from_utf8_lossy(&g.bytes);
+            assert!(txt.contains("Change from Baseline"));
+            assert!(txt.contains("Page "));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tfl_builder_baseline_summary_auto_vars_toggle_type_generate_and_local_repack(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::annotations::ColumnMeta;
+        use crate::sas::engine::{Command, DatasetInfo, EngineEvent, LibraryInfo};
+        use crate::tfl::TflModule;
+        use crate::tfl::baseline::{
+            BaselineCell, BaselineRawData, BaselineRecord, BaselineVarSummary, BaselineVarType,
+        };
+        use crate::tfl::socpt::{DenomRecord, TableLang};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open_workspace(cx, dir.path());
+        let (commands, events) = mock_iom(&view, cx);
+
+        events
+            .try_send(EngineEvent::WorkspaceReady {
+                info: "mock-sas".into(),
+                libraries: Ok(vec![LibraryInfo {
+                    name: "ADAM".into(),
+                    alias_group: None,
+                }]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.library_members.insert(
+                    "ADAM".into(),
+                    LibMembers::Ready(vec![DatasetInfo {
+                        lib: "ADAM".into(),
+                        name: "ADSL".into(),
+                        ..Default::default()
+                    }]),
+                );
+            });
+        });
+
+        let tfl = cx.update(|w, cx| {
+            view.update(cx, |app, cx| {
+                app.open_tfl_builder_tab(None, None, w, cx);
+                let tab = app.active_tab().unwrap();
+                let super::TabContent::TflBuilder(t) = &tab.content else {
+                    panic!("expected TflBuilder tab");
+                };
+                t.clone()
+            })
+        });
+        cx.run_until_parked();
+
+        let col = |n: &str, is_char: bool| ColumnMeta {
+            name: n.into(),
+            is_char,
+            length: if is_char { 32 } else { 8 },
+            format: String::new(),
+        };
+        events
+            .try_send(EngineEvent::DatasetColumnsLoaded {
+                lib: "ADAM".into(),
+                name: "ADSL".into(),
+                result: Ok(vec![
+                    col("USUBJID", true),
+                    col("TRT01AN", false),
+                    col("TRT01A", true),
+                    col("AGE", false),
+                    col("SEX", true),
+                    col("BMIBL", false),
+                ]),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("tfl-mod-baseline", cx);
+            w.render_frame(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let v = tfl.read(cx);
+            assert_eq!(v.module, TflModule::BaselineSummary);
+            let pairs: Vec<(&str, BaselineVarType)> = v
+                .base_params
+                .vars
+                .iter()
+                .map(|item| (item.col_name.as_str(), item.var_type))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    ("AGE", BaselineVarType::Continuous),
+                    ("SEX", BaselineVarType::Categorical),
+                    ("BMIBL", BaselineVarType::Continuous),
+                ]
+            );
+        });
+
+        while commands.try_recv().is_ok() {}
+        cx.update(|w, cx| {
+            tfl.update(cx, |v, cx| v.trigger_generate(false, w, cx));
+        });
+        cx.run_until_parked();
+
+        let fetch_seq = match commands.try_recv() {
+            Ok(Command::FetchBaselineData { seq, req }) => {
+                assert_eq!(req.denom_lib, "ADAM");
+                assert_eq!(req.denom_ds, "ADSL");
+                assert!(req.data_source.is_none());
+                assert_eq!(req.vars, vec!["AGE", "SEX", "BMIBL"]);
+                seq
+            }
+            _ => panic!("expected FetchBaselineData"),
+        };
+
+        let mut denom = Vec::new();
+        let mut records = Vec::new();
+        for i in 0..24 {
+            let (n, l) = if i % 2 == 0 { (1.0, "安慰剂") } else { (2.0, "试验药") };
+            denom.push(DenomRecord {
+                usubjid: format!("S{i:03}"),
+                trt_num: Some(n),
+                trt_num_text: format!("{}", n as i32),
+                trt_label: l.into(),
+            });
+            let age = 30.0 + i as f64;
+            let bmi = 20.0 + (i % 7) as f64 * 0.8;
+            records.push(BaselineRecord {
+                usubjid: format!("S{i:03}"),
+                trt_num: None,
+                trt_num_text: String::new(),
+                trt_label: String::new(),
+                values: vec![
+                    BaselineCell { num: Some(age), text: format!("{age}") },
+                    BaselineCell {
+                        num: None,
+                        text: if i % 2 == 0 { "M" } else { "F" }.into(),
+                    },
+                    BaselineCell { num: Some(bmi), text: format!("{bmi}") },
+                ],
+            });
+        }
+        events
+            .try_send(EngineEvent::BaselineDataLoaded {
+                seq: fetch_seq,
+                result: Ok(BaselineRawData {
+                    denom,
+                    var_names: vec!["AGE".into(), "SEX".into(), "BMIBL".into()],
+                    records,
+                    denom_truncated: false,
+                    data_truncated: false,
+                }),
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        for _ in 0..20 {
+            let ready = cx.update(|w, cx| {
+                w.render_frame(cx);
+                let v = tfl.read(cx);
+                v.is_ready() && v.preview_is_ready(cx)
+            });
+            if ready {
+                break;
+            }
+            cx.run_until_parked();
+        }
+        cx.update(|_, cx| {
+            let v = tfl.read(cx);
+            assert!(v.is_ready());
+            assert!(v.preview_is_ready(cx));
+            let g = v.base_generated.as_ref().unwrap();
+            assert_eq!(g.actual_pages, g.planned_pages);
+            assert_eq!(v.base_summary.as_ref().unwrap().variables.len(), 3);
+        });
+
+        // 本地将 AGE 切换为 Categorical 并切换语言为 English，不得向 SAS 发新命令
+        while commands.try_recv().is_ok() {}
+        cx.update(|w, cx| {
+            tfl.update(cx, |v, cx| {
+                v.toggle_baseline_var_type_for_test(0, w, cx);
+                v.set_baseline_lang_for_test(TableLang::English, w, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(commands.try_recv().is_err(), "local toggle must not refetch from SAS");
+        cx.update(|_, cx| {
+            let v = tfl.read(cx);
+            let sum = v.base_summary.as_ref().unwrap();
+            assert!(matches!(&sum.variables[0], BaselineVarSummary::Categorical { .. }));
+            let g = v.base_generated.as_ref().unwrap();
+            assert_eq!(g.actual_pages, g.planned_pages);
+            let txt = String::from_utf8_lossy(&g.bytes);
+            assert!(txt.contains("Characteristic / Statistic"));
             assert!(txt.contains("Page "));
         });
     }
